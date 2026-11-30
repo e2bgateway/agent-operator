@@ -68,8 +68,42 @@ docker-build: image-build ## Alias for image-build (kept for existing workflows)
 ################
 
 .PHONY: generate
-generate: $(CONTROLLER_GEN) ## Generate DeepCopy code for API types.
+generate: $(CONTROLLER_GEN) ## Generate DeepCopy code and typed client libraries (prom-op k8s-gen pattern).
 	cd $(APIS_DIR) && $(CONTROLLER_GEN) object:headerFile=../../hack/boilerplate.go.txt paths=./...
+	$(MAKE) client
+
+CODE_GENERATOR_VERSION ?= v0.37.3
+K8S_GEN_BINARIES := client-gen lister-gen informer-gen applyconfiguration-gen
+K8S_GEN_BINS := $(addprefix $(TOOLS_BIN_DIR)/,$(K8S_GEN_BINARIES))
+K8S_GEN_ARGS := --go-header-file $(ROOT_DIR)/hack/boilerplate.go.txt --v=1 --logtostderr
+
+$(K8S_GEN_BINS): $(TOOLS_BIN_DIR)/%:
+	GOBIN=$(TOOLS_BIN_DIR) go install k8s.io/code-generator/cmd/$*@v0.37.3
+
+.PHONY: client
+client: $(K8S_GEN_BINS) ## Generate typed clientset, informers, listers, applyconfigurations (prom-op pkg/client pattern).
+	rm -rf pkg/client/versioned pkg/client/informers pkg/client/listers pkg/client/applyconfiguration
+	$(TOOLS_BIN_DIR)/applyconfiguration-gen $(K8S_GEN_ARGS) \
+		--output-pkg $(GO_PKG)/pkg/client/applyconfiguration \
+		--output-dir pkg/client/applyconfiguration \
+		$(GO_PKG)/pkg/apis/agent/v1alpha1
+	$(TOOLS_BIN_DIR)/client-gen $(K8S_GEN_ARGS) \
+		--apply-configuration-package $(GO_PKG)/pkg/client/applyconfiguration \
+		--input-base $(GO_PKG)/pkg/apis \
+		--clientset-name versioned \
+		--output-pkg $(GO_PKG)/pkg/client \
+		--output-dir pkg/client \
+		--input agent/v1alpha1
+	$(TOOLS_BIN_DIR)/lister-gen $(K8S_GEN_ARGS) \
+		--output-pkg $(GO_PKG)/pkg/client/listers \
+		--output-dir pkg/client/listers \
+		$(GO_PKG)/pkg/apis/agent/v1alpha1
+	$(TOOLS_BIN_DIR)/informer-gen $(K8S_GEN_ARGS) \
+		--versioned-clientset-package $(GO_PKG)/pkg/client/versioned \
+		--listers-package $(GO_PKG)/pkg/client/listers \
+		--output-pkg $(GO_PKG)/pkg/client/informers \
+		--output-dir pkg/client/informers \
+		$(GO_PKG)/pkg/apis/agent/v1alpha1
 
 .PHONY: manifests
 manifests: $(CONTROLLER_GEN) ## Generate CRDs and RBAC manifests.

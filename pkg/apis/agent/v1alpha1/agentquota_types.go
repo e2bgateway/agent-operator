@@ -38,6 +38,7 @@ type AgentQuotaStatus struct {
 // object named "default" in the namespace; other names are aggregated but
 // not enforced.
 //
+// +genclient
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Agents",type=integer,JSONPath=`.status.used.agents`
