@@ -1,0 +1,18 @@
+# Kind e2e overlay: identical to config/default except the tool-server
+# workspace PVC uses ReadWriteOnce. Precautionary: the observed e2e failure
+# was PVC provisioning latency (~80s), not access-mode rejection — RWX
+# binds fine on single-node kind. But local-path serves node-local storage
+# that cannot actually be shared across nodes, and the single-replica tool
+# server is the PVC's only consumer, so RWO matches reality here. Multi-node
+# deployments need a real RWX StorageClass and should use config/default
+# unchanged.
+resources:
+  - ../default
+patches:
+  - target:
+      kind: PersistentVolumeClaim
+      name: agent-toolserver-workspace
+    patch: |-
+      - op: replace
+        path: /spec/accessModes
+        value: [ReadWriteOnce]

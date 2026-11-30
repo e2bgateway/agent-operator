@@ -1,0 +1,8 @@
+resources:
+  - agent.managed.io_managedagents.yaml
+  - agent.managed.io_agenttools.yaml
+  - agent.managed.io_agenttasks.yaml
+  - agent.managed.io_agentsessions.yaml
+  - agent.managed.io_agentrevisions.yaml
+  - agent.managed.io_agentpolicies.yaml
+  - agent.managed.io_agentquotas.yaml

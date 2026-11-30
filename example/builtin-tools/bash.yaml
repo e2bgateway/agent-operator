@@ -1,0 +1,10 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentTool
+metadata:
+  name: bash
+  namespace: default
+spec:
+  type: builtin
+  builtin: {name: bash}
+  enabled: true
+  approvalPolicy: always-allow

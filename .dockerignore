@@ -1,0 +1,10 @@
+.git
+.superpowers
+bin/
+dist/
+cover.out
+docs/
+test/
+example/
+hack/
+Documentation/

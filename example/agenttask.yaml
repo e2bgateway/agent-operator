@@ -1,0 +1,9 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentTask
+metadata:
+  name: demo-task
+  namespace: default
+spec:
+  agentRef: {name: demo}
+  input: {"msg": "hello from e2e"}
+  timeoutSeconds: 60

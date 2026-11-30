@@ -1,0 +1,10 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentTool
+metadata:
+  name: edit
+  namespace: default
+spec:
+  type: builtin
+  builtin: {name: edit}
+  enabled: true
+  approvalPolicy: always-allow

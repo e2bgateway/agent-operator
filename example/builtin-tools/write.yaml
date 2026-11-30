@@ -1,0 +1,10 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentTool
+metadata:
+  name: write
+  namespace: default
+spec:
+  type: builtin
+  builtin: {name: write}
+  enabled: true
+  approvalPolicy: always-allow

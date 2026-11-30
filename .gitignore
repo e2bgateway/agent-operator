@@ -1,0 +1,27 @@
+# Build artifacts (pattern: prometheus-operator .gitignore)
+bin/
+.build/
+dist/
+cover.out
+*.test
+/agent-operator
+/mock-runtime
+/tool-server
+stripped-down-crds.yaml
+
+# SDD scratch workspace (session artifacts, not source)
+.superpowers/
+
+# Editors / OS
+.idea
+*.iml
+.vscode/
+.history/
+.DS_Store
+*~
+
+# Misc
+*.tgz
+__pycache__
+.env/
+tmp/

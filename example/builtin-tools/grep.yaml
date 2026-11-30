@@ -1,0 +1,10 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentTool
+metadata:
+  name: grep
+  namespace: default
+spec:
+  type: builtin
+  builtin: {name: grep}
+  enabled: true
+  approvalPolicy: always-allow

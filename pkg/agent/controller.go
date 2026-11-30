@@ -1,0 +1,271 @@
+package agent
+
+import (
+	"context"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
+	"github.com/e2bgateway/agent-operator/pkg/governance"
+)
+
+type ManagedAgentReconciler struct {
+	Client client.Client
+	Scheme *runtime.Scheme
+	// RESTMapper probes agent-sandbox CRD presence; nil skips the check
+	// (tests that do not exercise sandboxes).
+	RESTMapper meta.RESTMapper
+}
+
+// +kubebuilder:rbac:groups=agent.managed.io,resources=managedagents,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=agent.managed.io,resources=managedagents/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=agent.managed.io,resources=agenttools,verbs=get;list;watch
+// +kubebuilder:rbac:groups=agent.managed.io,resources=agentrevisions,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=agent.managed.io,resources=agentrevisions/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=agent.managed.io,resources=agentpolicies,verbs=get;list;watch
+// +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=services;configmaps;persistentvolumeclaims,verbs=get;list;watch;create;update;patch;delete
+
+func (r *ManagedAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	var a agentv1alpha1.ManagedAgent
+	if err := r.Client.Get(ctx, req.NamespacedName, &a); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if !a.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil // ownerRef cascade handles children; PVC finalizer is M3
+	}
+
+	// Sandbox support needs the agent-sandbox CRDs (task.SandboxGVK); surface
+	// their absence as Degraded rather than failing every task dispatch.
+	if a.Spec.Sandbox != nil && r.RESTMapper != nil {
+		gk := schema.GroupKind{Group: "agents.x-k8s.io", Kind: "Sandbox"}
+		if _, err := r.RESTMapper.RESTMapping(gk, "v1beta1"); err != nil {
+			if !meta.IsNoMatchError(err) {
+				// Transient discovery/API error: backoff requeue, not Degraded.
+				return ctrl.Result{}, err
+			}
+			meta.SetStatusCondition(&a.Status.Conditions, metav1.Condition{
+				Type:               agentv1alpha1.ConditionSandboxCRDNotInstalled,
+				Status:             metav1.ConditionTrue,
+				Reason:             "SandboxCRDNotInstalled",
+				Message:            "agent-sandbox CRDs not installed (agents.x-k8s.io/v1beta1 Sandbox)",
+				ObservedGeneration: a.Generation,
+				LastTransitionTime: metav1.Now(),
+			})
+			a.Status.Phase = agentv1alpha1.PhaseDegraded
+			if err := r.Client.Status().Update(ctx, &a); err != nil {
+				return ctrl.Result{}, client.IgnoreNotFound(err)
+			}
+			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+		}
+		meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionSandboxCRDNotInstalled)
+	}
+
+	// Resolve referenced tools.
+	var tools []*agentv1alpha1.AgentTool
+	for _, ref := range a.Spec.Tools {
+		var t agentv1alpha1.AgentTool
+		err := r.Client.Get(ctx, types.NamespacedName{Name: ref.ToolRef.Name, Namespace: a.Namespace}, &t)
+		if err != nil {
+			if !apierrors.IsNotFound(err) {
+				return ctrl.Result{}, err // transient API error: backoff requeue, not Degraded
+			}
+			meta.SetStatusCondition(&a.Status.Conditions, metav1.Condition{
+				Type:               agentv1alpha1.ConditionToolNotFound,
+				Status:             metav1.ConditionTrue,
+				Reason:             "ToolNotFound",
+				Message:            "referenced AgentTool " + ref.ToolRef.Name + " not found",
+				ObservedGeneration: a.Generation,
+				LastTransitionTime: metav1.Now(),
+			})
+			a.Status.Phase = agentv1alpha1.PhaseDegraded
+			if err := r.Client.Status().Update(ctx, &a); err != nil {
+				return ctrl.Result{}, client.IgnoreNotFound(err)
+			}
+			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+		}
+		tools = append(tools, &t)
+	}
+	meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionToolNotFound)
+
+	// Resolve the execution policy, if referenced. A missing policy imposes
+	// no constraints (M3: no condition surfaced for it).
+	var opts RenderOptions
+	var caps corev1.ResourceList
+	if a.Spec.PolicyRef != nil {
+		var pol agentv1alpha1.AgentPolicy
+		if err := r.Client.Get(ctx, types.NamespacedName{Name: a.Spec.PolicyRef.Name, Namespace: a.Namespace}, &pol); err == nil {
+			opts.AllowedTools = pol.Spec.AllowedTools
+			opts.OutputFilter = pol.Spec.OutputFilter
+			caps = pol.Spec.ResourceCaps
+		} else if !apierrors.IsNotFound(err) {
+			return ctrl.Result{}, err
+		}
+	}
+
+	// Creation gate: only agents without a StatefulSet yet consume quota;
+	// existing agents keep reconciling even when the namespace is over budget.
+	var existing appsv1.StatefulSet
+	if err := r.Client.Get(ctx, req.NamespacedName, &existing); apierrors.IsNotFound(err) {
+		// addAgents=0: aggregateUsage already counts this agent (it exists
+		// before its own reconcile), so adding 1 would admit only hard-1.
+		if allowed, reason, qerr := governance.CheckQuota(ctx, r.Client, a.Namespace, 0, 0); qerr != nil {
+			return ctrl.Result{}, qerr
+		} else if !allowed {
+			meta.SetStatusCondition(&a.Status.Conditions, metav1.Condition{
+				Type:               agentv1alpha1.ConditionQuotaExceeded,
+				Status:             metav1.ConditionTrue,
+				Reason:             "QuotaExceeded",
+				Message:            reason,
+				ObservedGeneration: a.Generation,
+				LastTransitionTime: metav1.Now(),
+			})
+			a.Status.Phase = agentv1alpha1.PhaseDegraded
+			if err := r.Client.Status().Update(ctx, &a); err != nil {
+				return ctrl.Result{}, client.IgnoreNotFound(err)
+			}
+			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+		}
+	} else if err != nil {
+		return ctrl.Result{}, err
+	}
+	meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionQuotaExceeded)
+
+	// Apply desired children. ConfigMap/PVC use CreateOrUpdate (no
+	// server-defaulted fields at risk); StatefulSet/Service use server-side
+	// apply so API-server defaults are preserved and steady-state reconciles
+	// issue no full-spec updates.
+	desiredCM, err := BuildConfigMap(&a, tools, opts)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: desiredCM.Name, Namespace: desiredCM.Namespace}}
+	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, cm, func() error {
+		cm.Labels = desiredCM.Labels
+		cm.Data = desiredCM.Data
+		return controllerutil.SetControllerReference(&a, cm, r.Scheme)
+	}); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	desiredSTS := BuildStatefulSet(&a)
+	if len(caps) > 0 {
+		// Caps overlay the built workload rather than mutating the spec, so
+		// revision snapshots keep the user's declared resources.
+		applyResourceCaps(&desiredSTS.Spec.Template.Spec.Containers[0].Resources, caps)
+	}
+	desiredSTS.TypeMeta = metav1.TypeMeta{APIVersion: "apps/v1", Kind: "StatefulSet"}
+	if err := r.applySSA(ctx, &a, desiredSTS); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	for _, desired := range []*corev1.Service{BuildHeadlessService(&a), BuildService(&a)} {
+		desired.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "Service"}
+		if err := r.applySSA(ctx, &a, desired); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
+	desiredPVC := BuildPVC(&a)
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: desiredPVC.Name, Namespace: desiredPVC.Namespace}}
+	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, pvc, func() error {
+		pvc.Labels = desiredPVC.Labels
+		if pvc.ResourceVersion == "" {
+			// PVC spec is immutable after creation; only populate it on create.
+			pvc.Spec = desiredPVC.Spec
+		}
+		return controllerutil.SetControllerReference(&a, pvc, r.Scheme)
+	}); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	if err := r.reconcileRevision(ctx, &a); err != nil {
+		return ctrl.Result{}, err
+	}
+	// Rollback updates the spec (bumping resourceVersion); re-Get so the
+	// status write below uses the refreshed object. Carry over the revision
+	// computed above and the ToolNotFound condition clearing, which only
+	// existed in memory.
+	currentRevision := a.Status.CurrentRevision
+	if err := r.Client.Get(ctx, req.NamespacedName, &a); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	a.Status.CurrentRevision = currentRevision
+	meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionToolNotFound)
+	meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionQuotaExceeded)
+	meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionSandboxCRDNotInstalled)
+
+	// Status from StatefulSet.
+	var live appsv1.StatefulSet
+	if err := r.Client.Get(ctx, req.NamespacedName, &live); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	a.Status.ReadyReplicas = live.Status.ReadyReplicas
+	a.Status.ObservedGeneration = a.Generation
+	want := int32(1)
+	if a.Spec.Replicas != nil {
+		want = *a.Spec.Replicas
+	}
+	if live.Status.ReadyReplicas == want {
+		a.Status.Phase = agentv1alpha1.PhaseReady
+	} else {
+		a.Status.Phase = agentv1alpha1.PhasePending
+	}
+	if err := r.Client.Status().Update(ctx, &a); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	return ctrl.Result{}, nil
+}
+
+// applySSA applies desired state via server-side apply. Unlike full-spec
+// assignment, SSA only manages fields we set, preserving API-server defaults
+// and eliminating steady-state no-op writes.
+func (r *ManagedAgentReconciler) applySSA(ctx context.Context, a *agentv1alpha1.ManagedAgent, obj client.Object) error {
+	if err := controllerutil.SetControllerReference(a, obj, r.Scheme); err != nil {
+		return err
+	}
+	//nolint:staticcheck // SA1019: client.Apply SSA patch is the established path on controller-runtime v0.25.3; migrating to Client.Apply is out of scope here.
+	return r.Client.Patch(ctx, obj, client.Apply, client.FieldOwner("agent-operator"), client.ForceOwnership)
+}
+
+func (r *ManagedAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&agentv1alpha1.ManagedAgent{}).
+		Owns(&appsv1.StatefulSet{}).
+		Owns(&corev1.Service{}).
+		Owns(&corev1.ConfigMap{}).
+		Owns(&corev1.PersistentVolumeClaim{}).
+		Watches(&agentv1alpha1.AgentTool{}, handler.EnqueueRequestsFromMapFunc(
+			func(ctx context.Context, obj client.Object) []reconcile.Request {
+				var agents agentv1alpha1.ManagedAgentList
+				if err := r.Client.List(ctx, &agents, client.InNamespace(obj.GetNamespace())); err != nil {
+					return nil
+				}
+				var reqs []reconcile.Request
+				for _, a := range agents.Items {
+					for _, ref := range a.Spec.Tools {
+						if ref.ToolRef.Name == obj.GetName() {
+							reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{
+								Name: a.Name, Namespace: a.Namespace,
+							}})
+							break
+						}
+					}
+				}
+				return reqs
+			})).
+		Complete(r)
+}

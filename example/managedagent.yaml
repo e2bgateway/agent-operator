@@ -1,0 +1,16 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: ManagedAgent
+metadata:
+  name: demo
+  namespace: default
+spec:
+  image: mock-runtime:dev
+  replicas: 1
+  model:
+    endpoint: http://mock-llm.default.svc:8000/v1
+    name: mock-model
+  systemPrompt: "You are a demo agent."
+  tools:
+    - toolRef: {name: echo}
+  storage:
+    sessionSize: 1Gi

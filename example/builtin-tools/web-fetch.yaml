@@ -1,0 +1,10 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentTool
+metadata:
+  name: web-fetch
+  namespace: default
+spec:
+  type: builtin
+  builtin: {name: web_fetch}
+  enabled: true
+  approvalPolicy: always-allow

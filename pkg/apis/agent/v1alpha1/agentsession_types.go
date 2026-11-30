@@ -1,0 +1,67 @@
+package v1alpha1
+
+import (
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+const (
+	SessionPhaseActive = "Active"
+	SessionPhaseIdle   = "Idle"
+)
+
+type AgentSessionSpec struct {
+	// agentRef references the ManagedAgent that owns this session.
+	AgentRef corev1.LocalObjectReference `json:"agentRef"`
+	// idleTimeoutSeconds is the inactivity window after which the session idles.
+	// +optional
+	IdleTimeoutSeconds *int64 `json:"idleTimeoutSeconds,omitempty"`
+}
+
+type AgentSessionStatus struct {
+	// phase is the coarse session lifecycle state (Active or Idle).
+	// +optional
+	Phase string `json:"phase,omitempty"`
+	// boundPod is the soft-affinity Pod tasks prefer; any Pod can resume from the shared PVC.
+	// +optional
+	BoundPod string `json:"boundPod,omitempty"`
+	// contextPath is the session directory on the shared PVC.
+	// +optional
+	ContextPath string `json:"contextPath,omitempty"`
+	// lastActiveTime is the last observed task activity in this session.
+	// +optional
+	LastActiveTime *metav1.Time `json:"lastActiveTime,omitempty"`
+	// observedGeneration is the spec generation last reconciled.
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+	// conditions represent the latest available observations of the session's state.
+	// +optional
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
+// +kubebuilder:printcolumn:name="BoundPod",type=string,JSONPath=`.status.boundPod`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+type AgentSession struct {
+	metav1.TypeMeta `json:",inline"`
+	// metadata is the standard object metadata.
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+	// spec defines the desired session configuration.
+	Spec AgentSessionSpec `json:"spec,omitempty"`
+	// status reports the observed session state.
+	Status AgentSessionStatus `json:"status,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+type AgentSessionList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitempty"`
+	// items is the list of resources.
+	Items []AgentSession `json:"items"`
+}
+
+func init() {
+	SchemeBuilder.Register(&AgentSession{}, &AgentSessionList{})
+}

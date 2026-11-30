@@ -1,0 +1,48 @@
+# Kube-API-Linter config (pattern: prometheus-operator .golangci-kal.yml).
+# nobools is intentionally disabled: AgentToolSpec.Enabled *bool is an
+# approved API design (spec 2026-11-30-builtin-tools-design.md §2).
+version: "2"
+run:
+  go: "1.26"
+linters:
+  default: none
+  enable:
+    - kubeapilinter
+  settings:
+    custom:
+      kubeapilinter:
+        type: module
+        description: Kube-API-Linter checks CRD types against Kubernetes API conventions.
+        settings:
+          linters:
+            enable:
+              - "commentstart"
+              - "conflictingmarkers"
+              - "duplicatemarkers"
+              - "forbiddenmarkers"
+            # Disable everything not explicitly enabled above (prom-op pattern).
+            # nobools stays off: AgentToolSpec.Enabled *bool is approved API design
+            # (spec 2026-11-30-builtin-tools-design.md §2).
+            disable:
+              - "*"
+          lintersConfig:
+            conflictingmarkers:
+              conflicts:
+                - name: "default_vs_required"
+                  sets:
+                    - ["default", "kubebuilder:default"]
+                    - ["required", "kubebuilder:validation:Required", "k8s:required"]
+                  description: "A field with a default value cannot be required"
+            forbiddenmarkers:
+              markers:
+                - identifier: "+kubebuilder:pruning:PreserveUnknownFields"
+                - identifier: "+kubebuilder:validation:XPreserveUnknownFields"
+                - identifier: "+kubebuilder:validation:items:XPreserveUnknownFields"
+                - identifier: "+kubebuilder:validation:EmbeddedResource"
+                - identifier: "+kubebuilder:validation:XEmbeddedResource"
+                - identifier: "+kubebuilder:validation:items:XEmbeddedResource"
+  exclusions:
+    generated: strict
+    paths:
+      - _test\.go
+      - zz_generated.*\.go$

@@ -1,0 +1,10 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentTool
+metadata:
+  name: echo
+  namespace: default
+spec:
+  type: http
+  http:
+    url: http://echo.default.svc:9000
+    method: POST

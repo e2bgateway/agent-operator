@@ -1,0 +1,27 @@
+name: e2e
+on:
+  push: {branches: [main]}
+  pull_request:
+jobs:
+  kind-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version: '1.26'}
+      - uses: helm/kind-action@v1
+        with: {cluster_name: agent-e2e, version: v0.31.0}
+      - name: Build and load images
+        run: |
+          make docker-build
+          kind load docker-image agent-operator:dev mock-runtime:dev agent-toolserver:dev --name agent-e2e
+      - name: Deploy and run e2e
+        run: |
+          kubectl apply -k config/kind-e2e
+          kubectl -n agent-system rollout status deployment/agent-operator --timeout=180s
+          # Gate on the tool server too: its workspace PVC can take ~1m to
+          # provision (mirrors hack/e2e.sh).
+          kubectl -n default rollout status deployment/agent-toolserver --timeout=180s
+          kubectl apply -f example/agenttool.yaml -f example/managedagent.yaml
+          kubectl apply -f example/builtin-tools/
+          E2E_KUBECONFIG=$HOME/.kube/config go test ./test/e2e/... -count=1 -timeout 10m -v

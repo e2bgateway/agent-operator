@@ -1,0 +1,17 @@
+# Blueprint copied into each task's Sandbox by agents with
+# spec.sandbox.templateRef pointing here. Requires the agent-sandbox
+# CRDs + controller (hack/install-agent-sandbox.sh).
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: mock-sandbox
+  namespace: default
+spec:
+  podTemplate:
+    spec:
+      containers:
+        - name: runtime
+          image: mock-runtime:dev
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
