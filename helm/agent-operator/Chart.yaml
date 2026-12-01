@@ -1,0 +1,15 @@
+apiVersion: v2
+name: agent-operator
+description: Kubernetes managed agent platform (operator + tool server)
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/e2bgateway/agent-operator
+sources:
+  - https://github.com/e2bgateway/agent-operator
+keywords:
+  - operator
+  - agent
+maintainers:
+  - name: dongjiang1989
+    email: dongjiang1989@126.com

@@ -1,0 +1,12 @@
+# Admission gates enforce the AgentQuota named "default" in each namespace;
+# other names are aggregated but not enforced. A hard value of 0 = unlimited.
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentQuota
+metadata:
+  name: default
+  namespace: default
+spec:
+  hard:
+    agents: 10
+    concurrentTasks: 5
+    tokensPerDay: 100000

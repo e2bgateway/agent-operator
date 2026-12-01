@@ -1,0 +1,8 @@
+version: v2.15.0
+name: golangci-kube-api-linter
+destination: ./bin
+plugins:
+  # Module path is sigs.k8s.io/kube-api-linter (no tagged releases; pin the
+  # newest pseudo-version resolved via `go list -m sigs.k8s.io/kube-api-linter@latest`).
+  - module: sigs.k8s.io/kube-api-linter
+    version: v0.0.0-20261030144752-d90122c89087

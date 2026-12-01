@@ -1,0 +1,8 @@
+agent-operator {{ .Chart.AppVersion }} installed in namespace {{ .Release.Namespace }}.
+
+Check the operator:
+  kubectl -n {{ .Release.Namespace }} rollout status deployment/{{ include "agent-operator.fullname" . }}
+{{ if .Values.toolserver.enabled }}
+Tool server: {{ .Values.toolserver.namespace | default .Release.Namespace }}/agent-toolserver (port 8090).
+{{ end }}
+CRDs are installed but NOT upgraded by helm; see the chart README.

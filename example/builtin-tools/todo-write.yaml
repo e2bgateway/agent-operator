@@ -1,0 +1,10 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentTool
+metadata:
+  name: todo-write
+  namespace: default
+spec:
+  type: builtin
+  builtin: {name: todo_write}
+  enabled: true
+  approvalPolicy: always-allow

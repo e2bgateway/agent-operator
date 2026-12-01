@@ -1,0 +1,105 @@
+version: "2"
+run:
+  go: "1.26"
+  timeout: 10m
+  modules-download-mode: readonly
+linters:
+  enable:
+    - depguard
+    - exptostd
+    - godot
+    - godoclint
+    - goheader
+    - iface
+    - importas
+    - iotamixing
+    - misspell
+    - modernize
+    - nilnesserr
+    - recvcheck
+    - unconvert
+    - unused
+    - whitespace
+    - revive
+    - sloglint
+    - testifylint
+  settings:
+    depguard:
+      rules:
+        forbid-pkg-errors:
+          deny:
+            - pkg: github.com/pkg/errors
+              desc: Should be replaced with standard lib errors or fmt.Errorf
+            - pkg: sort
+              desc: Should be replaced with slices package
+    goheader:
+      values:
+        const:
+          COMPANY: e2bgateway
+      template: |-
+        Copyright {{ COMPANY }}
+
+        Licensed under the Apache License, Version 2.0 (the "License");
+        you may not use this file except in compliance with the License.
+        You may obtain a copy of the License at
+
+            http://www.apache.org/licenses/LICENSE-2.0
+
+        Unless required by applicable law or agreed to in writing, software
+        distributed under the License is distributed on an "AS IS" BASIS,
+        WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+        See the License for the specific language governing permissions and
+        limitations under the License.
+    importas:
+      alias:
+        # Kubernetes
+        - pkg: k8s.io/api/core/v1
+          alias: corev1
+        - pkg: k8s.io/api/apps/v1
+          alias: appsv1
+        - pkg: k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1
+          alias: apiextensionsv1
+        - pkg: k8s.io/apimachinery/pkg/apis/meta/v1
+          alias: metav1
+        - pkg: k8s.io/apimachinery/pkg/api/errors
+          alias: apierrors
+        - pkg: k8s.io/apimachinery/pkg/util/errors
+          alias: kerrors
+        # Controller Runtime
+        - pkg: sigs.k8s.io/controller-runtime
+          alias: ctrl
+        # Agent Operator
+        - pkg: github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1
+          alias: agentv1alpha1
+    modernize:
+      disable:
+        - omitzero
+    revive:
+      rules:
+        - name: exported
+          disabled: true   # package docs not enforced yet
+    errcheck:
+      exclude-functions:
+        - (net/http.ResponseWriter).Write
+  exclusions:
+    generated: strict
+    rules:
+      # Ported upstream files retain the prometheus-operator copyright header.
+      - linters:
+          - goheader
+        path: internal/(goruntime/memory|metrics/metrics)\.go
+    paths:
+      - zz_generated.*\.go$
+formatters:
+  enable:
+    - gci
+  settings:
+    gci:
+      sections:
+        - standard
+        - default
+        - prefix(github.com/e2bgateway/agent-operator)
+  exclusions:
+    generated: strict
+    paths:
+      - zz_generated.*\.go$

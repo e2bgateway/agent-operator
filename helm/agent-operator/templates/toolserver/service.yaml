@@ -1,0 +1,18 @@
+{{- if .Values.toolserver.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: agent-toolserver
+  namespace: {{ .Values.toolserver.namespace | default .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: agent-toolserver
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  selector:
+    app.kubernetes.io/name: agent-toolserver
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports:
+    - name: http
+      port: 8090
+      targetPort: http
+{{- end }}

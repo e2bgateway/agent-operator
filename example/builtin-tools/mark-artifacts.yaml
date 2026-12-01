@@ -1,0 +1,10 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentTool
+metadata:
+  name: mark-artifacts
+  namespace: default
+spec:
+  type: builtin
+  builtin: {name: mark_artifacts}
+  enabled: true
+  approvalPolicy: always-allow

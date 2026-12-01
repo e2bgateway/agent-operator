@@ -1,0 +1,40 @@
+nameOverride: ""
+fullnameOverride: ""
+
+operator:
+  # replicas > 1 requires leaderElect: true (only one active manager).
+  replicas: 1
+  leaderElect: true
+  image:
+    repository: agent-operator
+    tag: dev
+    pullPolicy: IfNotPresent
+  # Ratio for automatic GOMEMLIMIT (0.0 disables; see internal/goruntime).
+  autoGomemlimitRatio: 0.0
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+toolserver:
+  enabled: true
+  # Empty means the release namespace. The e2e suite sets "default".
+  namespace: ""
+  image:
+    repository: agent-toolserver
+    tag: dev
+    pullPolicy: IfNotPresent
+  persistence:
+    accessMode: ReadWriteMany
+    size: 10Gi
+  search:
+    # "" (bing, default), tavily, or searxng.
+    provider: ""
+    secretName: web-search-key
+    configMapName: toolserver-search

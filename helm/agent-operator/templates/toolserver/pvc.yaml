@@ -1,0 +1,16 @@
+{{- if .Values.toolserver.enabled }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: agent-toolserver-workspace
+  namespace: {{ .Values.toolserver.namespace | default .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: agent-toolserver
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  accessModes:
+    - {{ .Values.toolserver.persistence.accessMode }}
+  resources:
+    requests:
+      storage: {{ .Values.toolserver.persistence.size }}
+{{- end }}

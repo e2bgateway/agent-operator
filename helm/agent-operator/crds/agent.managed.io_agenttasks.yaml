@@ -1,0 +1,262 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.22.0
+  name: agenttasks.agent.managed.io
+spec:
+  group: agent.managed.io
+  names:
+    kind: AgentTask
+    listKind: AgentTaskList
+    plural: agenttasks
+    singular: agenttask
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .spec.agentRef.name
+      name: Agent
+      type: string
+    - jsonPath: .status.attempts
+      name: Attempts
+      type: integer
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec defines the desired task configuration.
+            properties:
+              agentRef:
+                description: agentRef references the ManagedAgent that runs this task.
+                properties:
+                  name:
+                    default: ""
+                    description: |-
+                      Name of the referent.
+                      This field is effectively required, but due to backwards compatibility is
+                      allowed to be empty. Instances of this type with an empty value here are
+                      almost certainly wrong.
+                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                    type: string
+                type: object
+                x-kubernetes-map-type: atomic
+              callback:
+                description: callback optionally posts the result to an external URL.
+                properties:
+                  secretRef:
+                    description: secretRef references a Secret key holding the bearer
+                      token for the callback request.
+                    properties:
+                      key:
+                        description: The key of the secret to select from.  Must be
+                          a valid secret key.
+                        type: string
+                      name:
+                        default: ""
+                        description: |-
+                          Name of the referent.
+                          This field is effectively required, but due to backwards compatibility is
+                          allowed to be empty. Instances of this type with an empty value here are
+                          almost certainly wrong.
+                          More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                        type: string
+                      optional:
+                        description: Specify whether the Secret or its key must be
+                          defined
+                        type: boolean
+                    required:
+                    - key
+                    type: object
+                    x-kubernetes-map-type: atomic
+                  url:
+                    description: url receives the task result via HTTP POST on completion.
+                    type: string
+                required:
+                - url
+                type: object
+              input:
+                description: input is the opaque task payload forwarded to the runtime.
+                type: object
+                x-kubernetes-preserve-unknown-fields: true
+              priority:
+                default: 0
+                description: priority orders pending tasks; higher values run first.
+                format: int32
+                type: integer
+              retry:
+                description: retry configures automatic re-runs on failure or timeout.
+                properties:
+                  backoffSeconds:
+                    default: 10
+                    description: backoffSeconds is the delay between retry attempts.
+                    format: int64
+                    type: integer
+                  maxRetries:
+                    default: 0
+                    description: maxRetries is the number of extra attempts after
+                      the first failure.
+                    format: int32
+                    type: integer
+                type: object
+              sessionRef:
+                description: sessionRef optionally binds the task to an AgentSession
+                  for continuity.
+                properties:
+                  name:
+                    default: ""
+                    description: |-
+                      Name of the referent.
+                      This field is effectively required, but due to backwards compatibility is
+                      allowed to be empty. Instances of this type with an empty value here are
+                      almost certainly wrong.
+                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                    type: string
+                type: object
+                x-kubernetes-map-type: atomic
+              timeoutSeconds:
+                default: 300
+                description: timeoutSeconds bounds a single attempt's runtime window.
+                format: int64
+                type: integer
+            required:
+            - agentRef
+            - input
+            type: object
+          status:
+            description: status reports the observed task state.
+            properties:
+              assignedPod:
+                description: assignedPod is the runtime Pod currently running the
+                  task.
+                type: string
+              assignedPodIP:
+                description: assignedPodIP is the address of the runtime Pod running
+                  the task.
+                type: string
+              attempts:
+                description: attempts counts how many attempts have been started.
+                format: int32
+                type: integer
+              completionTime:
+                description: completionTime is when the task reached a terminal phase.
+                format: date-time
+                type: string
+              conditions:
+                description: conditions represent the latest available observations
+                  of the task's state.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              observedGeneration:
+                description: observedGeneration is the spec generation last reconciled.
+                format: int64
+                type: integer
+              output:
+                description: output is the runtime-reported result payload on success.
+                type: object
+                x-kubernetes-preserve-unknown-fields: true
+              phase:
+                description: phase is the coarse task lifecycle state.
+                type: string
+              startTime:
+                description: startTime is when the current attempt began.
+                format: date-time
+                type: string
+              usage:
+                description: usage reports token consumption when the runtime provides
+                  it.
+                properties:
+                  inputTokens:
+                    description: inputTokens is the runtime-reported prompt token
+                      count.
+                    format: int64
+                    type: integer
+                  outputTokens:
+                    description: outputTokens is the runtime-reported completion token
+                      count.
+                    format: int64
+                    type: integer
+                type: object
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
