@@ -1,6 +1,9 @@
 # Kube-API-Linter config (pattern: prometheus-operator .golangci-kal.yml).
 # nobools is intentionally disabled: AgentToolSpec.Enabled *bool is an
 # approved API design (spec 2026-11-30-builtin-tools-design.md §2).
+# nophase is intentionally disabled: Status.Phase on ManagedAgent/AgentTask/
+# AgentSession is the established API contract (controllers and e2e assert on
+# it); migrating to conditions would be a breaking API redesign.
 version: "2"
 run:
   go: "1.26"
@@ -31,6 +34,7 @@ linters:
             # Disable everything not explicitly enabled above (prom-op pattern).
             # nobools stays off: AgentToolSpec.Enabled *bool is approved API design
             # (spec 2026-11-30-builtin-tools-design.md §2).
+            # nophase stays off: Status.Phase is the established API contract.
             disable:
               - "*"
           lintersConfig:
