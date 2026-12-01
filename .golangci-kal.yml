@@ -20,6 +20,7 @@ linters:
               - "conflictingmarkers"
               - "duplicatemarkers"
               - "forbiddenmarkers"
+              - "statusoptional"
               - "statussubresource"
               - "uniquemarkers"
             # Disable everything not explicitly enabled above (prom-op pattern).
