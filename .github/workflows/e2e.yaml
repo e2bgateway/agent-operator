@@ -6,8 +6,8 @@ jobs:
   kind-e2e:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         # 1.27: the pinned agent-sandbox commit's go.mod declares
         # `toolchain go1.27.3`; building its controller must not depend on
         # setup-go's GOTOOLCHAIN auto-download behavior.
