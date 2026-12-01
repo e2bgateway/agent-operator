@@ -112,6 +112,19 @@ docs: manifests ## Generate API reference documentation.
 bundle: manifests ## Generate the deployment bundle.
 	scripts/generate-bundle.sh
 
+##########
+##@ Helm
+##########
+
+.PHONY: helm-sync
+helm-sync: ## Sync CRDs and RBAC rules from config/ into the helm chart.
+	hack/helm-sync.sh
+
+.PHONY: helm-lint
+helm-lint: helm-sync ## Lint and render the helm chart.
+	helm lint helm/agent-operator
+	helm template agent-operator helm/agent-operator >/dev/null
+
 ##############
 ##@ Checking
 ##############
