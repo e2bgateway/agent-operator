@@ -127,7 +127,7 @@ func TestBuildConfigMapBuiltinDefaultSchema(t *testing.T) {
 	require.NoError(t, err)
 	var parsed struct {
 		Tools []struct {
-			Name        string                 `json:"name"`
+			Name        string         `json:"name"`
 			InputSchema map[string]any `json:"inputSchema"`
 		} `json:"tools"`
 	}

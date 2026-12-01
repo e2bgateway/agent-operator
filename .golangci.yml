@@ -65,3 +65,16 @@ linters:
   exclusions:
     paths:
       - pkg/apis/agent/v1alpha1/zz_generated.deepcopy.go
+formatters:
+  enable:
+    - gci
+  settings:
+    gci:
+      sections:
+        - standard
+        - default
+        - prefix(github.com/e2bgateway/agent-operator)
+  exclusions:
+    generated: strict
+    paths:
+      - zz_generated.*\.go$
