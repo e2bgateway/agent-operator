@@ -26,6 +26,7 @@ const (
 
 type AgentSessionSpec struct {
 	// agentRef references the ManagedAgent that owns this session.
+	// +required
 	AgentRef corev1.LocalObjectReference `json:"agentRef"`
 	// idleTimeoutSeconds is the inactivity window after which the session idles.
 	// +optional
@@ -62,10 +63,13 @@ type AgentSessionStatus struct {
 type AgentSession struct {
 	metav1.TypeMeta `json:",inline"`
 	// metadata is the standard object metadata.
+	// +optional
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 	// spec defines the desired session configuration.
+	// +optional
 	Spec AgentSessionSpec `json:"spec,omitempty"`
 	// status reports the observed session state.
+	// +optional
 	Status AgentSessionStatus `json:"status,omitempty"`
 }
 

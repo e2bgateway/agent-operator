@@ -22,6 +22,7 @@ import (
 // EgressRule allows traffic to a CIDR on the given ports.
 type EgressRule struct {
 	// cidr is the destination network block.
+	// +required
 	CIDR string `json:"cidr"`
 	// ports lists allowed destination ports; empty means all ports.
 	// +optional
@@ -31,6 +32,7 @@ type EgressRule struct {
 // AgentPolicySpec defines execution constraints for selected agents.
 type AgentPolicySpec struct {
 	// selector matches ManagedAgents in the same namespace.
+	// +required
 	Selector metav1.LabelSelector `json:"selector"`
 	// allowedTools whitelists tool names; empty means all tools allowed.
 	// +optional
@@ -63,10 +65,13 @@ type AgentPolicyStatus struct {
 type AgentPolicy struct {
 	metav1.TypeMeta `json:",inline"`
 	// metadata is the object metadata.
+	// +optional
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 	// spec defines the policy constraints.
+	// +optional
 	Spec AgentPolicySpec `json:"spec,omitempty"`
 	// status reports the observed policy state.
+	// +optional
 	Status AgentPolicyStatus `json:"status,omitempty"`
 }
 

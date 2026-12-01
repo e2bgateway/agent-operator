@@ -22,30 +22,36 @@ import (
 
 type MCPToolSpec struct {
 	// endpoint is the MCP server endpoint URL.
+	// +required
 	Endpoint string `json:"endpoint"`
 	// transport selects the MCP transport protocol.
 	// +kubebuilder:validation:Enum=sse;http;stdio
 	// +kubebuilder:default=http
+	// +optional
 	Transport string `json:"transport,omitempty"`
 }
 
 type HTTPToolSpec struct {
 	// url is the HTTP tool endpoint URL.
+	// +required
 	URL string `json:"url"`
 	// method is the HTTP method used to invoke the tool.
 	// +kubebuilder:default=POST
+	// +optional
 	Method string `json:"method,omitempty"`
 }
 
 type BuiltinToolSpec struct {
 	// name selects the builtin tool implementation.
 	// +kubebuilder:validation:Enum=bash;read;write;edit;glob;grep;web_fetch;web_search;todo_write;mark_artifacts
+	// +required
 	Name string `json:"name"`
 }
 
 type AgentToolSpec struct {
 	// type selects the tool backend kind.
 	// +kubebuilder:validation:Enum=mcp;http;shell;builtin
+	// +required
 	Type string `json:"type"`
 	// mcp configures an MCP backend (type=mcp).
 	// +optional
@@ -93,10 +99,13 @@ type AgentToolStatus struct {
 type AgentTool struct {
 	metav1.TypeMeta `json:",inline"`
 	// metadata is the standard object metadata.
+	// +optional
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 	// spec defines the desired tool configuration.
+	// +optional
 	Spec AgentToolSpec `json:"spec,omitempty"`
 	// status reports the observed tool state.
+	// +optional
 	Status AgentToolStatus `json:"status,omitempty"`
 }
 

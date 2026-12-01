@@ -23,12 +23,16 @@ import (
 // AgentRevisionSpec captures one version of a ManagedAgent's configuration.
 type AgentRevisionSpec struct {
 	// agentRef references the owning ManagedAgent.
+	// +required
 	AgentRef corev1.LocalObjectReference `json:"agentRef"`
 	// revision is the monotonically increasing version number.
+	// +required
 	Revision int64 `json:"revision"`
 	// specHash is the fnv64a hash of the snapshotted spec.
+	// +required
 	SpecHash string `json:"specHash"`
 	// specSnapshot is the full ManagedAgentSpec JSON at this revision.
+	// +required
 	SpecSnapshot runtime.RawExtension `json:"specSnapshot"`
 }
 
@@ -51,10 +55,13 @@ type AgentRevisionStatus struct {
 type AgentRevision struct {
 	metav1.TypeMeta `json:",inline"`
 	// metadata is the object metadata.
+	// +optional
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 	// spec defines the revision content.
+	// +optional
 	Spec AgentRevisionSpec `json:"spec,omitempty"`
 	// status reports the observed revision state.
+	// +optional
 	Status AgentRevisionStatus `json:"status,omitempty"`
 }
 

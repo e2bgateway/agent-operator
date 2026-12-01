@@ -35,6 +35,7 @@ type QuotaList struct {
 // AgentQuotaSpec defines namespace quota hard limits.
 type AgentQuotaSpec struct {
 	// hard lists the enforced upper bounds. A value of 0 means unlimited.
+	// +required
 	Hard QuotaList `json:"hard"`
 }
 
@@ -60,10 +61,13 @@ type AgentQuotaStatus struct {
 type AgentQuota struct {
 	metav1.TypeMeta `json:",inline"`
 	// metadata is the object metadata.
+	// +optional
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 	// spec defines the quota limits.
+	// +optional
 	Spec AgentQuotaSpec `json:"spec,omitempty"`
 	// status reports the observed usage.
+	// +optional
 	Status AgentQuotaStatus `json:"status,omitempty"`
 }
 

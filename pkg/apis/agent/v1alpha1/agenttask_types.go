@@ -52,6 +52,7 @@ type RetryPolicy struct {
 
 type CallbackSpec struct {
 	// url receives the task result via HTTP POST on completion.
+	// +required
 	URL string `json:"url"`
 	// secretRef references a Secret key holding the bearer token for the callback request.
 	// +optional
@@ -60,8 +61,10 @@ type CallbackSpec struct {
 
 type AgentTaskSpec struct {
 	// agentRef references the ManagedAgent that runs this task.
+	// +required
 	AgentRef corev1.LocalObjectReference `json:"agentRef"`
 	// input is the opaque task payload forwarded to the runtime.
+	// +required
 	Input runtime.RawExtension `json:"input"`
 	// sessionRef optionally binds the task to an AgentSession for continuity.
 	// +optional
@@ -84,8 +87,10 @@ type AgentTaskSpec struct {
 
 type TaskUsage struct {
 	// inputTokens is the runtime-reported prompt token count.
+	// +optional
 	InputTokens int64 `json:"inputTokens"`
 	// outputTokens is the runtime-reported completion token count.
+	// +optional
 	OutputTokens int64 `json:"outputTokens"`
 }
 
@@ -132,10 +137,13 @@ type AgentTaskStatus struct {
 type AgentTask struct {
 	metav1.TypeMeta `json:",inline"`
 	// metadata is the standard object metadata.
+	// +optional
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 	// spec defines the desired task configuration.
+	// +optional
 	Spec AgentTaskSpec `json:"spec,omitempty"`
 	// status reports the observed task state.
+	// +optional
 	Status AgentTaskStatus `json:"status,omitempty"`
 }
 

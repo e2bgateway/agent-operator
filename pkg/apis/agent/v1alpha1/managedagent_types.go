@@ -35,8 +35,10 @@ const (
 
 type ModelSpec struct {
 	// endpoint is the OpenAI-compatible endpoint, e.g. http://vllm.llm.svc:8000/v1
+	// +required
 	Endpoint string `json:"endpoint"`
 	// name is the model identifier passed to the runtime.
+	// +required
 	Name string `json:"name"`
 	// apiKeySecretRef references a Secret key holding the model API key.
 	// +optional
@@ -45,18 +47,21 @@ type ModelSpec struct {
 
 type ToolReference struct {
 	// toolRef references an AgentTool in the same namespace.
+	// +required
 	ToolRef corev1.LocalObjectReference `json:"toolRef"`
 }
 
 type SandboxSpec struct {
 	// templateRef references a SIG Apps agent-sandbox SandboxTemplate whose
 	// blueprint is copied into each task's Sandbox.
+	// +required
 	TemplateRef corev1.LocalObjectReference `json:"templateRef"`
 }
 
 type StorageSpec struct {
 	// sessionSize is the capacity of the shared session PVC.
 	// +kubebuilder:default="10Gi"
+	// +optional
 	SessionSize resource.Quantity `json:"sessionSize,omitempty"`
 	// storageClassName selects the StorageClass for the session PVC.
 	// +optional
@@ -69,12 +74,14 @@ type StorageSpec struct {
 
 type ManagedAgentSpec struct {
 	// image is the agent runtime container image.
+	// +required
 	Image string `json:"image"`
 	// replicas is the desired number of runtime Pods.
 	// +kubebuilder:default=1
 	// +optional
 	Replicas *int32 `json:"replicas,omitempty"`
 	// model configures the LLM backend the runtime talks to.
+	// +required
 	Model ModelSpec `json:"model"`
 	// systemPrompt is prepended to every task's runtime configuration.
 	// +optional
@@ -127,10 +134,13 @@ type ManagedAgentStatus struct {
 type ManagedAgent struct {
 	metav1.TypeMeta `json:",inline"`
 	// metadata is the standard object metadata.
+	// +optional
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 	// spec defines the desired agent configuration.
+	// +optional
 	Spec ManagedAgentSpec `json:"spec,omitempty"`
 	// status reports the observed agent state.
+	// +optional
 	Status ManagedAgentStatus `json:"status,omitempty"`
 }
 
