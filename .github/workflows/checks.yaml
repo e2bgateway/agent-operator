@@ -20,6 +20,7 @@ jobs:
       - name: Helm chart
         run: |
           make helm-sync
+          git add -N helm/
           git diff --exit-code helm/
           helm lint helm/agent-operator
           helm template agent-operator helm/agent-operator >/dev/null

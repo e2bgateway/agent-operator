@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Sync controller-gen output (config/) into the helm chart: CRDs verbatim,
 # ClusterRole rules extracted from config/rbac/role.yaml. Run after
-# `make manifests`. CI checks drift with `make helm-sync && git diff --exit-code helm/`.
+# `make manifests`. CI checks drift with
+# `make helm-sync && git add -N helm/ && git diff --exit-code helm/`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 CHART=helm/agent-operator
