@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"sort"
+	"slices"
 )
 
 func readBody(r *http.Request, limit int64) ([]byte, error) {
@@ -25,4 +25,4 @@ func (nopCloser) Close() error { return nil }
 
 func bytesReader(b []byte) io.Reader { return bytes.NewReader(b) }
 
-func sortStrings(s []string) { sort.Strings(s) }
+func sortStrings(s []string) { slices.Sort(s) }

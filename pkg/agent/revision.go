@@ -1,11 +1,12 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
-	"sort"
+	"slices"
 	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
@@ -69,7 +70,9 @@ func (r *ManagedAgentReconciler) reconcileRevision(ctx context.Context, a *agent
 			mine = append(mine, rev)
 		}
 	}
-	sort.Slice(mine, func(i, j int) bool { return mine[i].Spec.Revision < mine[j].Spec.Revision })
+	slices.SortFunc(mine, func(a, b agentv1alpha1.AgentRevision) int {
+		return cmp.Compare(a.Spec.Revision, b.Spec.Revision)
+	})
 	// Match against any retained revision, not just the newest: after a
 	// rollback the restored spec matches an older revision, and creating a
 	// fresh revision here would immediately roll forward past the target.
