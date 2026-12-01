@@ -10,6 +10,7 @@ linters:
     - godot
     - godoclint
     - iface
+    - importas
     - iotamixing
     - misspell
     - modernize
@@ -30,6 +31,27 @@ linters:
               desc: Should be replaced with standard lib errors or fmt.Errorf
             - pkg: sort
               desc: Should be replaced with slices package
+    importas:
+      alias:
+        # Kubernetes
+        - pkg: k8s.io/api/core/v1
+          alias: corev1
+        - pkg: k8s.io/api/apps/v1
+          alias: appsv1
+        - pkg: k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1
+          alias: apiextensionsv1
+        - pkg: k8s.io/apimachinery/pkg/apis/meta/v1
+          alias: metav1
+        - pkg: k8s.io/apimachinery/pkg/api/errors
+          alias: apierrors
+        - pkg: k8s.io/apimachinery/pkg/util/errors
+          alias: kerrors
+        # Controller Runtime
+        - pkg: sigs.k8s.io/controller-runtime
+          alias: ctrl
+        # Agent Operator
+        - pkg: github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1
+          alias: agentv1alpha1
     modernize:
       disable:
         - omitzero
