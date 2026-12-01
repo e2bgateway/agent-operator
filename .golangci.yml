@@ -9,6 +9,7 @@ linters:
     - iotamixing
     - misspell
     - nilnesserr
+    - recvcheck
     - unconvert
     - unused
     - whitespace
