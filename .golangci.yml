@@ -6,6 +6,7 @@ run:
 linters:
   enable:
     - depguard
+    - iotamixing
     - misspell
     - unconvert
     - unused
