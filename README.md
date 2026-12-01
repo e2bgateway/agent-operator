@@ -41,18 +41,9 @@ it with the same discipline as the infrastructure it runs on.
 
 ## 🧭 How it works
 
-```
-  ManagedAgent ───────►  agent ctrl ──► StatefulSet / Service / ConfigMap / PVC
-  AgentTool    ───────►  tool ctrl  ──► toolserver config (hot reload)
-  AgentTask    ───────►  task ctrl  ──► [Sandbox Ready] ──► POST /tasks ──► runtime Pod
-  AgentSession ───────►  session ctrl ─► PVC-backed continuity
-  AgentPolicy  ───────►  policy ctrl ──► tool whitelist + NetworkPolicy
-  AgentQuota   ───────►  quota ctrl ──► admission budgets
-                              │
-                              ▼
-                    agent-toolserver :8090
-                    REST /tools/* · MCP /mcp
-```
+<p align="center">
+  <img src="docs/architecture.png" alt="agent-operator architecture: external calls & data flow, CRDs → controllers → rendered desired state, deployment & operations flow" width="100%">
+</p>
 
 The operator never runs agent code itself — it renders desired state and
 drives the runtime HTTP contract. Gateway integration is delegated to

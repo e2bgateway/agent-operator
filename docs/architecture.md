@@ -1,5 +1,7 @@
 # agent-operator Architecture
 
+![agent-operator architecture](architecture.png)
+
 Kubernetes operator for managed AI agents, part of the e2bgateway platform.
 Engineering layout follows prometheus-operator conventions: separate API and
 client modules, per-resource packages, pure desired-state builders,
