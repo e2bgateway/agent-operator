@@ -84,10 +84,10 @@ linters:
   exclusions:
     generated: strict
     rules:
-      # Ported upstream file retains the prometheus-operator copyright header.
+      # Ported upstream files retain the prometheus-operator copyright header.
       - linters:
           - goheader
-        path: internal/goruntime/memory\.go
+        path: internal/(goruntime/memory|metrics/metrics)\.go
     paths:
       - zz_generated.*\.go$
 formatters:

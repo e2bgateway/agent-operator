@@ -25,9 +25,11 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/e2bgateway/agent-operator/internal/goruntime"
+	"github.com/e2bgateway/agent-operator/internal/metrics"
 	agentctrl "github.com/e2bgateway/agent-operator/pkg/agent"
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 	govctrl "github.com/e2bgateway/agent-operator/pkg/governance"
@@ -54,6 +56,9 @@ func main() {
 	flag.Parse()
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 	goruntime.SetMemLimit(ctrl.Log, memlimitRatio)
+	// Augment (not replace) the controller-runtime registry: it already
+	// carries workqueue/client-go metrics registered at init time.
+	metrics.Register(ctrlmetrics.Registry, "agent_operator")
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:                 scheme,
