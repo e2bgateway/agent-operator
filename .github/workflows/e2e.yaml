@@ -20,7 +20,13 @@ jobs:
           kind load docker-image agent-operator:dev mock-runtime:dev agent-toolserver:dev --name agent-e2e
       - name: Deploy and run e2e
         run: |
-          kubectl apply -k config/kind-e2e
+          # Helm install path (mirrors CI). Release name agent-operator keeps resource
+          # names identical to the kustomize manifests; toolserver stays in default ns
+          # for the e2e framework; kind's local-path storage needs RWO.
+          helm install agent-operator ./helm/agent-operator \
+            -n agent-system --create-namespace \
+            --set toolserver.namespace=default \
+            --set toolserver.persistence.accessMode=ReadWriteOnce
           kubectl -n agent-system rollout status deployment/agent-operator --timeout=180s
           # Gate on the tool server too: its workspace PVC can take ~1m to
           # provision (mirrors hack/e2e.sh).
