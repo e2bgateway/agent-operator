@@ -21,6 +21,7 @@ linters:
               - "duplicatemarkers"
               - "forbiddenmarkers"
               - "jsontags"
+              - "optionalorrequired"
               - "statusoptional"
               - "statussubresource"
               - "uniquemarkers"
