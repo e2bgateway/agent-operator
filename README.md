@@ -1,6 +1,6 @@
 <div align="center">
 
-# ⚓ agent-operator
+# ⚓ agent-operator: Open Managed AI Agents
 
 **The Kubernetes-native platform for managed AI agents.**
 
