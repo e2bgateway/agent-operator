@@ -153,7 +153,7 @@ func (f *Framework) CreateAgent(ctx context.Context, name string, toolNames []st
 	return err
 }
 
-func ptrInt32(i int32) *int32 { return &i }
+func ptrInt32(i int32) *int32 { return new(i) }
 
 func (f *Framework) UpdateAgentPrompt(ctx context.Context, name, prompt string) error {
 	var a agentv1alpha1.ManagedAgent

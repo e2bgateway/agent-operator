@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -102,12 +103,7 @@ func (f *fakeRuntime) submitted(id string) (pkgruntime.TaskRequest, bool) {
 func (f *fakeRuntime) receivedDelete(id string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for _, d := range f.deleted {
-		if d == id {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(f.deleted, id)
 }
 
 func createReadyAgent(t *testing.T, name string) {

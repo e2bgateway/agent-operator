@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"time"
@@ -56,9 +57,7 @@ func callTool(name string, args any, sessionID string) (any, error) {
 	var flat map[string]any
 	_ = json.Unmarshal(body, &flat)
 	if am, ok := args.(map[string]any); ok {
-		for k, v := range am {
-			flat[k] = v
-		}
+		maps.Copy(flat, am)
 	}
 	delete(flat, "args")
 	body, _ = json.Marshal(flat)

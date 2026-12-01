@@ -128,12 +128,12 @@ func TestBuildConfigMapBuiltinDefaultSchema(t *testing.T) {
 	var parsed struct {
 		Tools []struct {
 			Name        string                 `json:"name"`
-			InputSchema map[string]interface{} `json:"inputSchema"`
+			InputSchema map[string]any `json:"inputSchema"`
 		} `json:"tools"`
 	}
 	require.NoError(t, yaml.Unmarshal([]byte(cm.Data["config.yaml"]), &parsed))
 	require.Len(t, parsed.Tools, 1)
-	props, ok := parsed.Tools[0].InputSchema["properties"].(map[string]interface{})
+	props, ok := parsed.Tools[0].InputSchema["properties"].(map[string]any)
 	require.True(t, ok, "builtin entry must carry a default inputSchema")
 	require.Contains(t, props, "command")
 }

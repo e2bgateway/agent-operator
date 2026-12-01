@@ -9,7 +9,6 @@ import (
 
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
-	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/config"
@@ -66,7 +65,7 @@ func TestMain(m *testing.M) {
 		Metrics: metricsserver.Options{BindAddress: "0"},
 		// Tests register per-test AgentTask controllers on this manager;
 		// controller-runtime enforces unique names unless skipped.
-		Controller: config.Controller{SkipNameValidation: ptr.To(true)},
+		Controller: config.Controller{SkipNameValidation: new(true)},
 	})
 	if err != nil {
 		panic(err)

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -43,10 +44,7 @@ func (s *server) handleRead(w http.ResponseWriter, r *http.Request, dir string) 
 	content := string(data)
 	if req.Offset > 0 || req.Limit > 0 {
 		lines := strings.Split(content, "\n")
-		start := req.Offset
-		if start > len(lines) {
-			start = len(lines)
-		}
+		start := min(req.Offset, len(lines))
 		end := len(lines)
 		if req.Limit > 0 && start+req.Limit < end {
 			end = start + req.Limit
@@ -135,11 +133,9 @@ func (s *server) handleGlob(w http.ResponseWriter, r *http.Request, dir string) 
 		writeErr(w, http.StatusBadRequest, "pattern required")
 		return
 	}
-	for _, seg := range strings.Split(req.Pattern, string(os.PathSeparator)) {
-		if seg == ".." {
-			writeErr(w, http.StatusBadRequest, "pattern escapes session workspace")
-			return
-		}
+	if slices.Contains(strings.Split(req.Pattern, string(os.PathSeparator)), "..") {
+		writeErr(w, http.StatusBadRequest, "pattern escapes session workspace")
+		return
 	}
 	matches, err := filepath.Glob(filepath.Join(dir, req.Pattern))
 	if err != nil {

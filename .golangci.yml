@@ -9,6 +9,7 @@ linters:
     - exptostd
     - iotamixing
     - misspell
+    - modernize
     - nilnesserr
     - recvcheck
     - unconvert
@@ -26,6 +27,9 @@ linters:
               desc: Should be replaced with standard lib errors or fmt.Errorf
             - pkg: sort
               desc: Should be replaced with slices package
+    modernize:
+      disable:
+        - omitzero
     revive:
       rules:
         - name: exported
