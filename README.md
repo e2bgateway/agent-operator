@@ -8,6 +8,7 @@ Declarative agents · push-dispatched tasks · MCP tool ecosystem · governance 
 
 [![checks](https://github.com/e2bgateway/agent-operator/actions/workflows/checks.yaml/badge.svg)](https://github.com/e2bgateway/agent-operator/actions/workflows/checks.yaml)
 [![e2e](https://github.com/e2bgateway/agent-operator/actions/workflows/e2e.yaml/badge.svg)](https://github.com/e2bgateway/agent-operator/actions/workflows/e2e.yaml)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Go 1.26](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](go.mod)
 [![controller-runtime](https://img.shields.io/badge/controller--runtime-v0.25-326CE5?logo=kubernetes&logoColor=white)](https://github.com/kubernetes-sigs/controller-runtime)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](.github/PULL_REQUEST_TEMPLATE.md)
