@@ -17,7 +17,7 @@ spec:
         - name: manager
           image: agent-operator:dev
           imagePullPolicy: IfNotPresent
-          args: ["--metrics-bind-address=:8080", "--health-probe-bind-address=:8081"]
+          args: ["--metrics-bind-address=:8080", "--health-probe-bind-address=:8081", "--leader-elect=true"]
           ports:
             - {name: metrics, containerPort: 8080}
             - {name: probes, containerPort: 8081}

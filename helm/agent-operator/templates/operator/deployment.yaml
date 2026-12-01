@@ -36,6 +36,7 @@ spec:
             - --metrics-bind-address=:8080
             - --health-probe-bind-address=:8081
             - --auto-gomemlimit-ratio={{ .Values.operator.autoGomemlimitRatio }}
+            - --leader-elect={{ .Values.operator.leaderElect }}
           ports:
             - name: metrics
               containerPort: 8080

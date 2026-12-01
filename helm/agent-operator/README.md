@@ -23,6 +23,19 @@ The upstream agent-sandbox CRDs (Sandbox/SandboxTemplate) are NOT part of this
 chart; install them with `hack/install-agent-sandbox.sh` when sandboxed tasks
 are needed.
 
+## High availability
+
+`operator.leaderElect` defaults to `true` (controller-runtime lease
+`agent-operator.managed.io`). `operator.replicas > 1` is only safe with
+leader election enabled — exactly one manager is active at a time.
+
+## Upgrade caveats
+
+- `toolserver.persistence.size`/`accessMode` changes fail on `helm upgrade`
+  (PVC spec is immutable); migrate the PVC manually if needed.
+- A custom `toolserver.namespace` must already exist — the chart does not
+  create namespaces.
+
 ## Tool server
 
 Enabled by default (`toolserver.enabled`). For single-node kind clusters set

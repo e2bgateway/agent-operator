@@ -2,7 +2,9 @@ nameOverride: ""
 fullnameOverride: ""
 
 operator:
+  # replicas > 1 requires leaderElect: true (only one active manager).
   replicas: 1
+  leaderElect: true
   image:
     repository: agent-operator
     tag: dev

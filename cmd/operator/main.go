@@ -51,19 +51,23 @@ func main() {
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "health probe bind address")
 	var memlimitRatio float64
 	flag.Float64Var(&memlimitRatio, "auto-gomemlimit-ratio", 0.0, "The ratio of reserved GOMEMLIMIT memory to the detected maximum container or system memory. The value should be greater than 0.0 and less than 1.0. Default: 0.0 (disabled).")
+	var leaderElect bool
+	flag.BoolVar(&leaderElect, "leader-elect", false, "Enable leader election for controller manager. Enabling this will ensure there is only one active controller manager.")
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 	goruntime.SetMemLimit(ctrl.Log, memlimitRatio)
 	// Augment (not replace) the controller-runtime registry: it already
-	// carries workqueue/client-go metrics registered at init time.
-	metrics.Register(ctrlmetrics.Registry, "agent_operator")
+	// carries Go/process/workqueue/client-go metrics from init time.
+	metrics.RegisterBuildInfo(ctrlmetrics.Registry, "agent_operator")
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:                 scheme,
 		Metrics:                metricsserver.Options{BindAddress: metricsAddr},
 		HealthProbeBindAddress: probeAddr,
+		LeaderElection:         leaderElect,
+		LeaderElectionID:       "agent-operator.managed.io",
 	})
 	if err != nil {
 		ctrl.Log.Error(err, "unable to start manager")
