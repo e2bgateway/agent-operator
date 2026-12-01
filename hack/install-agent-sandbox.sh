@@ -15,12 +15,24 @@
 # the core Deployment with that flag).
 set -euo pipefail
 
-SRC=${AGENT_SANDBOX_SRC:-/Users/dongjiang/Documents/go/src/sigs.k8s.io/kubernetes-sigs/agent-sandbox}
+SRC=${AGENT_SANDBOX_SRC:-}
+# Pinned upstream commit used when no local checkout is given (CI). Keep in
+# sync with the vendored CRDs in config/crd/external (see its README.md).
+REPO=${AGENT_SANDBOX_REPO:-https://github.com/kubernetes-sigs/agent-sandbox}
+REF=${AGENT_SANDBOX_REF:-7ea8b7370a0b895a63255d1d4dcf60c8936bf363}
 CLUSTER=${AGENT_SANDBOX_CLUSTER:-agent-e2e}
 IMAGE=agent-sandbox-controller:dev
 CONTAINER_CLI=${CONTAINER_CLI:-docker}
 
-if [[ ! -d "$SRC" ]]; then
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
+if [[ -z "$SRC" ]]; then
+  SRC="$TMP/agent-sandbox"
+  echo "no AGENT_SANDBOX_SRC; cloning $REPO @ $REF" >&2
+  git clone --filter=blob:none "$REPO" "$SRC"
+  git -C "$SRC" checkout --detach "$REF"
+elif [[ ! -d "$SRC" ]]; then
   echo "agent-sandbox checkout not found at $SRC (set AGENT_SANDBOX_SRC)" >&2
   exit 1
 fi

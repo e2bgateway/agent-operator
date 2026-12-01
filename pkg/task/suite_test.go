@@ -41,11 +41,11 @@ func TestMain(m *testing.M) {
 	testEnv = &envtest.Environment{
 		CRDDirectoryPaths: []string{
 			filepath.Join("..", "..", "config", "crd", "bases"),
-			// agent-sandbox CRDs from the local upstream checkout. envtest
-			// installs the CRDs only (no sandbox controller); tests drive
-			// Sandbox status by hand.
-			"/Users/dongjiang/Documents/go/src/sigs.k8s.io/kubernetes-sigs/agent-sandbox/k8s/crds/agents.x-k8s.io_sandboxes.yaml",
-			"/Users/dongjiang/Documents/go/src/sigs.k8s.io/kubernetes-sigs/agent-sandbox/k8s/crds/extensions.agents.x-k8s.io_sandboxtemplates.yaml",
+			// agent-sandbox CRDs vendored in-repo (see config/crd/external/
+			// README.md for provenance). envtest installs the CRDs only (no
+			// sandbox controller); tests drive Sandbox status by hand.
+			filepath.Join("..", "..", "config", "crd", "external", "agents.x-k8s.io_sandboxes.yaml"),
+			filepath.Join("..", "..", "config", "crd", "external", "extensions.agents.x-k8s.io_sandboxtemplates.yaml"),
 		},
 		ErrorIfCRDPathMissing: true,
 	}
