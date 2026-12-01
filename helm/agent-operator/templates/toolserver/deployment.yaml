@@ -1,0 +1,94 @@
+{{- if .Values.toolserver.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-toolserver
+  namespace: {{ .Values.toolserver.namespace | default .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: agent-toolserver
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agent-toolserver
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: agent-toolserver
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+      containers:
+        - name: tool-server
+          image: "{{ .Values.toolserver.image.repository }}:{{ .Values.toolserver.image.tag }}"
+          imagePullPolicy: {{ .Values.toolserver.image.pullPolicy }}
+          args: ["--addr=:8090", "--workspace=/workspace", "--config=/etc/toolserver/config.yaml"]
+          ports:
+            - name: http
+              containerPort: 8090
+          env:
+            - name: SEARCH_PROVIDER
+              value: {{ .Values.toolserver.search.provider | quote }}
+            - name: BING_SEARCH_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.toolserver.search.secretName }}
+                  key: token
+                  optional: true
+            - name: TAVILY_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.toolserver.search.secretName }}
+                  key: tavily
+                  optional: true
+            - name: SEARXNG_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ .Values.toolserver.search.configMapName }}
+                  key: searxngUrl
+                  optional: true
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/toolserver
+              readOnly: true
+            - name: workspace
+              mountPath: /workspace
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: agent-toolserver-config
+            optional: true
+        - name: workspace
+          persistentVolumeClaim:
+            claimName: agent-toolserver-workspace
+        - name: tmp
+          emptyDir: {}
+{{- end }}
