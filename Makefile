@@ -19,13 +19,8 @@ ROOT_DIR ?= $(shell pwd)
 TOOLS_BIN_DIR ?= $(CURDIR)/bin
 export PATH := $(TOOLS_BIN_DIR):$(PATH)
 
-# Pinned tool versions. controller-gen matches the binary previously resolved
-# from PATH (k8s.io/* v0.37); setup-envtest tracks controller-runtime
-# release-0.25 (go.mod pins controller-runtime v0.25.3).
-CONTROLLER_GEN_VERSION ?= v0.22.0
-SETUP_ENVTEST_VERSION ?= v0.25.4-0.20261123171039-055e78270477
-GOLANGCI_LINT_VERSION ?= v2.15.0
-
+# Tool versions are pinned in go.mod via scripts/tools.go (prom-op pattern);
+# `go install` without @version resolves them from the main module.
 CONTROLLER_GEN := $(TOOLS_BIN_DIR)/controller-gen
 SETUP_ENVTEST := $(TOOLS_BIN_DIR)/setup-envtest
 GOLANGCI_LINT := $(TOOLS_BIN_DIR)/golangci-lint
@@ -72,13 +67,12 @@ generate: $(CONTROLLER_GEN) ## Generate DeepCopy code and typed client libraries
 	cd $(APIS_DIR) && $(CONTROLLER_GEN) object:headerFile=../../hack/boilerplate.go.txt paths=./...
 	$(MAKE) client
 
-CODE_GENERATOR_VERSION ?= v0.37.3
 K8S_GEN_BINARIES := client-gen lister-gen informer-gen applyconfiguration-gen
 K8S_GEN_BINS := $(addprefix $(TOOLS_BIN_DIR)/,$(K8S_GEN_BINARIES))
 K8S_GEN_ARGS := --go-header-file $(ROOT_DIR)/hack/boilerplate.go.txt --v=1 --logtostderr
 
 $(K8S_GEN_BINS): $(TOOLS_BIN_DIR)/%:
-	GOBIN=$(TOOLS_BIN_DIR) go install k8s.io/code-generator/cmd/$*@v0.37.3
+	GOBIN=$(TOOLS_BIN_DIR) go install k8s.io/code-generator/cmd/$*
 
 .PHONY: client
 client: $(K8S_GEN_BINS) ## Generate typed clientset, informers, listers, applyconfigurations (prom-op pkg/client pattern).
@@ -180,13 +174,13 @@ $(TOOLS_BIN_DIR): ## Create tools binary directory.
 	mkdir -p $(TOOLS_BIN_DIR)
 
 $(CONTROLLER_GEN): | $(TOOLS_BIN_DIR)
-	GOBIN=$(TOOLS_BIN_DIR) go install sigs.k8s.io/controller-tools/cmd/controller-gen@$(CONTROLLER_GEN_VERSION)
+	GOBIN=$(TOOLS_BIN_DIR) go install sigs.k8s.io/controller-tools/cmd/controller-gen
 
 $(SETUP_ENVTEST): | $(TOOLS_BIN_DIR)
-	GOBIN=$(TOOLS_BIN_DIR) go install sigs.k8s.io/controller-runtime/tools/setup-envtest@$(SETUP_ENVTEST_VERSION)
+	GOBIN=$(TOOLS_BIN_DIR) go install sigs.k8s.io/controller-runtime/tools/setup-envtest
 
 $(GOLANGCI_LINT): | $(TOOLS_BIN_DIR)
-	GOBIN=$(TOOLS_BIN_DIR) go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
+	GOBIN=$(TOOLS_BIN_DIR) go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint
 
 $(GOLANGCI_KAL): $(GOLANGCI_LINT)
 	# `custom` reads .custom-gcl.yml from the working directory (no -c flag in v2).

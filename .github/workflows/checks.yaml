@@ -15,8 +15,8 @@ jobs:
         run: go test ./pkg/...
       - name: envtest
         run: |
-          go install sigs.k8s.io/controller-runtime/tools/setup-envtest@latest
-          KUBEBUILDER_ASSETS=$(setup-envtest use 1.37.x -p path) go test ./pkg/agent/... ./pkg/tool/... ./pkg/task/... -count=1
+          GOBIN=$PWD/bin go install sigs.k8s.io/controller-runtime/tools/setup-envtest
+          KUBEBUILDER_ASSETS=$(bin/setup-envtest use 1.37.x -p path) go test ./pkg/agent/... ./pkg/tool/... ./pkg/task/... -count=1
       - name: Lint
         run: make lint
       - name: API lint
