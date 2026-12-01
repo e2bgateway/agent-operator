@@ -20,6 +20,7 @@ linters:
               - "conflictingmarkers"
               - "duplicatemarkers"
               - "forbiddenmarkers"
+              - "uniquemarkers"
             # Disable everything not explicitly enabled above (prom-op pattern).
             # nobools stays off: AgentToolSpec.Enabled *bool is approved API design
             # (spec 2026-11-30-builtin-tools-design.md §2).
