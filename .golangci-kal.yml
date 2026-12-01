@@ -28,6 +28,7 @@ linters:
               - "nofloats"
               - "nomaps"
               - "nonullable"
+              - "noreferences"
               - "optionalorrequired"
               - "statusoptional"
               - "statussubresource"
