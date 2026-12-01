@@ -9,6 +9,7 @@ linters:
     - exptostd
     - godot
     - godoclint
+    - iface
     - iotamixing
     - misspell
     - modernize
