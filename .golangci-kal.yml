@@ -20,6 +20,7 @@ linters:
               - "conflictingmarkers"
               - "duplicatemarkers"
               - "forbiddenmarkers"
+              - "jsontags"
               - "statusoptional"
               - "statussubresource"
               - "uniquemarkers"
