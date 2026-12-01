@@ -23,6 +23,7 @@ linters:
               - "jsontags"
               - "nodurations"
               - "nofloats"
+              - "nomaps"
               - "optionalorrequired"
               - "statusoptional"
               - "statussubresource"
