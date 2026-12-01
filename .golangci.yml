@@ -8,6 +8,7 @@ linters:
     - depguard
     - exptostd
     - godot
+    - godoclint
     - iotamixing
     - misspell
     - modernize
