@@ -1,150 +1,228 @@
-# agent-operator
+<div align="center">
 
-Kubernetes operator for managed AI agents. Part of the e2bgateway platform.
+# ⚓ agent-operator
 
-## CRDs (agent.managed.io/v1alpha1)
+**The Kubernetes-native platform for managed AI agents.**
 
-- **ManagedAgent** — agent workload (StatefulSet + Service + ConfigMap + session PVC)
-- **AgentTool** — tool registry (MCP / HTTP / shell)
-- **AgentTask** — one-shot task with push dispatch, retry, timeout, callback
-- **AgentSession** — stateful session with PVC-backed context continuity
-- **AgentRevision** — immutable spec snapshots with rollback (M3)
-- **AgentPolicy** — tool whitelist + egress NetworkPolicies for selected agents (M3)
-- **AgentQuota** — namespace admission budgets for agents/tasks/tokens (M3)
+Declarative agents · push-dispatched tasks · MCP tool ecosystem · governance · per-task sandbox isolation
 
-Sandbox isolation reuses [SIG Apps agent-sandbox](https://agent-sandbox.sigs.k8s.io/);
-gateway integration uses [agentgateway](https://github.com/agentgateway/agentgateway)
-native CRDs + Gateway API (the operator creates Services; you write HTTPRoutes).
+[![checks](https://github.com/e2bgateway/agent-operator/actions/workflows/checks.yaml/badge.svg)](https://github.com/e2bgateway/agent-operator/actions/workflows/checks.yaml)
+[![e2e](https://github.com/e2bgateway/agent-operator/actions/workflows/e2e.yaml/badge.svg)](https://github.com/e2bgateway/agent-operator/actions/workflows/e2e.yaml)
+[![Go 1.26](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](go.mod)
+[![controller-runtime](https://img.shields.io/badge/controller--runtime-v0.25-326CE5?logo=kubernetes&logoColor=white)](https://github.com/kubernetes-sigs/controller-runtime)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](.github/PULL_REQUEST_TEMPLATE.md)
 
-## Quickstart
+[Quickstart](#-quickstart) · [Architecture](docs/architecture.md) · [API Reference](Documentation/api-reference.md) · [Testing](TESTING.md)
 
-    make docker-build     # build operator, mock runtime, tool-server images
-    make kind-smoke       # M1: ManagedAgent Ready on kind
-    make e2e              # M2-M4: task/session/recovery/revision/quota/sandbox/MCP e2e on kind
+</div>
 
-Deploy to an existing cluster:
+---
 
-    kubectl apply -k config/default   # or: kubectl apply -f bundle.yaml
-    kubectl apply -f example/
+## Why agent-operator
 
-## Runtime contract
+Running AI agents in production is not a Deployment problem — it's a
+*lifecycle* problem: tasks must be dispatched, retried, metered and audited;
+tools must be registered, gated and hot-reloaded; specs must roll back;
+budgets must hold; untrusted code must stay in a sandbox.
 
-Agent images implement: `GET /healthz`, `POST /tasks` (idempotent),
-`GET /tasks/{id}`, `DELETE /tasks/{id}`, `GET /tasks` (in-flight only).
-Config at `/etc/agent/config.yaml`, sessions at `/data/sessions`, port 8080.
-See `pkg/runtime/client.go` and `pkg/mockruntime` for the reference implementation.
+agent-operator models all of that as **seven Kubernetes APIs** and reconciles
+it with the same discipline as the infrastructure it runs on.
 
-## Builtin tools
+| | |
+| --- | --- |
+| 🧠 **Declarative agents** | `ManagedAgent` renders StatefulSet + Service + ConfigMap + session PVC; any image implementing the [runtime contract](#-runtime-contract) is an agent |
+| ⚡ **Task orchestration** | `AgentTask`: idempotent push dispatch, retries, timeouts, callbacks, usage metering, deletion-time cancellation |
+| 🔌 **Tool ecosystem** | `AgentTool` registry (HTTP / MCP / builtin); 10 hardened builtin tools over REST **and** MCP Streamable-HTTP, hot-reloaded |
+| 🛡️ **Governance** | `AgentQuota` admission budgets (agents · tasks · tokens/day), `AgentPolicy` tool whitelists + egress NetworkPolicies |
+| ⏪ **Revisions & rollback** | immutable `AgentRevision` snapshots, hash-deduplicated; one annotation rolls back |
+| 📦 **Sandbox isolation** | per-task [agent-sandbox](https://agent-sandbox.sigs.k8s.io/) `Sandbox` from a `SandboxTemplate`, dispatch gated on Ready |
+| 🏗️ **Production engineering** | leader election, auto GOMEMLIMIT, prometheus-operator-grade lint/API conventions, helm + kustomize from one source of truth, 9-test kind e2e in CI |
 
-`config/default` also deploys the builtin tool server (`agent-toolserver:dev`)
-into the `default` namespace, where agents call `agent-toolserver.<ns>.svc:8090`.
+## 🧭 How it works
+
+```
+  ManagedAgent ───────►  agent ctrl ──► StatefulSet / Service / ConfigMap / PVC
+  AgentTool    ───────►  tool ctrl  ──► toolserver config (hot reload)
+  AgentTask    ───────►  task ctrl  ──► [Sandbox Ready] ──► POST /tasks ──► runtime Pod
+  AgentSession ───────►  session ctrl ─► PVC-backed continuity
+  AgentPolicy  ───────►  policy ctrl ──► tool whitelist + NetworkPolicy
+  AgentQuota   ───────►  quota ctrl ──► admission budgets
+                              │
+                              ▼
+                    agent-toolserver :8090
+                    REST /tools/* · MCP /mcp
+```
+
+The operator never runs agent code itself — it renders desired state and
+drives the runtime HTTP contract. Gateway integration is delegated to
+[agentgateway](https://github.com/agentgateway/agentgateway) + Gateway API:
+the operator creates Services, you write HTTPRoutes.
+
+## 📜 The APIs (`agent.managed.io/v1alpha1`)
+
+| Kind | One-liner |
+| --- | --- |
+| **ManagedAgent** | the agent workload: image, model, tools, sandbox, storage, policy |
+| **AgentTask** | one-shot task: input, retry, timeout, callback, usage |
+| **AgentSession** | stateful session with PVC-backed context continuity |
+| **AgentTool** | tool registry entry: `http` / `mcp` / `builtin`, enabled, approvalPolicy |
+| **AgentRevision** | immutable spec snapshot `<agent>-rev-<n>` |
+| **AgentPolicy** | selector + allowedTools + egress rules |
+| **AgentQuota** | namespace budgets, named `default` (hard `0` = unlimited) |
+
+## 🚀 Quickstart
+
+**Try it on kind** (builds images, installs via helm, runs the full e2e suite):
+
+```bash
+make docker-build
+make e2e          # 9 tests: task · session · recovery · tools · rollback · quota · sandbox · MCP
+```
+
+**Deploy to a cluster:**
+
+```bash
+# helm (recommended)
+helm install agent-operator ./helm/agent-operator -n agent-system --create-namespace
+
+# or kustomize / bundle
+kubectl apply -k config/default        # or: kubectl apply -f bundle.yaml
+kubectl apply -f example/
+```
+
+**Declare an agent, run a task:**
+
+```yaml
+apiVersion: agent.managed.io/v1alpha1
+kind: ManagedAgent
+metadata:
+  name: demo
+spec:
+  image: mock-runtime:dev
+  model: {endpoint: "http://llm:8000/v1", name: my-model}
+  tools: [{toolRef: {name: echo}}]
+```
+
+```bash
+kubectl apply -f example/agenttool.yaml -f example/managedagent.yaml
+kubectl annotate managedagent demo agent.managed.io/rollback-to=1   # roll back anytime
+```
+
+## 🔌 Runtime contract
+
+Agent images implement five endpoints (port `8080`, config at
+`/etc/agent/config.yaml`, sessions at `/data/sessions`):
+
+```
+GET /healthz · POST /tasks (idempotent) · GET /tasks/{id} · GET /tasks · DELETE /tasks/{id}
+```
+
+Reference implementation: [`pkg/mockruntime`](pkg/mockruntime). Operator-side
+client: [`pkg/runtime/client.go`](pkg/runtime/client.go).
+
+---
+
+<details>
+<summary><b>🧰 Builtin tools & MCP adapter</b></summary>
+
+`config/default` deploys the builtin tool server (`agent-toolserver:dev`)
+into the `default` namespace; agents call `agent-toolserver.<ns>.svc:8090`.
 Agents in other namespaces need a tool-server instance deployed there too.
 
-Register the 10-tool catalog with:
-
-    kubectl apply -f example/builtin-tools/
+Register the 10-tool catalog with `kubectl apply -f example/builtin-tools/`:
 
 | Tool (config name) | Endpoint |
 | --- | --- |
-| `bash` | `http://agent-toolserver.default.svc:8090/tools/bash` |
-| `read` | `http://agent-toolserver.default.svc:8090/tools/read` |
-| `write` | `http://agent-toolserver.default.svc:8090/tools/write` |
-| `edit` | `http://agent-toolserver.default.svc:8090/tools/edit` |
-| `glob` | `http://agent-toolserver.default.svc:8090/tools/glob` |
-| `grep` | `http://agent-toolserver.default.svc:8090/tools/grep` |
-| `web_fetch` | `http://agent-toolserver.default.svc:8090/tools/web-fetch` |
-| `web_search` | `http://agent-toolserver.default.svc:8090/tools/web-search` |
-| `todo_write` | `http://agent-toolserver.default.svc:8090/tools/todo-write` |
-| `mark_artifacts` | `http://agent-toolserver.default.svc:8090/tools/mark-artifacts` |
+| `bash` | `/tools/bash` |
+| `read` | `/tools/read` |
+| `write` | `/tools/write` |
+| `edit` | `/tools/edit` |
+| `glob` | `/tools/glob` |
+| `grep` | `/tools/grep` |
+| `web_fetch` | `/tools/web-fetch` |
+| `web_search` | `/tools/web-search` |
+| `todo_write` | `/tools/todo-write` |
+| `mark_artifacts` | `/tools/mark-artifacts` |
+
+(all under `http://agent-toolserver.default.svc:8090`)
 
 Naming: `AgentTool` resource names and URL paths are RFC1123-compliant
-(hyphens, e.g. `web-fetch`); `spec.builtin.name` and the tool names in the
-rendered runtime config use the canonical underscore form (e.g. `web_fetch`).
-Each catalog entry is an `AgentTool` with `type: builtin`. CRD defaults:
-`enabled: true` and `approvalPolicy: always-allow`; set `enabled: false` to
-withdraw a tool from the server's config (hot-reloaded, no restart), or
-`approvalPolicy: require-approval` to mark it as needing human approval
-before execution. `web_search` additionally needs search-provider
-credentials — see "Search providers" under M4 below.
+(hyphens, e.g. `web-fetch`); `spec.builtin.name` and rendered runtime config
+use the canonical underscore form (e.g. `web_fetch`). CRD defaults:
+`enabled: true`, `approvalPolicy: always-allow`. `enabled: false` withdraws a
+tool (hot-reloaded, no restart); `require-approval` marks it as needing human
+approval.
 
-Trust boundary: the tool server is a shared service for mutually trusting
-users in its namespace — sessions isolate workspace directories, not
-security principals. `bash` is hardened (non-root uid 65532, read-only root
-filesystem, 30s default / 120s max command timeout) but is not a sandbox;
-M3 adds per-task agent-sandbox isolation (see "M3 governance" below).
-`web-fetch` ignores `HTTP(S)_PROXY` when the SSRF guard is active (a proxy
-would bypass dial-time IP pinning); use `-allow-private-networks` in proxied
-clusters (disables pinning).
+**Trust boundary:** the tool server is a shared service for mutually trusting
+users in its namespace — sessions isolate workspace directories, not security
+principals. `bash` is hardened (non-root uid 65532, read-only rootfs, 30s
+default / 120s max timeout) but is not a sandbox; use per-task agent-sandbox
+isolation for untrusted code. `web-fetch` ignores `HTTP(S)_PROXY` when the
+SSRF guard is active (a proxy would bypass dial-time IP pinning); use
+`-allow-private-networks` in proxied clusters.
 
-The workspace PVC requests ReadWriteMany, which needs an RWX-capable
-StorageClass (e.g. NFS/CephFS). Kind's default local-path provisioner is
-RWO-only, so `make e2e` applies `config/kind-e2e` — an overlay that patches
-the PVC to ReadWriteOnce (the single-replica tool server is its only
-consumer). On kind, use that overlay too; use `config/default` unchanged
-where RWX storage is available.
+**MCP Streamable-HTTP** at `POST /mcp` (JSON-RPC 2.0, protocol `2025-06-18`):
 
-## M3 governance
-
-**Revisions / rollback.** Spec changes snapshot `AgentRevision`
-`<agent>-rev-<n>` (hash-deduplicated, pruned to `spec.revisionHistoryLimit`,
-default 10); `status.currentRevision` tracks the rollout. Roll back with:
-
-    kubectl annotate managedagent demo agent.managed.io/rollback-to=1
-
-The operator restores that snapshot's spec and consumes the annotation.
-
-**Policies.** `spec.policyRef` opts an agent into an AgentPolicy
-(`example/agentpolicy.yaml`): label selector, `allowedTools` whitelist, and
-egress NetworkPolicies from `spec.egress`. A missing policy imposes no
-constraints.
-
-**Quotas.** Admission gates enforce the AgentQuota named `default` per
-namespace; hard `0` = unlimited. Over budget: agent creation is Degraded,
-tasks are not dispatched — both surface `QuotaExceeded` and retry.
-`tokensPerDay` counts completed-task usage over a rolling 24h window
-(`example/agentquota.yaml`).
-
-**Sandboxed tasks.** `spec.sandbox.templateRef` points at a SandboxTemplate
-(`example/sandboxtemplate.yaml`); each task gets an owned `Sandbox`
-`<task>-sbx` copied from the blueprint, and dispatch waits for Ready.
-Requires the agent-sandbox CRDs + controller:
-
-    hack/install-agent-sandbox.sh   # builds from a local agent-sandbox
-                                    # checkout (AGENT_SANDBOX_SRC), kind-loads it
-
-`make e2e` installs it automatically and covers rollback, quota, and
-sandboxed tasks alongside the M2 tests.
-
-## M4 ecosystem
-
-**MCP adapter.** The tool server also speaks MCP Streamable-HTTP at
-`POST /mcp` (JSON-RPC 2.0, protocol version `2025-06-18`), exposing the same
-builtin catalog with underscore names (`web_search`, `todo_write`, ...):
-
-    curl -s http://agent-toolserver.default.svc:8090/mcp -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
-    curl -s http://agent-toolserver.default.svc:8090/mcp -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
-    curl -s http://agent-toolserver.default.svc:8090/mcp -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bash","arguments":{"command":"echo hi"}}}'
+```bash
+curl -s http://agent-toolserver.default.svc:8090/mcp \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+curl -s http://agent-toolserver.default.svc:8090/mcp \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+curl -s http://agent-toolserver.default.svc:8090/mcp \
+  -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bash","arguments":{"command":"echo hi"}}}'
+```
 
 Point any Streamable-HTTP MCP client at the same endpoint:
 
 ```json
 {
   "mcpServers": {
-    "agent-toolserver": {
-      "type": "http",
-      "url": "http://agent-toolserver.default.svc:8090/mcp"
-    }
+    "agent-toolserver": { "type": "http", "url": "http://agent-toolserver.default.svc:8090/mcp" }
   }
 }
 ```
 
 MCP `tools/call` runs in the shared workspace session `mcp` and passes the
-same policy gate as REST dispatch: a tool disabled via its `AgentTool`
-(`enabled: false`) returns `isError: true`. Request bodies are capped at
-2 MiB and client disconnect cancels the running tool.
+same policy gate as REST dispatch (disabled tool → `isError: true`). Bodies
+capped at 2 MiB; client disconnect cancels the running tool.
 
-**Search providers.** `web_search` selects its backend from the tool-server
-Deployment's env (all credential refs are optional):
+</details>
+
+<details>
+<summary><b>🛡️ Governance: revisions, policies, quotas, sandboxes</b></summary>
+
+**Revisions / rollback.** Spec changes snapshot `AgentRevision`
+`<agent>-rev-<n>` (hash-deduplicated, pruned to `spec.revisionHistoryLimit`,
+default 10); `status.currentRevision` tracks the rollout. Roll back with:
+
+```bash
+kubectl annotate managedagent demo agent.managed.io/rollback-to=1
+```
+
+**Policies.** `spec.policyRef` opts an agent into an AgentPolicy
+(`example/agentpolicy.yaml`): label selector, `allowedTools` whitelist, egress
+NetworkPolicies from `spec.egress`. A missing policy imposes no constraints.
+
+**Quotas.** Admission gates enforce the AgentQuota named `default` per
+namespace; hard `0` = unlimited. Over budget: agent creation is Degraded,
+tasks are not dispatched — both surface `QuotaExceeded` and retry.
+`tokensPerDay` counts completed-task usage over a rolling 24h window.
+
+**Sandboxed tasks.** `spec.sandbox.templateRef` points at a SandboxTemplate
+(`example/sandboxtemplate.yaml`); each task gets an owned `Sandbox`
+`<task>-sbx` copied from the blueprint, dispatch waits for Ready. Requires
+the agent-sandbox CRDs + controller:
+
+```bash
+hack/install-agent-sandbox.sh   # pinned upstream commit; builds + kind-loads
+```
+
+`make e2e` installs it automatically.
+
+</details>
+
+<details>
+<summary><b>🔎 Search providers (web_search)</b></summary>
 
 | `SEARCH_PROVIDER` | Credential env | Source |
 | --- | --- | --- |
@@ -152,19 +230,42 @@ Deployment's env (all credential refs are optional):
 | `tavily` | `TAVILY_API_KEY` | Secret `web-search-key`, key `tavily` |
 | `searxng` | `SEARXNG_URL` | ConfigMap `toolserver-search`, key `searxngUrl` |
 
-`example/builtin-tools/web-search-secret.yaml` ships placeholders for the
-Bing and Tavily keys. With no provider configured, `web_search` answers
-503 not-configured. Self-hosted SearXNG must enable the JSON output format
-(`formats: [html, json]` in its `settings.yml`); the stock image only
-serves HTML and rejects `format=json` with 403.
+`example/builtin-tools/web-search-secret.yaml` ships placeholders. With no
+provider configured, `web_search` answers 503 not-configured. Self-hosted
+SearXNG must enable JSON output (`formats: [html, json]`).
 
-## Development
+The workspace PVC requests ReadWriteMany (RWX StorageClass, e.g. NFS/CephFS).
+Kind's local-path provisioner is RWO-only — the helm chart takes
+`--set toolserver.persistence.accessMode=ReadWriteOnce` (as `make e2e` does);
+`config/kind-e2e` is the equivalent kustomize overlay.
 
-    make test       # unit tests
-    make envtest    # controller integration tests
-    make docs       # regenerate Documentation/api-reference.md
-    make bundle     # regenerate bundle.yaml
+</details>
 
-See TESTING.md and docs/architecture.md for design. Engineering layout
-follows prometheus-operator conventions (separate pkg/apis and pkg/client
-modules, per-resource packages, pure desired-state builders).
+<details>
+<summary><b>🏗️ Engineering & development</b></summary>
+
+```bash
+make test         # unit tests
+make envtest      # controller integration tests (envtest)
+make vet fmt lint # go vet / gofmt / golangci-lint (18 linters + gci)
+make check-api    # kube-api-linter (Kubernetes API conventions)
+make docs         # regenerate Documentation/api-reference.md
+make bundle       # regenerate bundle.yaml
+make helm-sync    # sync config/ → helm chart (CI drift-gated)
+```
+
+Engineering follows prometheus-operator conventions: separate `pkg/apis` and
+`pkg/client` modules, per-resource packages, pure desired-state builders,
+`scripts/tools.go` tool pinning, goheader Apache-2.0 enforcement, KAL API
+conventions, DCO sign-off, dependabot. See [docs/architecture.md](docs/architecture.md)
+and [TESTING.md](TESTING.md).
+
+</details>
+
+---
+
+<div align="center">
+
+Part of the **e2bgateway** platform · Apache-2.0 · built with ❤️ and controller-runtime
+
+</div>
