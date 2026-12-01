@@ -8,6 +8,7 @@ linters:
     - depguard
     - iotamixing
     - misspell
+    - nilnesserr
     - unconvert
     - unused
     - whitespace
