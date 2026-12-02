@@ -54,6 +54,10 @@
 - [ ] create-session CEL：mode=create-session 时禁止 sessionRef（新规则，additive）；移除 P2-6 的歧义分支。
 - [ ] <task>-sess 复用校验：label agent.managed.io/task 与 agentRef 匹配，不匹配 → TaskFailed condition 明确消息。
 - [ ] 名字长度：t.Name+"-sess" >63 时截断+fnv 哈希后缀（确定性）。
+- [ ] （F1/F2 遗留）expiry 快照 extension refresh：env 可解析时先刷新 expiryTime 再做早退 Expired 判定（snapshot-first 仅在 env 缺失时兜底）；补"仅值变化时重写"更新路径直接测试。
+- [ ] （F1/F2 遗留）env 存在但 not-Ready：已准入相位（Starting/Running/Paused/Resuming/Failed）保相 + EnvironmentNotReady condition + requeue（与 NotFound 保相对齐）；仅 ""/Pending 降级。
+- [ ] （F1/F2 遗留）#7 clear ordering：task dispatch reuse 分支在 liveness gate 之前清除 EnvironmentNotReady。
+- [ ] （F1/F2 遗留）引用丢失 watch 延迟：AgentSessionReconciler SetupWithManager 增加 Watches(ManagedAgent/AgentEnvironment)，map 到引用它们的 event-mode sessions（删除/变更即时感知）。
 - [ ] 测试：各点回归 + 既有测试全绿。
 
 ### Task G5: eventapi/e2e/安全边界 + 全门禁
@@ -61,6 +65,7 @@
 **Files:** helm/agent-operator/Chart.yaml, pkg/eventapi/controller.go（NP 渲染）, test/framework/framework.go, docs + 测试
 
 - [ ] Chart.yaml appVersion → 0.2.0；既有 drift 测试扩展覆盖 appVersion。
+- [ ] （F1/F2 遗留）environment NP 删除 TOCTOU：Delete 加 client.Preconditions{UID: &np.UID}（pkg/environment/controller.go）。
 - [ ] event-api ingress NetworkPolicy：operator 渲染 `<event-api>-ingress` NP，仅允许 operator pod（app.kubernetes.io/name=agent-operator 同 ns）访问 :8082；envtest 断言；docs 注明 kindnetd 不强制、port-forward 经 kubelet 不受影响。
 - [ ] framework：EventAPIBaseURL 失败可重试（不永久缓存错误）；port-forward 死亡监控 goroutine（错误 surfaced）；bytes.NewReader。
 - [ ] docs/managed-agents-followups.md：全部条目标记已完成（保留 Phase 2.5/3 建议与 Phase 4 capability token 项）。
