@@ -85,8 +85,9 @@ func readEvents(t *testing.T, baseURL, session, query string) []Event {
 	return out.Events
 }
 
-// TestAPIAppendIdempotency: POST twice with the same idempotencyKey returns the
-// same eventId and GET events shows exactly one event (acceptance 1).
+// Kept scenario test (acceptance 1, multi-step idempotency flow): POST twice
+// with the same idempotencyKey returns the same eventId and GET events shows
+// exactly one event, with namespace isolation.
 func TestAPIAppendIdempotency(t *testing.T) {
 	baseURL, _ := newTestAPI(t)
 	url := baseURL + "/v1/sessions/s1/events?namespace=ns1"
@@ -126,8 +127,9 @@ func TestAPIAppendIdempotency(t *testing.T) {
 	assert.Empty(t, readEvents(t, baseURL, "s1", ""))
 }
 
-// TestAPIReadAfterSequenceAndGet: GET events?afterSequence=2 returns only
-// sequence > 2; GET single event returns 200 / 404 (acceptance 2).
+// Kept scenario test (acceptance 2, multi-step pagination flow): GET
+// events?afterSequence=2 returns only sequence > 2; GET single event returns
+// 200 / 404; malformed pagination is rejected.
 func TestAPIReadAfterSequenceAndGet(t *testing.T) {
 	baseURL, _ := newTestAPI(t)
 	ids := make([]string, 4)
@@ -234,8 +236,8 @@ func assertSSEEvent(t *testing.T, frame sseFrame, wantSeq int64, wantID string) 
 	assert.Equal(t, wantID, ev.EventID)
 }
 
-// TestAPIStreamSSE: replay via afterSequence, live delivery, and reconnect
-// replay after disconnect (acceptance 3).
+// Kept scenario test (acceptance 3, stateful SSE flow): replay via
+// afterSequence, live delivery, and reconnect replay after disconnect.
 func TestAPIStreamSSE(t *testing.T) {
 	baseURL, _ := newTestAPI(t)
 	ids := make([]string, 3)
@@ -267,8 +269,9 @@ func TestAPIStreamSSE(t *testing.T) {
 	assertSSEEvent(t, nextSSE(t, frames), 4, id4)
 }
 
-// TestAPICheckpointAndValidation: checkpoint POST/GET round-trip, 404 before
-// creation, and 400 for invalid event types (acceptance 4).
+// Kept scenario test (acceptance 4, checkpoint round-trip flow): checkpoint
+// POST/GET round-trip, 404 before creation, and healthz. Invalid event bodies
+// are covered by TestAPIAppendValidation.
 func TestAPICheckpointAndValidation(t *testing.T) {
 	baseURL, _ := newTestAPI(t)
 	cpURL := baseURL + "/v1/sessions/s4/checkpoint?namespace=ns4"
@@ -293,19 +296,6 @@ func TestAPICheckpointAndValidation(t *testing.T) {
 	assert.JSONEq(t, `{"step":"done"}`, string(cp.State))
 	assert.False(t, cp.CreatedAt.IsZero())
 
-	// Invalid event bodies are rejected with 400.
-	evURL := baseURL + "/v1/sessions/s4/events?namespace=ns4"
-	for _, body := range []string{
-		`{"type":"","payload":{}}`,
-		`{"payload":{}}`,
-		`{"type":"bad type","payload":{}}`,
-		`{not-json`,
-	} {
-		resp = postJSON(t, evURL, body)
-		_ = resp.Body.Close()
-		assert.Equal(t, http.StatusBadRequest, resp.StatusCode, "body: %s", body)
-	}
-
 	// healthz is served without a session.
 	resp, err = http.Get(baseURL + "/healthz")
 	require.NoError(t, err)
@@ -313,9 +303,30 @@ func TestAPICheckpointAndValidation(t *testing.T) {
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 }
 
-// TestAPIAppendCallerEventID: the optional eventId field lets HTTPStore
-// clients honor the EventStore contract — a caller-set ID is stored as-is and
-// reuse in the same session is rejected with 409 (ErrDuplicateEventID).
+// TestAPIAppendValidation: invalid event bodies are rejected with 400.
+func TestAPIAppendValidation(t *testing.T) {
+	for _, tc := range []struct {
+		Scenario string
+		Body     string
+	}{
+		{Scenario: "empty type", Body: `{"type":"","payload":{}}`},
+		{Scenario: "missing type", Body: `{"payload":{}}`},
+		{Scenario: "unknown type", Body: `{"type":"bad type","payload":{}}`},
+		{Scenario: "malformed JSON", Body: `{not-json`},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			baseURL, _ := newTestAPI(t)
+			resp := postJSON(t, baseURL+"/v1/sessions/s1/events?namespace=ns1", tc.Body)
+			_ = resp.Body.Close()
+			assert.Equal(t, http.StatusBadRequest, resp.StatusCode, "body: %s", tc.Body)
+		})
+	}
+}
+
+// Kept scenario test (caller-set EventID flow): the optional eventId field lets
+// HTTPStore clients honor the EventStore contract — a caller-set ID is stored
+// as-is and reuse in the same session is rejected with 409
+// (ErrDuplicateEventID), while another session may reuse it.
 func TestAPIAppendCallerEventID(t *testing.T) {
 	baseURL, _ := newTestAPI(t)
 	url := baseURL + "/v1/sessions/s1/events?namespace=ns1"
@@ -370,9 +381,10 @@ func (d *droppingStore) Subscribe(ctx context.Context, sessionID string, after i
 	return out, nil
 }
 
-// TestAPIStreamGapSelfHeal: when Subscribe skips a delivery (full buffer), the
-// next live frame jumps ahead; the handler must backfill the gap via Read and
-// emit the missing events BEFORE the live frame, keeping id:<sequence> framing.
+// Kept scenario test (stateful gap self-heal): when Subscribe skips a delivery
+// (full buffer), the next live frame jumps ahead; the handler must backfill the
+// gap via Read and emit the missing events BEFORE the live frame, keeping
+// id:<sequence> framing.
 func TestAPIStreamGapSelfHeal(t *testing.T) {
 	mem := NewMemoryStore()
 	store := &droppingStore{MemoryStore: mem, drop: map[int64]bool{2: true}}
@@ -400,8 +412,9 @@ func TestAPIStreamGapSelfHeal(t *testing.T) {
 	assertSSEEvent(t, nextSSE(t, frames), 3, id3)
 }
 
-// TestAPIStreamGapSelfHealLargeGap: a gap larger than one Read page must be
-// backfilled completely (paged Read), still in order and without duplicates.
+// Kept scenario test (stateful paged backfill): a gap larger than one Read
+// page must be backfilled completely (paged Read), still in order and without
+// duplicates.
 func TestAPIStreamGapSelfHealLargeGap(t *testing.T) {
 	mem := NewMemoryStore()
 	drop := make(map[int64]bool)
@@ -454,8 +467,8 @@ func (r *redeliveringStore) Subscribe(ctx context.Context, sessionID string, aft
 	return out, nil
 }
 
-// TestAPIStreamDedupesRedelivery: duplicate live deliveries (replay overlap or
-// redelivery) must not produce duplicate SSE frames.
+// Kept scenario test (stateful dedupe): duplicate live deliveries (replay
+// overlap or redelivery) must not produce duplicate SSE frames.
 func TestAPIStreamDedupesRedelivery(t *testing.T) {
 	store := &redeliveringStore{MemoryStore: NewMemoryStore()}
 	srv := httptest.NewServer(NewHandler(store))
@@ -477,31 +490,31 @@ func TestAPIStreamDedupesRedelivery(t *testing.T) {
 	assertSSEEvent(t, nextSSE(t, frames), 3, id3)
 }
 
-// TestAPINegativeQueryRejected: negative limit/afterSequence must be a 400 on
-// both the events list and the SSE stream (before any headers are sent).
-func TestAPINegativeQueryRejected(t *testing.T) {
-	baseURL, _ := newTestAPI(t)
-	for _, q := range []string{
-		"limit=-1",
-		"afterSequence=-1",
-		"limit=-1&afterSequence=2",
-		"afterSequence=-2&limit=5",
+// TestAPIQueryValidation: negative limit/afterSequence must be a 400 on both
+// the events list and the SSE stream (before any headers are sent); zero
+// values stay valid (default pagination).
+func TestAPIQueryValidation(t *testing.T) {
+	for _, tc := range []struct {
+		Scenario   string
+		Endpoint   string // "events" or "stream".
+		Query      string
+		WantStatus int
+	}{
+		{Scenario: "negative limit", Endpoint: "events", Query: "limit=-1", WantStatus: http.StatusBadRequest},
+		{Scenario: "negative afterSequence", Endpoint: "events", Query: "afterSequence=-1", WantStatus: http.StatusBadRequest},
+		{Scenario: "negative limit with valid afterSequence", Endpoint: "events", Query: "limit=-1&afterSequence=2", WantStatus: http.StatusBadRequest},
+		{Scenario: "negative afterSequence with valid limit", Endpoint: "events", Query: "afterSequence=-2&limit=5", WantStatus: http.StatusBadRequest},
+		{Scenario: "stream negative afterSequence", Endpoint: "stream", Query: "afterSequence=-1", WantStatus: http.StatusBadRequest},
+		{Scenario: "zero values stay valid", Endpoint: "events", Query: "afterSequence=0&limit=0", WantStatus: http.StatusOK},
 	} {
-		resp, err := http.Get(baseURL + "/v1/sessions/s1/events?namespace=ns1&" + q)
-		require.NoError(t, err)
-		_ = resp.Body.Close()
-		assert.Equal(t, http.StatusBadRequest, resp.StatusCode, "query: %s", q)
+		t.Run(tc.Scenario, func(t *testing.T) {
+			baseURL, _ := newTestAPI(t)
+			resp, err := http.Get(baseURL + "/v1/sessions/s1/" + tc.Endpoint + "?namespace=ns1&" + tc.Query)
+			require.NoError(t, err)
+			_ = resp.Body.Close()
+			assert.Equal(t, tc.WantStatus, resp.StatusCode, "query: %s", tc.Query)
+		})
 	}
-	resp, err := http.Get(baseURL + "/v1/sessions/s1/stream?namespace=ns1&afterSequence=-1")
-	require.NoError(t, err)
-	_ = resp.Body.Close()
-	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
-
-	// Zero values stay valid (default pagination).
-	resp, err = http.Get(baseURL + "/v1/sessions/s1/events?namespace=ns1&afterSequence=0&limit=0")
-	require.NoError(t, err)
-	_ = resp.Body.Close()
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
 }
 
 // TestAPIPathValidation: namespace must be a strict DNS-1123 label; the
@@ -509,47 +522,78 @@ func TestAPINegativeQueryRejected(t *testing.T) {
 // spaces and embedded '/' working while rejecting traversal and control
 // characters (see sessionKey's documentation for the rationale).
 func TestAPIPathValidation(t *testing.T) {
-	baseURL, _ := newTestAPI(t)
-
-	// Valid: sess_<uid>-style name (underscores are NOT DNS-1123) round-trips.
-	_, seq := appendEvent(t, baseURL, "sess_0123abcd-ef", "ns-1", "hi")
-	require.Equal(t, int64(1), seq)
-	// Legacy compatibility: spaces and '/' inside the session name survive.
-	_, seq = appendEvent(t, baseURL, url.PathEscape("sess with space"), "ns1", "hi")
-	require.Equal(t, int64(1), seq)
-	_, seq = appendEvent(t, baseURL, url.PathEscape("a/b"), "ns2", "hi")
-	require.Equal(t, int64(1), seq)
-
-	// Invalid namespaces are rejected on GET and POST alike.
-	for _, ns := range []string{"Bad_NS", "UPPER", "a/b", "-abc", "abc-", "a b", "ns..1", strings.Repeat("a", 64)} {
-		q := "?namespace=" + url.QueryEscape(ns)
-		resp, err := http.Get(baseURL + "/v1/sessions/s1/events" + q)
-		require.NoError(t, err)
-		_ = resp.Body.Close()
-		assert.Equal(t, http.StatusBadRequest, resp.StatusCode, "GET namespace %q", ns)
-		resp = postJSON(t, baseURL+"/v1/sessions/s1/events"+q, `{"type":"user.message"}`)
-		_ = resp.Body.Close()
-		assert.Equal(t, http.StatusBadRequest, resp.StatusCode, "POST namespace %q", ns)
-	}
-	// The 63-char maximum itself is valid.
-	resp, err := http.Get(baseURL + "/v1/sessions/s1/events?namespace=" + strings.Repeat("a", 63))
-	require.NoError(t, err)
-	_ = resp.Body.Close()
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
-
-	// Invalid session segments are rejected (escaped so the mux routes them
-	// to the handler instead of cleaning the path away).
-	for _, sess := range []string{"../x", "a/../b", "sess\twith\ttabs", strings.Repeat("a", 254)} {
-		resp, err := http.Get(baseURL + "/v1/sessions/" + url.PathEscape(sess) + "/events?namespace=ns1")
-		require.NoError(t, err)
-		_ = resp.Body.Close()
-		assert.Equal(t, http.StatusBadRequest, resp.StatusCode, "session %q", sess)
+	for _, tc := range []struct {
+		Scenario     string
+		Method       string
+		Namespace    string
+		Session      string
+		WantStatus   int
+		WantSequence int64 // asserted on successful POSTs when > 0.
+	}{
+		// Valid: sess_<uid>-style name (underscores are NOT DNS-1123) round-trips.
+		{Scenario: "legacy sess_uid session name accepted", Method: http.MethodPost, Namespace: "ns-1", Session: "sess_0123abcd-ef", WantStatus: http.StatusCreated, WantSequence: 1},
+		// Legacy compatibility: spaces and '/' inside the session name survive.
+		{Scenario: "session name with space accepted", Method: http.MethodPost, Namespace: "ns1", Session: "sess with space", WantStatus: http.StatusCreated, WantSequence: 1},
+		{Scenario: "session name with embedded slash accepted", Method: http.MethodPost, Namespace: "ns2", Session: "a/b", WantStatus: http.StatusCreated, WantSequence: 1},
+		// Invalid namespaces are rejected on GET and POST alike.
+		{Scenario: "GET namespace with underscore", Method: http.MethodGet, Namespace: "Bad_NS", Session: "s1", WantStatus: http.StatusBadRequest},
+		{Scenario: "GET uppercase namespace", Method: http.MethodGet, Namespace: "UPPER", Session: "s1", WantStatus: http.StatusBadRequest},
+		{Scenario: "GET namespace with slash", Method: http.MethodGet, Namespace: "a/b", Session: "s1", WantStatus: http.StatusBadRequest},
+		{Scenario: "GET namespace leading dash", Method: http.MethodGet, Namespace: "-abc", Session: "s1", WantStatus: http.StatusBadRequest},
+		{Scenario: "GET namespace trailing dash", Method: http.MethodGet, Namespace: "abc-", Session: "s1", WantStatus: http.StatusBadRequest},
+		{Scenario: "GET namespace with space", Method: http.MethodGet, Namespace: "a b", Session: "s1", WantStatus: http.StatusBadRequest},
+		{Scenario: "GET namespace with double dot", Method: http.MethodGet, Namespace: "ns..1", Session: "s1", WantStatus: http.StatusBadRequest},
+		{Scenario: "GET namespace over 63 chars", Method: http.MethodGet, Namespace: strings.Repeat("a", 64), Session: "s1", WantStatus: http.StatusBadRequest},
+		{Scenario: "POST namespace with underscore", Method: http.MethodPost, Namespace: "Bad_NS", Session: "s1", WantStatus: http.StatusBadRequest},
+		{Scenario: "POST uppercase namespace", Method: http.MethodPost, Namespace: "UPPER", Session: "s1", WantStatus: http.StatusBadRequest},
+		{Scenario: "POST namespace with slash", Method: http.MethodPost, Namespace: "a/b", Session: "s1", WantStatus: http.StatusBadRequest},
+		{Scenario: "POST namespace leading dash", Method: http.MethodPost, Namespace: "-abc", Session: "s1", WantStatus: http.StatusBadRequest},
+		{Scenario: "POST namespace trailing dash", Method: http.MethodPost, Namespace: "abc-", Session: "s1", WantStatus: http.StatusBadRequest},
+		{Scenario: "POST namespace with space", Method: http.MethodPost, Namespace: "a b", Session: "s1", WantStatus: http.StatusBadRequest},
+		{Scenario: "POST namespace with double dot", Method: http.MethodPost, Namespace: "ns..1", Session: "s1", WantStatus: http.StatusBadRequest},
+		{Scenario: "POST namespace over 63 chars", Method: http.MethodPost, Namespace: strings.Repeat("a", 64), Session: "s1", WantStatus: http.StatusBadRequest},
+		// The 63-char maximum itself is valid.
+		{Scenario: "GET namespace at 63-char maximum accepted", Method: http.MethodGet, Namespace: strings.Repeat("a", 63), Session: "s1", WantStatus: http.StatusOK},
+		// Invalid session segments are rejected (escaped so the mux routes them
+		// to the handler instead of cleaning the path away).
+		{Scenario: "session parent traversal", Method: http.MethodGet, Namespace: "ns1", Session: "../x", WantStatus: http.StatusBadRequest},
+		{Scenario: "session interior dot-dot", Method: http.MethodGet, Namespace: "ns1", Session: "a/../b", WantStatus: http.StatusBadRequest},
+		{Scenario: "session with control characters", Method: http.MethodGet, Namespace: "ns1", Session: "sess\twith\ttabs", WantStatus: http.StatusBadRequest},
+		{Scenario: "session over 253 chars", Method: http.MethodGet, Namespace: "ns1", Session: strings.Repeat("a", 254), WantStatus: http.StatusBadRequest},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			baseURL, _ := newTestAPI(t)
+			u := baseURL + "/v1/sessions/" + url.PathEscape(tc.Session) + "/events?namespace=" + url.QueryEscape(tc.Namespace)
+			if tc.Method == http.MethodGet {
+				resp, err := http.Get(u)
+				require.NoError(t, err)
+				_ = resp.Body.Close()
+				assert.Equal(t, tc.WantStatus, resp.StatusCode)
+				return
+			}
+			resp := postJSON(t, u, `{"type":"user.message","payload":{"text":"hi"}}`)
+			if tc.WantStatus != http.StatusCreated {
+				_ = resp.Body.Close()
+				assert.Equal(t, tc.WantStatus, resp.StatusCode)
+				return
+			}
+			require.Equal(t, http.StatusCreated, resp.StatusCode)
+			var out struct {
+				EventID  string `json:"eventId"`
+				Sequence int64  `json:"sequence"`
+			}
+			decodeJSON(t, resp, &out)
+			require.NotEmpty(t, out.EventID)
+			if tc.WantSequence > 0 {
+				assert.Equal(t, tc.WantSequence, out.Sequence)
+			}
+		})
 	}
 }
 
-// TestAPICheckpointRedactionAndOffload: checkpoint state goes through the same
-// redaction/offload path as event payloads when the handler sits on a
-// LimitingStore; GET returns the stored form (stub) as-is.
+// Kept scenario test (redaction/offload integration flow): checkpoint state
+// goes through the same redaction/offload path as event payloads when the
+// handler sits on a LimitingStore; GET returns the stored form (stub) as-is.
 func TestAPICheckpointRedactionAndOffload(t *testing.T) {
 	objects := NewFilesystemObjectStore(t.TempDir())
 	store := NewLimitingStore(NewMemoryStore(), objects, 64)
@@ -593,8 +637,9 @@ func TestAPICheckpointRedactionAndOffload(t *testing.T) {
 	assert.Contains(t, string(raw), strings.Repeat("x", 100))
 }
 
-// TestAPIStreamHeartbeat: the SSE stream emits ": ping" comment frames on the
-// configured interval (default 15s; a short override keeps the test fast).
+// Kept scenario test (timing behavior): the SSE stream emits ": ping" comment
+// frames on the configured interval (default 15s; a short override keeps the
+// test fast).
 func TestAPIStreamHeartbeat(t *testing.T) {
 	assert.Equal(t, 15*time.Second, defaultSSEHeartbeat, "default heartbeat interval must be 15s")
 
@@ -628,8 +673,8 @@ func TestAPIStreamHeartbeat(t *testing.T) {
 	}
 }
 
-// TestAPIStreamHeartbeatKeepsEventsFlowing: heartbeat comment frames must not
-// interfere with event framing or delivery.
+// Kept scenario test (live framing with heartbeats): heartbeat comment frames
+// must not interfere with event framing or delivery.
 func TestAPIStreamHeartbeatKeepsEventsFlowing(t *testing.T) {
 	srv := httptest.NewServer(NewHandlerWithHeartbeat(NewMemoryStore(), 20*time.Millisecond))
 	t.Cleanup(srv.Close)
@@ -651,16 +696,52 @@ func TestAPIStreamHeartbeatKeepsEventsFlowing(t *testing.T) {
 // (sess_<uid>, spaces, embedded '/') but rejects traversal, control characters
 // and overlong names.
 func TestValidNamespaceAndSession(t *testing.T) {
-	for _, ns := range []string{"default", "ns1", "a", "a-b", "0", "agent-system", strings.Repeat("a", 63)} {
-		assert.True(t, validNamespace(ns), "namespace %q", ns)
-	}
-	for _, ns := range []string{"", "Bad_NS", "UPPER", "a/b", "-a", "a-", "a b", "a.b", "ns\t", strings.Repeat("a", 64)} {
-		assert.False(t, validNamespace(ns), "namespace %q", ns)
-	}
-	for _, s := range []string{"sess_0123abcd-ef", "s1", "a/b", "sess with space", "sess-1", strings.Repeat("a", 253)} {
-		assert.True(t, validSessionName(s), "session %q", s)
-	}
-	for _, s := range []string{"", "..", "../x", "a/../b", ".", "a/./b", "a\tb", "a\nb", "a b", strings.Repeat("a", 254)} {
-		assert.False(t, validSessionName(s), "session %q", s)
+	for _, tc := range []struct {
+		Scenario  string
+		Kind      string // "namespace" or "session".
+		Value     string
+		WantValid bool
+	}{
+		{Scenario: "namespace default", Kind: "namespace", Value: "default", WantValid: true},
+		{Scenario: "namespace ns1", Kind: "namespace", Value: "ns1", WantValid: true},
+		{Scenario: "namespace single char", Kind: "namespace", Value: "a", WantValid: true},
+		{Scenario: "namespace with dash", Kind: "namespace", Value: "a-b", WantValid: true},
+		{Scenario: "namespace numeric", Kind: "namespace", Value: "0", WantValid: true},
+		{Scenario: "namespace agent-system", Kind: "namespace", Value: "agent-system", WantValid: true},
+		{Scenario: "namespace at 63-char maximum", Kind: "namespace", Value: strings.Repeat("a", 63), WantValid: true},
+		{Scenario: "namespace empty", Kind: "namespace", Value: "", WantValid: false},
+		{Scenario: "namespace with underscore", Kind: "namespace", Value: "Bad_NS", WantValid: false},
+		{Scenario: "namespace uppercase", Kind: "namespace", Value: "UPPER", WantValid: false},
+		{Scenario: "namespace with slash", Kind: "namespace", Value: "a/b", WantValid: false},
+		{Scenario: "namespace leading dash", Kind: "namespace", Value: "-a", WantValid: false},
+		{Scenario: "namespace trailing dash", Kind: "namespace", Value: "a-", WantValid: false},
+		{Scenario: "namespace with space", Kind: "namespace", Value: "a b", WantValid: false},
+		{Scenario: "namespace with dot", Kind: "namespace", Value: "a.b", WantValid: false},
+		{Scenario: "namespace with tab", Kind: "namespace", Value: "ns\t", WantValid: false},
+		{Scenario: "namespace over 63 chars", Kind: "namespace", Value: strings.Repeat("a", 64), WantValid: false},
+		{Scenario: "session legacy sess_uid", Kind: "session", Value: "sess_0123abcd-ef", WantValid: true},
+		{Scenario: "session s1", Kind: "session", Value: "s1", WantValid: true},
+		{Scenario: "session with embedded slash", Kind: "session", Value: "a/b", WantValid: true},
+		{Scenario: "session with space", Kind: "session", Value: "sess with space", WantValid: true},
+		{Scenario: "session with dash", Kind: "session", Value: "sess-1", WantValid: true},
+		{Scenario: "session at 253-char maximum", Kind: "session", Value: strings.Repeat("a", 253), WantValid: true},
+		{Scenario: "session empty", Kind: "session", Value: "", WantValid: false},
+		{Scenario: "session bare dot-dot", Kind: "session", Value: "..", WantValid: false},
+		{Scenario: "session parent traversal", Kind: "session", Value: "../x", WantValid: false},
+		{Scenario: "session interior dot-dot", Kind: "session", Value: "a/../b", WantValid: false},
+		{Scenario: "session single dot", Kind: "session", Value: ".", WantValid: false},
+		{Scenario: "session interior dot segment", Kind: "session", Value: "a/./b", WantValid: false},
+		{Scenario: "session with tab", Kind: "session", Value: "a\tb", WantValid: false},
+		{Scenario: "session with newline", Kind: "session", Value: "a\nb", WantValid: false},
+		{Scenario: "session with non-breaking space rejected", Kind: "session", Value: "a\u00a0b", WantValid: false},
+		{Scenario: "session over 253 chars", Kind: "session", Value: strings.Repeat("a", 254), WantValid: false},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			if tc.Kind == "namespace" {
+				assert.Equal(t, tc.WantValid, validNamespace(tc.Value), "namespace %q", tc.Value)
+			} else {
+				assert.Equal(t, tc.WantValid, validSessionName(tc.Value), "session %q", tc.Value)
+			}
+		})
 	}
 }

@@ -46,10 +46,11 @@ func TestHTTPStoreContract(t *testing.T) {
 	testStoreContract(t, store)
 }
 
-// TestHTTPStoreNamespaceSplit verifies the "ns/name" sessionID convention:
-// the namespace is split on the FIRST "/" and sent as ?namespace=, while a
-// bare name lands in the "default" namespace. Returned events always carry
-// the caller's composed sessionID, not the server-side key.
+// Kept scenario test (multi-step normalization flow): the "ns/name" sessionID
+// convention splits the namespace on the FIRST "/" and sends it as
+// ?namespace=, while a bare name lands in the "default" namespace. Returned
+// events always carry the caller's composed sessionID, not the server-side
+// key. The server-side key assertions span several appends.
 func TestHTTPStoreNamespaceSplit(t *testing.T) {
 	store, mem := newHTTPTestStore(t)
 	ctx := context.Background()
@@ -81,8 +82,8 @@ func TestHTTPStoreNamespaceSplit(t *testing.T) {
 	require.NoError(t, err, "split must happen on the first '/' only")
 }
 
-// TestHTTPStoreEscapedSession verifies session names needing URL escaping
-// round-trip through the escaped path segment.
+// Kept scenario test: session names needing URL escaping round-trip through
+// the escaped path segment.
 func TestHTTPStoreEscapedSession(t *testing.T) {
 	store, _ := newHTTPTestStore(t)
 	ctx := context.Background()
@@ -96,8 +97,9 @@ func TestHTTPStoreEscapedSession(t *testing.T) {
 	assert.Equal(t, session, got.SessionID)
 }
 
-// TestHTTPStoreCheckpointSessionID verifies checkpoint round-trips normalize
-// SessionID to the caller's composed ID and absent checkpoints are (nil,nil).
+// Kept scenario test (checkpoint round-trip flow): checkpoint round-trips
+// normalize SessionID to the caller's composed ID and absent checkpoints are
+// (nil,nil).
 func TestHTTPStoreCheckpointSessionID(t *testing.T) {
 	store, _ := newHTTPTestStore(t)
 	ctx := context.Background()
@@ -114,10 +116,10 @@ func TestHTTPStoreCheckpointSessionID(t *testing.T) {
 	assert.Equal(t, int64(3), cp.Sequence)
 }
 
-// TestHTTPStoreSubscribeReconnect simulates a server that drops the first
-// SSE connection after one frame. The client must reconnect with
-// afterSequence set to the last delivered sequence and keep receiving live
-// events without duplicates.
+// Kept scenario test (stateful SSE reconnect flow): a server that drops the
+// first SSE connection after one frame must be reconnected with afterSequence
+// set to the last delivered sequence, keeping live events flowing without
+// duplicates.
 func TestHTTPStoreSubscribeReconnect(t *testing.T) {
 	mem := NewMemoryStore()
 	real := NewHandler(mem)
@@ -164,9 +166,9 @@ func TestHTTPStoreSubscribeReconnect(t *testing.T) {
 	requireClosed(t, ch)
 }
 
-// TestHTTPStoreSubscribeBackfillAfterCancel verifies the disconnect recovery
-// path: cancel closes the channel, and a fresh Subscribe(afterSequence)
-// replays everything appended while disconnected.
+// Kept scenario test (disconnect recovery flow): cancel closes the channel,
+// and a fresh Subscribe(afterSequence) replays everything appended while
+// disconnected.
 func TestHTTPStoreSubscribeBackfillAfterCancel(t *testing.T) {
 	store, _ := newHTTPTestStore(t)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -192,22 +194,43 @@ func TestHTTPStoreSubscribeBackfillAfterCancel(t *testing.T) {
 // single event becomes ErrEventNotFound and 409 on a duplicate caller-set
 // EventID becomes ErrDuplicateEventID.
 func TestHTTPStoreErrorMapping(t *testing.T) {
-	store, _ := newHTTPTestStore(t)
-	ctx := context.Background()
-
-	_, err := store.Get(ctx, "s1", "evt_missing")
-	require.ErrorIs(t, err, ErrEventNotFound)
-
-	_, err = store.Append(ctx, "s1", Event{EventID: "evt_dup", Type: TypeUserMessage})
-	require.NoError(t, err)
-	_, err = store.Append(ctx, "s1", Event{EventID: "evt_dup", Type: TypeUserMessage})
-	require.ErrorIs(t, err, ErrDuplicateEventID)
+	for _, tc := range []struct {
+		Scenario string
+		Action   func(t *testing.T, store *HTTPStore) error
+		WantErr  error
+	}{
+		{
+			Scenario: "404 on unknown event maps to ErrEventNotFound",
+			Action: func(t *testing.T, store *HTTPStore) error {
+				_, err := store.Get(context.Background(), "s1", "evt_missing")
+				return err
+			},
+			WantErr: ErrEventNotFound,
+		},
+		{
+			Scenario: "409 on duplicate caller-set EventID maps to ErrDuplicateEventID",
+			Action: func(t *testing.T, store *HTTPStore) error {
+				ctx := context.Background()
+				_, err := store.Append(ctx, "s1", Event{EventID: "evt_dup", Type: TypeUserMessage})
+				require.NoError(t, err)
+				_, err = store.Append(ctx, "s1", Event{EventID: "evt_dup", Type: TypeUserMessage})
+				return err
+			},
+			WantErr: ErrDuplicateEventID,
+		},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			store, _ := newHTTPTestStore(t)
+			err := tc.Action(t, store)
+			require.ErrorIs(t, err, tc.WantErr)
+		})
+	}
 }
 
-// TestHTTPStoreUnaryTimeout proves a hung data plane cannot stall a reconcile:
-// unary calls carry their own deadline (UnaryTimeout) even when the caller's
-// context has none. The server sleeps far longer than the override, so Append
-// must return a deadline error promptly rather than block on the server.
+// Kept scenario test (deadline behavior): a hung data plane cannot stall a
+// reconcile — unary calls carry their own deadline (UnaryTimeout) even when
+// the caller's context has none. The server sleeps far longer than the
+// override, so Append must return a deadline error promptly.
 func TestHTTPStoreUnaryTimeout(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(2 * time.Second) // >> UnaryTimeout override
@@ -226,9 +249,9 @@ func TestHTTPStoreUnaryTimeout(t *testing.T) {
 	require.Less(t, elapsed, time.Second, "unary call must honor its own deadline, not the server sleep")
 }
 
-// TestHTTPStoreSubscribeUnbounded proves the unary deadline does NOT apply to
-// the long-lived SSE stream: Subscribe stays open past UnaryTimeout and still
-// delivers a live event.
+// Kept scenario test (long-lived stream): the unary deadline does NOT apply to
+// the SSE stream — Subscribe stays open past UnaryTimeout and still delivers a
+// live event.
 func TestHTTPStoreSubscribeUnbounded(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -258,10 +281,10 @@ func TestHTTPStoreSubscribeUnbounded(t *testing.T) {
 	}
 }
 
-// TestHTTPStoreSSEIDAuthoritative: the SSE id: line carries the authoritative
-// sequence (the server frames every event with id: <sequence>); the payload
-// sequence is only a fallback when no id: line is present. Comment frames
-// (": ping" heartbeats) must be ignored.
+// Kept scenario test (live stream framing): the SSE id: line carries the
+// authoritative sequence (the server frames every event with id: <sequence>);
+// the payload sequence is only a fallback when no id: line is present.
+// Comment frames (": ping" heartbeats) must be ignored.
 func TestHTTPStoreSSEIDAuthoritative(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -293,10 +316,10 @@ func TestHTTPStoreSSEIDAuthoritative(t *testing.T) {
 	assert.Equal(t, "e2", ev.EventID)
 }
 
-// TestHTTPStoreReadClampsNegativeParams: the EventStore contract treats
+// Kept scenario test (contract clamping flow): the EventStore contract treats
 // limit <= 0 as "default 100" and negative afterSequence as 0, while the API
 // rejects negative query values with 400. HTTPStore must clamp before sending
-// so the contract holds over HTTP.
+// so the contract holds over HTTP, for both Read and Subscribe.
 func TestHTTPStoreReadClampsNegativeParams(t *testing.T) {
 	store, mem := newHTTPTestStore(t)
 	ctx := context.Background()
@@ -319,40 +342,61 @@ func TestHTTPStoreReadClampsNegativeParams(t *testing.T) {
 
 // TestReconnectBackoffProgression: exponential growth 250ms -> 5s cap, reset
 // to the base delay after a successful frame. Identity jitter isolates the
-// progression from randomness.
+// progression from randomness; each row replays NextCalls prior delays.
 func TestReconnectBackoffProgression(t *testing.T) {
-	b := reconnectBackoff{jitter: func(d time.Duration) time.Duration { return d }}
-	for _, want := range []time.Duration{
-		250 * time.Millisecond,
-		500 * time.Millisecond,
-		time.Second,
-		2 * time.Second,
-		4 * time.Second,
-		5 * time.Second,
-		5 * time.Second,
+	for _, tc := range []struct {
+		Scenario  string
+		NextCalls int  // prior next() calls before the asserted one.
+		Reset     bool // reset after the prior calls (successful frame).
+		Want      time.Duration
+	}{
+		{Scenario: "first delay is base 250ms", NextCalls: 0, Want: 250 * time.Millisecond},
+		{Scenario: "second delay doubles to 500ms", NextCalls: 1, Want: 500 * time.Millisecond},
+		{Scenario: "third delay doubles to 1s", NextCalls: 2, Want: time.Second},
+		{Scenario: "fourth delay doubles to 2s", NextCalls: 3, Want: 2 * time.Second},
+		{Scenario: "fifth delay doubles to 4s", NextCalls: 4, Want: 4 * time.Second},
+		{Scenario: "sixth delay capped at 5s", NextCalls: 5, Want: 5 * time.Second},
+		{Scenario: "seventh delay stays capped at 5s", NextCalls: 6, Want: 5 * time.Second},
+		{Scenario: "reset returns to the base delay", NextCalls: 7, Reset: true, Want: 250 * time.Millisecond},
 	} {
-		assert.Equal(t, want, b.next())
+		t.Run(tc.Scenario, func(t *testing.T) {
+			b := reconnectBackoff{jitter: func(d time.Duration) time.Duration { return d }}
+			for range tc.NextCalls {
+				b.next()
+			}
+			if tc.Reset {
+				b.reset()
+			}
+			assert.Equal(t, tc.Want, b.next())
+		})
 	}
-	b.reset()
-	assert.Equal(t, 250*time.Millisecond, b.next(), "reset must return to the base delay")
 }
 
 // TestHalfJitterBounds: jitter stays within [d/2, d] so reconnects never stamp
 // longer than the computed backoff nor collapse to zero.
 func TestHalfJitterBounds(t *testing.T) {
-	for _, d := range []time.Duration{250 * time.Millisecond, time.Second, 5 * time.Second} {
-		for range 100 {
-			j := halfJitter(d)
-			assert.GreaterOrEqual(t, j, d/2)
-			assert.LessOrEqual(t, j, d)
-		}
+	for _, tc := range []struct {
+		Scenario string
+		Delay    time.Duration
+	}{
+		{Scenario: "base delay 250ms", Delay: 250 * time.Millisecond},
+		{Scenario: "mid delay 1s", Delay: time.Second},
+		{Scenario: "cap delay 5s", Delay: 5 * time.Second},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			for range 100 {
+				j := halfJitter(tc.Delay)
+				assert.GreaterOrEqual(t, j, tc.Delay/2)
+				assert.LessOrEqual(t, j, tc.Delay)
+			}
+		})
 	}
 }
 
-// TestHTTPStoreReconnectBackoffResetOnSuccess drives the real reconnect loop:
-// connection 1 delivers a frame then drops (success -> reset), connection 2
-// fails immediately (failure -> growth), connection 3 stays up. The injected
-// identity jitter records the exact delays: 250ms then 500ms.
+// Kept scenario test (stateful reconnect loop): connection 1 delivers a frame
+// then drops (success -> reset), connection 2 fails immediately (failure ->
+// growth), connection 3 stays up. The injected identity jitter records the
+// exact delays: 250ms then 500ms.
 func TestHTTPStoreReconnectBackoffResetOnSuccess(t *testing.T) {
 	mem := NewMemoryStore()
 	real := NewHandler(mem)
@@ -405,8 +449,8 @@ func TestHTTPStoreReconnectBackoffResetOnSuccess(t *testing.T) {
 	assert.Equal(t, 500*time.Millisecond, delays[1], "failed connection must grow the backoff")
 }
 
-// TestHTTPStoreReconnectBackoffResetOnHeartbeat (final review F4): a healthy
-// but idle stream delivers only ": ping" comment frames. Those must count as
+// Kept scenario test (stateful reconnect loop, final review F4): a healthy but
+// idle stream delivers only ": ping" comment frames. Those must count as
 // liveness for the reconnect backoff even though nothing is delivered:
 // connections 1-2 fail (backoff grows 250ms -> 500ms -> 1s), connection 3
 // sends only a heartbeat then drops (must RESET the backoff), connection 4
@@ -464,42 +508,71 @@ func TestHTTPStoreReconnectBackoffResetOnHeartbeat(t *testing.T) {
 // fn returning false stops the scan.
 func TestScanSSEFrames(t *testing.T) {
 	type wireFrame struct{ id, data string }
-	input := ": ping\n\n" +
-		"id: 7\n" +
-		"data: {\"a\":1,\n" +
-		"data: \"b\":2}\n\n" +
-		"data: line1\n" +
-		"data:  line2\n\n" +
-		"id:9\ndata: solo\n\n" +
-		"data: never-delivered\n\n"
-	var frames []wireFrame
-	var comments int
-	scanSSEFrames(strings.NewReader(input), func(id, data string) bool {
-		frames = append(frames, wireFrame{id: id, data: data})
-		return len(frames) < 3
-	}, func() bool {
-		comments++
-		return true
-	})
-	require.Len(t, frames, 3)
-	assert.Equal(t, wireFrame{"7", "{\"a\":1,\n\"b\":2}"}, frames[0])
-	assert.Equal(t, wireFrame{"", "line1\n line2"}, frames[1], "exactly one leading space is stripped per data line")
-	assert.Equal(t, wireFrame{"9", "solo"}, frames[2])
-	assert.Equal(t, 1, comments, "the ': ping' line must surface as liveness, not as a frame")
-
-	// onComment returning false stops the scan before any data frame.
-	var stoppedFrames int
-	scanSSEFrames(strings.NewReader(": ping\ndata: x\n\n"), func(id, data string) bool {
-		stoppedFrames++
-		return true
-	}, func() bool { return false })
-	assert.Zero(t, stoppedFrames, "a false onComment must stop the scan")
-
-	// A nil onComment keeps the ignore-comments behavior.
-	var nilFrames int
-	scanSSEFrames(strings.NewReader(": ping\ndata: x\n\n"), func(id, data string) bool {
-		nilFrames++
-		return true
-	}, nil)
-	assert.Equal(t, 1, nilFrames)
+	for _, tc := range []struct {
+		Scenario     string
+		Input        string
+		FrameLimit   int // stop after this many frames (0 = never stop).
+		CommentMode  string
+		WantFrames   []wireFrame
+		WantComments int // -1 = not asserted.
+	}{
+		{
+			Scenario: "multi-line data, id capture, comment liveness and frame-limit stop",
+			Input: ": ping\n\n" +
+				"id: 7\n" +
+				"data: {\"a\":1,\n" +
+				"data: \"b\":2}\n\n" +
+				"data: line1\n" +
+				"data:  line2\n\n" +
+				"id:9\ndata: solo\n\n" +
+				"data: never-delivered\n\n",
+			FrameLimit:  3,
+			CommentMode: "count",
+			WantFrames: []wireFrame{
+				{"7", "{\"a\":1,\n\"b\":2}"},
+				{"", "line1\n line2"}, // exactly one leading space is stripped per data line.
+				{"9", "solo"},
+			},
+			WantComments: 1, // the ': ping' line must surface as liveness, not as a frame.
+		},
+		{
+			Scenario:     "false onComment stops the scan before any data frame",
+			Input:        ": ping\ndata: x\n\n",
+			CommentMode:  "stop",
+			WantFrames:   nil,
+			WantComments: -1,
+		},
+		{
+			Scenario:     "nil onComment keeps the ignore-comments behavior",
+			Input:        ": ping\ndata: x\n\n",
+			CommentMode:  "nil",
+			WantFrames:   []wireFrame{{"", "x"}},
+			WantComments: -1,
+		},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			var frames []wireFrame
+			var comments int
+			var onComment func() bool
+			switch tc.CommentMode {
+			case "count":
+				onComment = func() bool { comments++; return true }
+			case "stop":
+				onComment = func() bool { return false }
+			case "nil":
+				onComment = nil
+			}
+			scanSSEFrames(strings.NewReader(tc.Input), func(id, data string) bool {
+				frames = append(frames, wireFrame{id: id, data: data})
+				return tc.FrameLimit == 0 || len(frames) < tc.FrameLimit
+			}, onComment)
+			require.Len(t, frames, len(tc.WantFrames))
+			for i, want := range tc.WantFrames {
+				assert.Equal(t, want, frames[i])
+			}
+			if tc.WantComments >= 0 {
+				assert.Equal(t, tc.WantComments, comments)
+			}
+		})
+	}
 }

@@ -31,8 +31,9 @@ func TestMemoryStoreContract(t *testing.T) {
 	testStoreContract(t, NewMemoryStore())
 }
 
-// Regression: Read slices the dense sequence directly, so boundary
-// inputs (after == len, after > len, negative after) must stay correct.
+// TestMemoryStoreReadSequenceBoundaries: Read slices the dense sequence
+// directly, so boundary inputs (after == len, after > len, negative after,
+// oversized limit, unknown session) must stay correct.
 func TestMemoryStoreReadSequenceBoundaries(t *testing.T) {
 	s := NewMemoryStore()
 	ctx := context.Background()
@@ -41,36 +42,36 @@ func TestMemoryStoreReadSequenceBoundaries(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	for _, after := range []int64{5, 6, 1 << 40} {
-		got, err := s.Read(ctx, "s1", after, 0)
-		require.NoError(t, err)
-		assert.Empty(t, got, "after=%d is past the last sequence", after)
+	for _, tc := range []struct {
+		Scenario string
+		Session  string
+		After    int64
+		Limit    int
+		WantSeqs []int64 // expected sequences in order; empty means no events.
+	}{
+		{Scenario: "after equals last sequence", Session: "s1", After: 5, WantSeqs: nil},
+		{Scenario: "after past last sequence", Session: "s1", After: 6, WantSeqs: nil},
+		{Scenario: "after far past last sequence", Session: "s1", After: 1 << 40, WantSeqs: nil},
+		{Scenario: "negative after behaves like zero", Session: "s1", After: -3, WantSeqs: []int64{1, 2, 3, 4, 5}},
+		{Scenario: "after with limit slices the window", Session: "s1", After: 2, Limit: 2, WantSeqs: []int64{3, 4}},
+		{Scenario: "limit must not read past the stored events", Session: "s1", After: 3, Limit: 10000, WantSeqs: []int64{4, 5}},
+		{Scenario: "unknown session reads empty", Session: "unknown", After: 0, WantSeqs: nil},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			got, err := s.Read(ctx, tc.Session, tc.After, tc.Limit)
+			require.NoError(t, err)
+			require.Len(t, got, len(tc.WantSeqs))
+			for i, ev := range got {
+				assert.Equal(t, tc.WantSeqs[i], ev.Sequence)
+			}
+		})
 	}
-
-	got, err := s.Read(ctx, "s1", -3, 0)
-	require.NoError(t, err)
-	require.Len(t, got, 5, "negative after must behave like 0")
-	for i, ev := range got {
-		assert.Equal(t, int64(i+1), ev.Sequence)
-	}
-
-	got, err = s.Read(ctx, "s1", 2, 2)
-	require.NoError(t, err)
-	require.Len(t, got, 2)
-	assert.Equal(t, int64(3), got[0].Sequence)
-	assert.Equal(t, int64(4), got[1].Sequence)
-
-	got, err = s.Read(ctx, "s1", 3, 10000)
-	require.NoError(t, err)
-	assert.Len(t, got, 2, "limit must not read past the stored events")
-
-	got, err = s.Read(ctx, "unknown", 0, 0)
-	require.NoError(t, err)
-	assert.Empty(t, got)
 }
 
-// Regression: Get resolves through the eventID index maintained on
-// append; results stay correct and cloned with many events stored.
+// Kept scenario test (multi-step index + clone regression): Get resolves
+// through the eventID index maintained on append; results stay correct and
+// cloned with many events stored, and IDs must not leak across sessions. The
+// 50-event setup and the mutate-then-reread clone check are sequential steps.
 func TestMemoryStoreGetByIDIndex(t *testing.T) {
 	s := NewMemoryStore()
 	ctx := context.Background()

@@ -27,11 +27,69 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Regression: Put writes a temp file and renames it, so concurrent
-// readers always see a complete object (old or new), never a truncated or
-// torn one. Best-effort: the non-atomic truncate+write implementation loses
-// this race only probabilistically, but the atomic implementation can never
-// produce a partial read.
+// TestFilesystemObjectStore pins key validation: path-traversal, absolute and
+// empty keys are rejected on Put, Get and Delete alike.
+func TestFilesystemObjectStore(t *testing.T) {
+	for _, tc := range []struct {
+		Scenario string
+		Key      string
+	}{
+		{Scenario: "parent traversal", Key: "../x"},
+		{Scenario: "nested traversal", Key: "a/../../x"},
+		{Scenario: "bare dot-dot", Key: ".."},
+		{Scenario: "absolute path", Key: "/etc/passwd"},
+		{Scenario: "empty key", Key: ""},
+		{Scenario: "interior dot-dot segment", Key: "a/../b"},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			s := NewFilesystemObjectStore(t.TempDir())
+			ctx := context.Background()
+
+			require.Error(t, s.Put(ctx, tc.Key, []byte("data")), "Put(%q) must fail", tc.Key)
+			_, err := s.Get(ctx, tc.Key)
+			require.Error(t, err, "Get(%q) must fail", tc.Key)
+			require.Error(t, s.Delete(ctx, tc.Key), "Delete(%q) must fail", tc.Key)
+		})
+	}
+}
+
+// Kept scenario test (multi-step lifecycle on one key): Put auto-creates
+// nested directories, overwrite is allowed, Delete is idempotent and Get after
+// Delete (or of an absent key) reports os.ErrNotExist. The steps build on each
+// other, so they stay a single scenario.
+func TestFilesystemObjectStoreRoundTrip(t *testing.T) {
+	root := t.TempDir()
+	s := NewFilesystemObjectStore(root)
+	ctx := context.Background()
+
+	// Put auto-creates nested directories.
+	require.NoError(t, s.Put(ctx, "s1/evt_1", []byte("payload-1")))
+	got, err := s.Get(ctx, "s1/evt_1")
+	require.NoError(t, err)
+	assert.Equal(t, "payload-1", string(got))
+
+	// Overwrite is allowed.
+	require.NoError(t, s.Put(ctx, "s1/evt_1", []byte("payload-2")))
+	got, err = s.Get(ctx, "s1/evt_1")
+	require.NoError(t, err)
+	assert.Equal(t, "payload-2", string(got))
+
+	// Delete then Get -> os.ErrNotExist; Delete is idempotent.
+	require.NoError(t, s.Delete(ctx, "s1/evt_1"))
+	_, err = s.Get(ctx, "s1/evt_1")
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.NoError(t, s.Delete(ctx, "s1/evt_1"))
+
+	// Absent key from the start.
+	_, err = s.Get(ctx, "s1/evt_absent")
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+// Kept scenario test (concurrent race): Put writes a temp file and renames it,
+// so concurrent readers always see a complete object (old or new), never a
+// truncated or torn one. Best-effort: the non-atomic truncate+write
+// implementation loses this race only probabilistically, but the atomic
+// implementation can never produce a partial read.
 func TestFilesystemObjectStoreConcurrentPutNoTornReads(t *testing.T) {
 	root := t.TempDir()
 	s := NewFilesystemObjectStore(root)

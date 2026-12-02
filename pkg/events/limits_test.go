@@ -28,7 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// payloadRef mirrors the stub stored in place of an offloaded payload.
+// testPayloadRef mirrors the stub stored in place of an offloaded payload.
 type testPayloadRef struct {
 	Ref  string `json:"$ref"`
 	Size int    `json:"size"`
@@ -38,180 +38,136 @@ func largePayload() json.RawMessage {
 	return json.RawMessage(`{"token":"supersecretvalue","data":"` + strings.Repeat("x", 100) + `"}`)
 }
 
-// Acceptance 2: oversized payload is redacted, offloaded to the ObjectStore
-// and replaced by a {"$ref","size"} stub in the stored event.
-func TestLimitingStoreOffloadsLargePayload(t *testing.T) {
-	inner := NewMemoryStore()
-	objects := NewFilesystemObjectStore(t.TempDir())
-	s := NewLimitingStore(inner, objects, 64)
-	ctx := context.Background()
-
-	id, err := s.Append(ctx, "s1", Event{Type: TypeToolCallResult, Payload: largePayload()})
-	require.NoError(t, err)
-
-	got, err := s.Read(ctx, "s1", 0, 0)
-	require.NoError(t, err)
-	require.Len(t, got, 1)
-	assert.Equal(t, id, got[0].EventID)
-	assert.True(t, got[0].Redaction.Applied)
-
-	var ref testPayloadRef
-	require.NoError(t, json.Unmarshal(got[0].Payload, &ref))
-	assert.Equal(t, "s1/"+id, ref.Ref, "offload key must be sessionID/eventID matching the stored ID")
-	assert.LessOrEqual(t, len(got[0].Payload), 64, "stored payload must be the small stub")
-
-	raw, err := objects.Get(ctx, ref.Ref)
-	require.NoError(t, err)
-	assert.Len(t, raw, ref.Size, "size must be the offloaded payload length")
-	assert.NotContains(t, string(raw), "supersecretvalue", "offloaded payload must be redacted")
-	assert.Contains(t, string(raw), "[REDACTED]")
-	assert.Contains(t, string(raw), strings.Repeat("x", 100), "non-sensitive content must survive offload")
-}
-
-func TestLimitingStoreSmallPayloadPassthrough(t *testing.T) {
-	inner := NewMemoryStore()
-	objects := NewFilesystemObjectStore(t.TempDir())
-	s := NewLimitingStore(inner, objects, 1024)
-	ctx := context.Background()
-
-	id, err := s.Append(ctx, "s1", Event{Type: TypeUserMessage, Payload: json.RawMessage(`{"text":"hello"}`)})
-	require.NoError(t, err)
-
-	got, err := s.Get(ctx, "s1", id)
-	require.NoError(t, err)
-	assert.JSONEq(t, `{"text":"hello"}`, string(got.Payload))
-	assert.False(t, got.Redaction.Applied)
-
-	_, err = objects.Get(ctx, "s1/"+id)
-	require.ErrorIs(t, err, os.ErrNotExist, "small payloads must not be offloaded")
-}
-
-func TestLimitingStoreDefaultMaxPayloadBytes(t *testing.T) {
-	ctx := context.Background()
-
+// TestLimitingStoreOffload covers the redact-then-offload path: size
+// boundaries (explicit and default limit), the {"$ref","size"} stub round
+// trip, small-payload passthrough, non-JSON payloads and HTML preservation.
+func TestLimitingStoreOffload(t *testing.T) {
 	// len(`{"d":"` + n*'a' + `"}`) == n+8.
 	atLimit := json.RawMessage(`{"d":"` + strings.Repeat("a", DefaultMaxPayloadBytes-8) + `"}`)
 	require.Len(t, atLimit, DefaultMaxPayloadBytes)
 	overLimit := json.RawMessage(`{"d":"` + strings.Repeat("a", DefaultMaxPayloadBytes-7) + `"}`)
 	require.Len(t, overLimit, DefaultMaxPayloadBytes+1)
 
-	objects := NewFilesystemObjectStore(t.TempDir())
-	s := NewLimitingStore(NewMemoryStore(), objects, 0) // <=0 must default to 32768.
+	for _, tc := range []struct {
+		Scenario         string
+		MaxBytes         int // <=0 defaults to DefaultMaxPayloadBytes.
+		Type             string
+		Payload          json.RawMessage
+		WantApplied      bool
+		WantOffloaded    bool
+		WantInlineJSON   string // JSONEq when the payload stays inline and this is set.
+		WantMaxStub      int    // upper bound on the stored stub length (0 = unchecked).
+		WantObjectEquals string // byte-exact offloaded object content when set.
+		WantContains     []string
+		WantMissing      []string
+	}{
+		{
+			Scenario:      "oversized payload offloaded redacted with ref stub",
+			MaxBytes:      64,
+			Type:          TypeToolCallResult,
+			Payload:       largePayload(),
+			WantApplied:   true,
+			WantOffloaded: true,
+			WantMaxStub:   64,
+			WantContains:  []string{"[REDACTED]", strings.Repeat("x", 100)},
+			WantMissing:   []string{"supersecretvalue"},
+		},
+		{
+			Scenario:       "small payload passes through inline",
+			MaxBytes:       1024,
+			Type:           TypeUserMessage,
+			Payload:        json.RawMessage(`{"text":"hello"}`),
+			WantInlineJSON: `{"text":"hello"}`,
+		},
+		{
+			Scenario: "payload at the default limit stays inline",
+			MaxBytes: 0, // <=0 must default to 32768.
+			Type:     TypeUserMessage,
+			Payload:  atLimit,
+		},
+		{
+			Scenario:      "payload over the default limit offloaded",
+			MaxBytes:      0,
+			Type:          TypeUserMessage,
+			Payload:       overLimit,
+			WantOffloaded: true,
+		},
+		{
+			Scenario:         "non-JSON oversized payload offloaded as-is",
+			MaxBytes:         16,
+			Type:             TypeToolCallResult,
+			Payload:          json.RawMessage(strings.Repeat("y", 100)), // invalid JSON: stored as-is.
+			WantOffloaded:    true,
+			WantObjectEquals: strings.Repeat("y", 100),
+		},
+		{
+			Scenario:      "surviving HTML characters stay literal in offloaded object",
+			MaxBytes:      64,
+			Type:          TypeToolCallResult,
+			Payload:       json.RawMessage(`{"token":"supersecretvalue","html":"<b>a & b</b>","data":"` + strings.Repeat("x", 100) + `"}`),
+			WantApplied:   true,
+			WantOffloaded: true,
+			WantContains:  []string{`<b>a & b</b>`},
+			WantMissing:   []string{"u003c", "u003e", "u0026", "supersecretvalue"},
+		},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			objects := NewFilesystemObjectStore(t.TempDir())
+			s := NewLimitingStore(NewMemoryStore(), objects, tc.MaxBytes)
+			ctx := context.Background()
 
-	id1, err := s.Append(ctx, "s1", Event{Type: TypeUserMessage, Payload: atLimit})
-	require.NoError(t, err)
-	got, err := s.Get(ctx, "s1", id1)
-	require.NoError(t, err)
-	assert.Equal(t, string(atLimit), string(got.Payload), "payload at the limit must stay inline")
+			id, err := s.Append(ctx, "s1", Event{Type: tc.Type, Payload: tc.Payload})
+			require.NoError(t, err)
 
-	id2, err := s.Append(ctx, "s1", Event{Type: TypeUserMessage, Payload: overLimit})
-	require.NoError(t, err)
-	got, err = s.Get(ctx, "s1", id2)
-	require.NoError(t, err)
-	var ref testPayloadRef
-	require.NoError(t, json.Unmarshal(got.Payload, &ref), "payload over the limit must be offloaded")
-	assert.Equal(t, "s1/"+id2, ref.Ref)
-}
+			got, err := s.Read(ctx, "s1", 0, 0)
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			assert.Equal(t, id, got[0].EventID)
+			assert.Equal(t, tc.WantApplied, got[0].Redaction.Applied)
 
-func TestLimitingStoreOffloadsNonJSONPayload(t *testing.T) {
-	objects := NewFilesystemObjectStore(t.TempDir())
-	s := NewLimitingStore(NewMemoryStore(), objects, 16)
-	ctx := context.Background()
+			if !tc.WantOffloaded {
+				if tc.WantInlineJSON != "" {
+					assert.JSONEq(t, tc.WantInlineJSON, string(got[0].Payload))
+				} else {
+					assert.Equal(t, string(tc.Payload), string(got[0].Payload), "payload at the limit must stay inline byte-identical")
+				}
+				_, err = objects.Get(ctx, "s1/"+id)
+				require.ErrorIs(t, err, os.ErrNotExist, "small payloads must not be offloaded")
+				return
+			}
 
-	raw := json.RawMessage(strings.Repeat("y", 100)) // invalid JSON: stored as-is.
-	id, err := s.Append(ctx, "s1", Event{Type: TypeToolCallResult, Payload: raw})
-	require.NoError(t, err)
-
-	got, err := s.Get(ctx, "s1", id)
-	require.NoError(t, err)
-	assert.False(t, got.Redaction.Applied)
-	var ref testPayloadRef
-	require.NoError(t, json.Unmarshal(got.Payload, &ref))
-	stored, err := objects.Get(ctx, ref.Ref)
-	require.NoError(t, err)
-	assert.Equal(t, string(raw), string(stored))
-}
-
-// Acceptance 3: path-traversal and absolute keys are rejected.
-func TestFilesystemObjectStorePathTraversal(t *testing.T) {
-	s := NewFilesystemObjectStore(t.TempDir())
-	ctx := context.Background()
-
-	for _, key := range []string{"../x", "a/../../x", "..", "/etc/passwd", "", "a/../b"} {
-		require.Error(t, s.Put(ctx, key, []byte("data")), "Put(%q) must fail", key)
-		_, err := s.Get(ctx, key)
-		require.Error(t, err, "Get(%q) must fail", key)
-		require.Error(t, s.Delete(ctx, key), "Delete(%q) must fail", key)
+			var ref testPayloadRef
+			require.NoError(t, json.Unmarshal(got[0].Payload, &ref), "oversized payload must be the stub")
+			assert.Equal(t, "s1/"+id, ref.Ref, "offload key must be sessionID/eventID matching the stored ID")
+			if tc.WantMaxStub > 0 {
+				assert.LessOrEqual(t, len(got[0].Payload), tc.WantMaxStub, "stored payload must be the small stub")
+			}
+			raw, err := objects.Get(ctx, ref.Ref)
+			require.NoError(t, err)
+			assert.Len(t, raw, ref.Size, "size must be the offloaded payload length")
+			if tc.WantObjectEquals != "" {
+				assert.Equal(t, tc.WantObjectEquals, string(raw))
+			}
+			for _, want := range tc.WantContains {
+				assert.Contains(t, string(raw), want)
+			}
+			for _, missing := range tc.WantMissing {
+				assert.NotContains(t, string(raw), missing)
+			}
+		})
 	}
 }
 
-func TestFilesystemObjectStoreRoundTrip(t *testing.T) {
-	root := t.TempDir()
-	s := NewFilesystemObjectStore(root)
-	ctx := context.Background()
-
-	// Put auto-creates nested directories.
-	require.NoError(t, s.Put(ctx, "s1/evt_1", []byte("payload-1")))
-	got, err := s.Get(ctx, "s1/evt_1")
-	require.NoError(t, err)
-	assert.Equal(t, "payload-1", string(got))
-
-	// Overwrite is allowed.
-	require.NoError(t, s.Put(ctx, "s1/evt_1", []byte("payload-2")))
-	got, err = s.Get(ctx, "s1/evt_1")
-	require.NoError(t, err)
-	assert.Equal(t, "payload-2", string(got))
-
-	// Delete then Get -> os.ErrNotExist; Delete is idempotent.
-	require.NoError(t, s.Delete(ctx, "s1/evt_1"))
-	_, err = s.Get(ctx, "s1/evt_1")
-	require.ErrorIs(t, err, os.ErrNotExist)
-	require.NoError(t, s.Delete(ctx, "s1/evt_1"))
-
-	// Absent key from the start.
-	_, err = s.Get(ctx, "s1/evt_absent")
-	require.ErrorIs(t, err, os.ErrNotExist)
-}
-
-// Acceptance 4: AppendIfAbsent idempotency is unaffected by the wrapper.
-func TestLimitingStoreAppendIfAbsentIdempotent(t *testing.T) {
-	objects := NewFilesystemObjectStore(t.TempDir())
-	s := NewLimitingStore(NewMemoryStore(), objects, 64)
-	ctx := context.Background()
-
-	first := Event{Type: TypeUserMessage, Payload: json.RawMessage(`{"text":"hello"}`)}
-	id1, err := s.AppendIfAbsent(ctx, "s1", "key-1", first)
-	require.NoError(t, err)
-
-	second := Event{Type: TypeUserMessage, Payload: json.RawMessage(`{"text":"changed"}`)}
-	id2, err := s.AppendIfAbsent(ctx, "s1", "key-1", second)
-	require.NoError(t, err)
-	assert.Equal(t, id1, id2)
-
-	got, err := s.Read(ctx, "s1", 0, 0)
-	require.NoError(t, err)
-	require.Len(t, got, 1)
-	assert.JSONEq(t, `{"text":"hello"}`, string(got[0].Payload), "original event must be preserved")
-
-	// Same guarantee for offloaded payloads with a caller-set EventID: the
-	// retry re-Puts the same key (idempotent overwrite), never a second event.
-	big := Event{EventID: "evt_fixed", Type: TypeToolCallResult, Payload: largePayload()}
-	bid1, err := s.AppendIfAbsent(ctx, "s2", "key-big", big)
-	require.NoError(t, err)
-	bid2, err := s.AppendIfAbsent(ctx, "s2", "key-big", big)
-	require.NoError(t, err)
-	assert.Equal(t, "evt_fixed", bid1)
-	assert.Equal(t, bid1, bid2)
-
-	got, err = s.Read(ctx, "s2", 0, 0)
-	require.NoError(t, err)
-	require.Len(t, got, 1)
-	var ref testPayloadRef
-	require.NoError(t, json.Unmarshal(got[0].Payload, &ref))
-	assert.Equal(t, "s2/evt_fixed", ref.Ref)
-	raw, err := objects.Get(ctx, ref.Ref)
-	require.NoError(t, err)
-	assert.NotContains(t, string(raw), "supersecretvalue")
+// appendersFor adapts Append/AppendIfAbsent to a common signature so the
+// idempotency regressions run against both entry points of the same store.
+func appendersFor(s *LimitingStore) map[string]func(ctx context.Context, sessionID, key string, ev Event) (string, error) {
+	return map[string]func(ctx context.Context, sessionID, key string, ev Event) (string, error){
+		"Append": func(ctx context.Context, sessionID, key string, ev Event) (string, error) {
+			ev.IdempotencyKey = key
+			return s.Append(ctx, sessionID, ev)
+		},
+		"AppendIfAbsent": s.AppendIfAbsent,
+	}
 }
 
 // recordingObjectStore records Put/Delete keys on top of a filesystem store.
@@ -231,100 +187,254 @@ func (r *recordingObjectStore) Delete(ctx context.Context, key string) error {
 	return r.FilesystemObjectStore.Delete(ctx, key)
 }
 
-// An idempotency hit with a generated EventID must not leave an orphan object.
-func TestLimitingStoreAppendIfAbsentHitCleansOrphan(t *testing.T) {
-	objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
-	s := NewLimitingStore(NewMemoryStore(), objects, 64)
-	ctx := context.Background()
+// TestLimitingStoreIdempotency covers AppendIfAbsent/Append hits: the original
+// event is preserved, orphaned offload objects are cleaned up (generated-ID
+// hits and size-boundary retries), and caller-set IDs hit without touching the
+// stored object. WantPuts/WantDeletes = -1 means the count is not asserted.
+func TestLimitingStoreIdempotency(t *testing.T) {
+	zPayload := json.RawMessage(`{"token":"anothersecret","data":"` + strings.Repeat("z", 120) + `"}`)
+	fixedIDBig := Event{EventID: "evt_fixed", Type: TypeToolCallResult, Payload: largePayload()}
 
-	ev := Event{Type: TypeToolCallResult, Payload: largePayload()}
-	id1, err := s.AppendIfAbsent(ctx, "s1", "k", ev)
-	require.NoError(t, err)
-	id2, err := s.AppendIfAbsent(ctx, "s1", "k", ev)
-	require.NoError(t, err)
-	assert.Equal(t, id1, id2)
+	for _, tc := range []struct {
+		Scenario       string
+		Entry          string // "Append" or "AppendIfAbsent".
+		Session        string
+		Key            string
+		First          Event
+		Retry          Event
+		WantID         string // expected caller-set EventID when set.
+		WantPuts       int    // -1 = not asserted.
+		WantDeletes    int    // -1 = not asserted.
+		WantInlineJSON string
+		WantOffloaded  bool
+		WantContains   []string
+		WantMissing    []string
+	}{
+		{
+			Scenario:      "AppendIfAbsent hit with generated ID cleans orphan",
+			Entry:         "AppendIfAbsent",
+			Session:       "s1",
+			Key:           "k",
+			First:         Event{Type: TypeToolCallResult, Payload: largePayload()},
+			Retry:         Event{Type: TypeToolCallResult, Payload: largePayload()},
+			WantPuts:      2,
+			WantDeletes:   1,
+			WantOffloaded: true,
+			WantContains:  []string{strings.Repeat("x", 100)},
+		},
+		{
+			Scenario:      "Append with IdempotencyKey hit cleans orphan",
+			Entry:         "Append",
+			Session:       "s1",
+			Key:           "k",
+			First:         Event{Type: TypeToolCallResult, Payload: largePayload()},
+			Retry:         Event{Type: TypeToolCallResult, Payload: largePayload()},
+			WantPuts:      2,
+			WantDeletes:   1,
+			WantOffloaded: true,
+			WantContains:  []string{strings.Repeat("x", 100)},
+		},
+		{
+			Scenario:       "Append inline original, oversized retry cleans fresh orphan",
+			Entry:          "Append",
+			Session:        "s1",
+			Key:            "k",
+			First:          Event{Type: TypeUserMessage, Payload: json.RawMessage(`{"text":"hello"}`)},
+			Retry:          Event{Type: TypeToolCallResult, Payload: largePayload()},
+			WantPuts:       1, // the oversized retry offloads before the hit is known.
+			WantDeletes:    1,
+			WantInlineJSON: `{"text":"hello"}`,
+		},
+		{
+			Scenario:       "AppendIfAbsent inline original, oversized retry cleans fresh orphan",
+			Entry:          "AppendIfAbsent",
+			Session:        "s1",
+			Key:            "k",
+			First:          Event{Type: TypeUserMessage, Payload: json.RawMessage(`{"text":"hello"}`)},
+			Retry:          Event{Type: TypeToolCallResult, Payload: largePayload()},
+			WantPuts:       1,
+			WantDeletes:    1,
+			WantInlineJSON: `{"text":"hello"}`,
+		},
+		{
+			Scenario:      "Append offloaded original, different oversized retry keeps original object",
+			Entry:         "Append",
+			Session:       "s1",
+			Key:           "k",
+			First:         Event{Type: TypeToolCallResult, Payload: largePayload()},
+			Retry:         Event{Type: TypeToolCallResult, Payload: zPayload},
+			WantPuts:      2,
+			WantDeletes:   1,
+			WantOffloaded: true,
+			WantContains:  []string{strings.Repeat("x", 100)},
+			WantMissing:   []string{strings.Repeat("z", 120)},
+		},
+		{
+			Scenario:      "AppendIfAbsent offloaded original, different oversized retry keeps original object",
+			Entry:         "AppendIfAbsent",
+			Session:       "s1",
+			Key:           "k",
+			First:         Event{Type: TypeToolCallResult, Payload: largePayload()},
+			Retry:         Event{Type: TypeToolCallResult, Payload: zPayload},
+			WantPuts:      2,
+			WantDeletes:   1,
+			WantOffloaded: true,
+			WantContains:  []string{strings.Repeat("x", 100)},
+			WantMissing:   []string{strings.Repeat("z", 120)},
+		},
+		{
+			Scenario:       "AppendIfAbsent small key hit preserves original payload",
+			Entry:          "AppendIfAbsent",
+			Session:        "s1",
+			Key:            "key-1",
+			First:          Event{Type: TypeUserMessage, Payload: json.RawMessage(`{"text":"hello"}`)},
+			Retry:          Event{Type: TypeUserMessage, Payload: json.RawMessage(`{"text":"changed"}`)},
+			WantPuts:       -1,
+			WantDeletes:    -1,
+			WantInlineJSON: `{"text":"hello"}`,
+		},
+		{
+			Scenario:      "AppendIfAbsent caller-set ID offload hit never duplicates",
+			Entry:         "AppendIfAbsent",
+			Session:       "s2",
+			Key:           "key-big",
+			First:         fixedIDBig,
+			Retry:         fixedIDBig,
+			WantID:        "evt_fixed",
+			WantPuts:      -1,
+			WantDeletes:   -1,
+			WantOffloaded: true,
+			WantMissing:   []string{"supersecretvalue"},
+		},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
+			s := NewLimitingStore(NewMemoryStore(), objects, 64)
+			ctx := context.Background()
+			appendKey := appendersFor(s)[tc.Entry]
 
-	require.Len(t, objects.puts, 2)
-	require.Len(t, objects.deletes, 1, "the orphaned second object must be deleted")
-	assert.Equal(t, objects.puts[1], objects.deletes[0])
-	assert.NotEqual(t, "s1/"+id1, objects.deletes[0], "the referenced object must survive")
+			id1, err := appendKey(ctx, tc.Session, tc.Key, tc.First)
+			require.NoError(t, err)
+			id2, err := appendKey(ctx, tc.Session, tc.Key, tc.Retry)
+			require.NoError(t, err)
+			assert.Equal(t, id1, id2, "idempotency hit must return the original EventID")
+			if tc.WantID != "" {
+				assert.Equal(t, tc.WantID, id1)
+			}
 
-	_, err = objects.Get(ctx, objects.deletes[0])
-	require.ErrorIs(t, err, os.ErrNotExist)
-	raw, err := objects.Get(ctx, "s1/"+id1)
-	require.NoError(t, err)
-	assert.Contains(t, string(raw), strings.Repeat("x", 100))
+			if tc.WantPuts >= 0 {
+				require.Len(t, objects.puts, tc.WantPuts)
+			}
+			if tc.WantDeletes >= 0 {
+				require.Len(t, objects.deletes, tc.WantDeletes)
+			}
+			if tc.WantDeletes > 0 {
+				assert.Equal(t, objects.puts[len(objects.puts)-1], objects.deletes[0], "the orphaned fresh object must be deleted")
+				assert.NotEqual(t, tc.Session+"/"+id1, objects.deletes[0], "the referenced object must survive")
+				_, err = objects.Get(ctx, objects.deletes[0])
+				require.ErrorIs(t, err, os.ErrNotExist)
+			}
 
-	got, err := s.Read(ctx, "s1", 0, 0)
-	require.NoError(t, err)
-	assert.Len(t, got, 1)
+			got, err := s.Read(ctx, tc.Session, 0, 0)
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+
+			if !tc.WantOffloaded {
+				assert.JSONEq(t, tc.WantInlineJSON, string(got[0].Payload), "original event must be preserved")
+				return
+			}
+			var ref testPayloadRef
+			require.NoError(t, json.Unmarshal(got[0].Payload, &ref))
+			assert.Equal(t, tc.Session+"/"+id1, ref.Ref)
+			raw, err := objects.Get(ctx, ref.Ref)
+			require.NoError(t, err)
+			assert.Len(t, raw, ref.Size, "stored stub must still describe the original object")
+			for _, want := range tc.WantContains {
+				assert.Contains(t, string(raw), want)
+			}
+			for _, missing := range tc.WantMissing {
+				assert.NotContains(t, string(raw), missing)
+			}
+		})
+	}
 }
 
-// Regression: a rejected duplicate Append must not overwrite
-// the offloaded object of the original event.
-func TestLimitingStoreDuplicateAppendDoesNotOverwriteObject(t *testing.T) {
-	objects := NewFilesystemObjectStore(t.TempDir())
-	s := NewLimitingStore(NewMemoryStore(), objects, 64)
-	ctx := context.Background()
+// TestLimitingStoreDuplicateEventID: a rejected duplicate caller-set EventID
+// must never overwrite the original event's offloaded object, through either
+// append entry point.
+func TestLimitingStoreDuplicateEventID(t *testing.T) {
+	for _, tc := range []struct {
+		Scenario         string
+		Entry            string // "Append" or "AppendIfAbsent".
+		RetryOriginalKey bool   // AppendIfAbsent: an idempotent retry with the original key must also hit cleanly.
+	}{
+		{
+			Scenario: "rejected duplicate Append does not overwrite object",
+			Entry:    "Append",
+		},
+		{
+			Scenario:         "rejected AppendIfAbsent duplicate ID does not overwrite object",
+			Entry:            "AppendIfAbsent",
+			RetryOriginalKey: true,
+		},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			objects := NewFilesystemObjectStore(t.TempDir())
+			s := NewLimitingStore(NewMemoryStore(), objects, 64)
+			ctx := context.Background()
 
-	id, err := s.Append(ctx, "s1", Event{EventID: "evt_dup", Type: TypeToolCallResult, Payload: largePayload()})
-	require.NoError(t, err)
-	require.Equal(t, "evt_dup", id)
+			first := Event{EventID: "evt_dup", Type: TypeToolCallResult, Payload: largePayload()}
+			var id1 string
+			var err error
+			if tc.Entry == "Append" {
+				id1, err = s.Append(ctx, "s1", first)
+			} else {
+				id1, err = s.AppendIfAbsent(ctx, "s1", "key-1", first)
+			}
+			require.NoError(t, err)
+			require.Equal(t, "evt_dup", id1)
 
-	// Different oversized payload, same caller-set EventID: must be rejected
-	// without touching the original offloaded object.
-	p2 := json.RawMessage(`{"token":"anothersecret","data":"` + strings.Repeat("z", 120) + `"}`)
-	_, err = s.Append(ctx, "s1", Event{EventID: "evt_dup", Type: TypeToolCallResult, Payload: p2})
-	require.ErrorIs(t, err, ErrDuplicateEventID)
+			// Different oversized payload, same caller-set EventID: must be
+			// rejected without touching the original offloaded object.
+			p2 := json.RawMessage(`{"token":"anothersecret","data":"` + strings.Repeat("z", 120) + `"}`)
+			dup := Event{EventID: "evt_dup", Type: TypeToolCallResult, Payload: p2}
+			if tc.Entry == "Append" {
+				_, err = s.Append(ctx, "s1", dup)
+			} else {
+				_, err = s.AppendIfAbsent(ctx, "s1", "key-2", dup)
+			}
+			require.ErrorIs(t, err, ErrDuplicateEventID)
 
-	raw, err := objects.Get(ctx, "s1/evt_dup")
-	require.NoError(t, err)
-	assert.Contains(t, string(raw), strings.Repeat("x", 100), "original offloaded payload must survive")
-	assert.NotContains(t, string(raw), strings.Repeat("z", 120), "rejected payload must not overwrite the object")
-	assert.NotContains(t, string(raw), "anothersecret")
+			raw, err := objects.Get(ctx, "s1/evt_dup")
+			require.NoError(t, err)
+			assert.Contains(t, string(raw), strings.Repeat("x", 100), "original offloaded payload must survive")
+			assert.NotContains(t, string(raw), strings.Repeat("z", 120), "rejected payload must not overwrite the object")
+			assert.NotContains(t, string(raw), "anothersecret")
 
-	got, err := s.Read(ctx, "s1", 0, 0)
-	require.NoError(t, err)
-	require.Len(t, got, 1)
-	var ref testPayloadRef
-	require.NoError(t, json.Unmarshal(got[0].Payload, &ref))
-	assert.Equal(t, "s1/evt_dup", ref.Ref)
-	assert.Len(t, raw, ref.Size, "stored stub must still describe the original object")
-}
+			got, err := s.Read(ctx, "s1", 0, 0)
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			var ref testPayloadRef
+			require.NoError(t, json.Unmarshal(got[0].Payload, &ref))
+			assert.Equal(t, "s1/evt_dup", ref.Ref)
+			assert.Len(t, raw, ref.Size, "stored stub must still describe the original object")
 
-// Regression: AppendIfAbsent with a different idempotency key
-// but the same caller-set EventID must also leave the object untouched.
-func TestLimitingStoreAppendIfAbsentDuplicateIDDoesNotOverwriteObject(t *testing.T) {
-	objects := NewFilesystemObjectStore(t.TempDir())
-	s := NewLimitingStore(NewMemoryStore(), objects, 64)
-	ctx := context.Background()
-
-	ev := Event{EventID: "evt_dup", Type: TypeToolCallResult, Payload: largePayload()}
-	id1, err := s.AppendIfAbsent(ctx, "s1", "key-1", ev)
-	require.NoError(t, err)
-
-	p2 := json.RawMessage(`{"token":"anothersecret","data":"` + strings.Repeat("z", 120) + `"}`)
-	_, err = s.AppendIfAbsent(ctx, "s1", "key-2", Event{EventID: "evt_dup", Type: TypeToolCallResult, Payload: p2})
-	require.ErrorIs(t, err, ErrDuplicateEventID)
-
-	raw, err := objects.Get(ctx, "s1/evt_dup")
-	require.NoError(t, err)
-	assert.Contains(t, string(raw), strings.Repeat("x", 100))
-	assert.NotContains(t, string(raw), strings.Repeat("z", 120))
-
-	// An idempotent retry with the original key still hits cleanly and must
-	// not re-Put over the object either.
-	id2, err := s.AppendIfAbsent(ctx, "s1", "key-1", ev)
-	require.NoError(t, err)
-	assert.Equal(t, id1, id2)
-	raw, err = objects.Get(ctx, "s1/evt_dup")
-	require.NoError(t, err)
-	assert.Contains(t, string(raw), strings.Repeat("x", 100))
-	assert.NotContains(t, string(raw), strings.Repeat("z", 120))
-
-	got, err := s.Read(ctx, "s1", 0, 0)
-	require.NoError(t, err)
-	assert.Len(t, got, 1)
+			if tc.RetryOriginalKey {
+				// An idempotent retry with the original key still hits cleanly
+				// and must not re-Put over the object either.
+				id2, err := s.AppendIfAbsent(ctx, "s1", "key-1", first)
+				require.NoError(t, err)
+				assert.Equal(t, id1, id2)
+				raw, err = objects.Get(ctx, "s1/evt_dup")
+				require.NoError(t, err)
+				assert.Contains(t, string(raw), strings.Repeat("x", 100))
+				assert.NotContains(t, string(raw), strings.Repeat("z", 120))
+				got, err = s.Read(ctx, "s1", 0, 0)
+				require.NoError(t, err)
+				assert.Len(t, got, 1)
+			}
+		})
+	}
 }
 
 // getErrorStore fails Get with err; all other methods use the embedded store.
@@ -337,18 +447,6 @@ func (g *getErrorStore) Get(context.Context, string, string) (Event, error) {
 	return Event{}, g.err
 }
 
-// A pre-check Get error (other than ErrEventNotFound) must abort before any Put.
-func TestLimitingStorePreCheckErrorPropagates(t *testing.T) {
-	objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
-	boom := errors.New("get boom")
-	s := NewLimitingStore(&getErrorStore{MemoryStore: NewMemoryStore(), err: boom}, objects, 64)
-	ctx := context.Background()
-
-	_, err := s.Append(ctx, "s1", Event{EventID: "evt_x", Type: TypeToolCallResult, Payload: largePayload()})
-	require.ErrorIs(t, err, boom)
-	assert.Empty(t, objects.puts, "no Put may happen when the pre-check fails")
-}
-
 // failingObjectStore fails every operation with err.
 type failingObjectStore struct{ err error }
 
@@ -358,164 +456,194 @@ func (f *failingObjectStore) Get(context.Context, string) ([]byte, error) {
 }
 func (f *failingObjectStore) Delete(context.Context, string) error { return f.err }
 
-func TestLimitingStorePutFailurePropagates(t *testing.T) {
-	inner := NewMemoryStore()
-	boom := errors.New("boom")
-	s := NewLimitingStore(inner, &failingObjectStore{err: boom}, 16)
-	ctx := context.Background()
-
-	_, err := s.Append(ctx, "s1", Event{Type: TypeToolCallResult, Payload: largePayload()})
-	require.ErrorIs(t, err, boom)
-
-	got, err := inner.Read(ctx, "s1", 0, 0)
-	require.NoError(t, err)
-	assert.Empty(t, got, "nothing may be stored when offload fails")
-}
-
-func TestLimitingStoreDelegatesOtherMethods(t *testing.T) {
-	objects := NewFilesystemObjectStore(t.TempDir())
-	s := NewLimitingStore(NewMemoryStore(), objects, DefaultMaxPayloadBytes)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	ch, err := s.Subscribe(ctx, "s1", 0)
-	require.NoError(t, err)
-
-	id, err := s.Append(ctx, "s1", Event{Type: TypeUserMessage, Payload: json.RawMessage(`{"text":"hi"}`)})
-	require.NoError(t, err)
-	ev := recvEvent(t, ch)
-	assert.Equal(t, id, ev.EventID)
-
-	got, err := s.Get(ctx, "s1", id)
-	require.NoError(t, err)
-	assert.Equal(t, id, got.EventID)
-
-	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{Sequence: 1, State: json.RawMessage(`{"cursor":1}`)}))
-	cp, err := s.GetCheckpoint(ctx, "s1")
-	require.NoError(t, err)
-	require.NotNil(t, cp)
-	assert.Equal(t, int64(1), cp.Sequence)
-
-	cancel()
-	requireClosed(t, ch)
-}
-
-// appendersFor adapts Append/AppendIfAbsent to a common signature so the
-// orphan-cleanup regressions run against both entry points of the same store.
-func appendersFor(s *LimitingStore) map[string]func(ctx context.Context, sessionID, key string, ev Event) (string, error) {
-	return map[string]func(ctx context.Context, sessionID, key string, ev Event) (string, error){
-		"Append": func(ctx context.Context, sessionID, key string, ev Event) (string, error) {
-			ev.IdempotencyKey = key
-			return s.Append(ctx, sessionID, ev)
+// TestLimitingStoreErrorPropagation: infrastructure errors abort the append
+// before any side effect (pre-check Get error -> no Put; Put failure -> no
+// stored event).
+func TestLimitingStoreErrorPropagation(t *testing.T) {
+	for _, tc := range []struct {
+		Scenario  string
+		FailPoint string // "get" (inner pre-check) or "put" (object store).
+		MaxBytes  int
+		EventID   string // caller-set ID triggers the pre-check path.
+	}{
+		{
+			Scenario:  "pre-check Get error aborts before any Put",
+			FailPoint: "get",
+			MaxBytes:  64,
+			EventID:   "evt_x",
 		},
-		"AppendIfAbsent": s.AppendIfAbsent,
-	}
-}
+		{
+			Scenario:  "offload Put failure stores nothing",
+			FailPoint: "put",
+			MaxBytes:  16,
+		},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			boom := errors.New("boom")
+			ctx := context.Background()
+			inner := NewMemoryStore()
+			var s *LimitingStore
+			var objects *recordingObjectStore
+			if tc.FailPoint == "get" {
+				objects = &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
+				s = NewLimitingStore(&getErrorStore{MemoryStore: inner, err: boom}, objects, tc.MaxBytes)
+			} else {
+				s = NewLimitingStore(inner, &failingObjectStore{err: boom}, tc.MaxBytes)
+			}
 
-// Regression: plain Append with a non-empty IdempotencyKey is idempotent,
-// so a hit with a generated EventID must clean up the freshly offloaded orphan
-// exactly like AppendIfAbsent does.
-func TestLimitingStoreAppendHitCleansOrphan(t *testing.T) {
-	objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
-	s := NewLimitingStore(NewMemoryStore(), objects, 64)
-	ctx := context.Background()
+			_, err := s.Append(ctx, "s1", Event{EventID: tc.EventID, Type: TypeToolCallResult, Payload: largePayload()})
+			require.ErrorIs(t, err, boom)
 
-	ev := Event{IdempotencyKey: "k", Type: TypeToolCallResult, Payload: largePayload()}
-	id1, err := s.Append(ctx, "s1", ev)
-	require.NoError(t, err)
-	id2, err := s.Append(ctx, "s1", ev)
-	require.NoError(t, err)
-	assert.Equal(t, id1, id2)
-
-	require.Len(t, objects.puts, 2)
-	require.Len(t, objects.deletes, 1, "the orphaned second object must be deleted")
-	assert.Equal(t, objects.puts[1], objects.deletes[0])
-	assert.NotEqual(t, "s1/"+id1, objects.deletes[0], "the referenced object must survive")
-
-	_, err = objects.Get(ctx, objects.deletes[0])
-	require.ErrorIs(t, err, os.ErrNotExist)
-	raw, err := objects.Get(ctx, "s1/"+id1)
-	require.NoError(t, err)
-	assert.Contains(t, string(raw), strings.Repeat("x", 100))
-
-	got, err := s.Read(ctx, "s1", 0, 0)
-	require.NoError(t, err)
-	assert.Len(t, got, 1)
-}
-
-// Regression: size-boundary retry. The original append stored a small
-// inline payload; the retry with the same idempotency key carries an oversized
-// payload, so this pass Puts a fresh object before the inner store reports the
-// hit. The fresh orphan must be deleted and the original inline event (which
-// references no object) must stay untouched. Also covers an offloaded original
-// retried with a different oversized payload: the original object survives.
-func TestLimitingStoreSizeBoundaryRetryCleansOrphan(t *testing.T) {
-	ctx := context.Background()
-	for _, name := range []string{"Append", "AppendIfAbsent"} {
-		t.Run(name+"/inline original, oversized retry", func(t *testing.T) {
-			objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
-			s := NewLimitingStore(NewMemoryStore(), objects, 64)
-			appendKey := appendersFor(s)[name]
-
-			small := Event{Type: TypeUserMessage, Payload: json.RawMessage(`{"text":"hello"}`)}
-			id1, err := appendKey(ctx, "s1", "k", small)
-			require.NoError(t, err)
-			require.Empty(t, objects.puts, "small payloads are not offloaded")
-
-			id2, err := appendKey(ctx, "s1", "k", Event{Type: TypeToolCallResult, Payload: largePayload()})
-			require.NoError(t, err)
-			assert.Equal(t, id1, id2)
-
-			require.Len(t, objects.puts, 1, "the oversized retry offloads before the hit is known")
-			require.Len(t, objects.deletes, 1, "the fresh orphan must be deleted on the hit")
-			assert.Equal(t, objects.puts[0], objects.deletes[0])
-			_, err = objects.Get(ctx, objects.puts[0])
-			require.ErrorIs(t, err, os.ErrNotExist)
-
-			got, err := s.Read(ctx, "s1", 0, 0)
-			require.NoError(t, err)
-			require.Len(t, got, 1)
-			assert.JSONEq(t, `{"text":"hello"}`, string(got[0].Payload), "original inline event must be preserved")
-		})
-
-		t.Run(name+"/offloaded original, different oversized retry", func(t *testing.T) {
-			objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
-			s := NewLimitingStore(NewMemoryStore(), objects, 64)
-			appendKey := appendersFor(s)[name]
-
-			id1, err := appendKey(ctx, "s1", "k", Event{Type: TypeToolCallResult, Payload: largePayload()})
-			require.NoError(t, err)
-
-			p2 := json.RawMessage(`{"token":"anothersecret","data":"` + strings.Repeat("z", 120) + `"}`)
-			id2, err := appendKey(ctx, "s1", "k", Event{Type: TypeToolCallResult, Payload: p2})
-			require.NoError(t, err)
-			assert.Equal(t, id1, id2)
-
-			require.Len(t, objects.puts, 2)
-			require.Len(t, objects.deletes, 1)
-			assert.Equal(t, objects.puts[1], objects.deletes[0], "only the fresh orphan is deleted")
-			assert.NotEqual(t, "s1/"+id1, objects.deletes[0])
-
-			raw, err := objects.Get(ctx, "s1/"+id1)
-			require.NoError(t, err)
-			assert.Contains(t, string(raw), strings.Repeat("x", 100), "original referenced object must survive")
-			assert.NotContains(t, string(raw), strings.Repeat("z", 120))
-
-			got, err := s.Read(ctx, "s1", 0, 0)
-			require.NoError(t, err)
-			require.Len(t, got, 1)
-			var ref testPayloadRef
-			require.NoError(t, json.Unmarshal(got[0].Payload, &ref))
-			assert.Equal(t, "s1/"+id1, ref.Ref)
-			assert.Len(t, raw, ref.Size, "stored stub must still describe the original object")
+			if tc.FailPoint == "get" {
+				assert.Empty(t, objects.puts, "no Put may happen when the pre-check fails")
+			} else {
+				got, err := inner.Read(ctx, "s1", 0, 0)
+				require.NoError(t, err)
+				assert.Empty(t, got, "nothing may be stored when offload fails")
+			}
 		})
 	}
 }
 
-// Regression: offload keys escape each path segment, so composed
-// namespace/sessionID keys and caller-set EventIDs containing "/" cannot alias
-// another session/event's object. Before escaping, ("ns/a", "b") and
-// ("ns", "a/b") both produced the key "ns/a/b".
+// TestLimitingStoreCheckpointOffload: checkpoint State goes through the same
+// redact-then-offload path as event payloads, under the distinct "/chk/" key
+// namespace; GetCheckpoint returns the stored form as-is.
+func TestLimitingStoreCheckpointOffload(t *testing.T) {
+	bigState := json.RawMessage(`{"token":"supersecretvalue","data":"` + strings.Repeat("x", 100) + `"}`)
+
+	for _, tc := range []struct {
+		Scenario         string
+		MaxBytes         int
+		Session          string
+		CheckpointID     string
+		Sequence         int64
+		State            json.RawMessage
+		Prior            *Checkpoint // created first (latest-wins replacement).
+		WantCheckpointID string
+		WantGeneratedID  bool
+		WantOffloaded    bool
+		WantRef          string // exact expected ref when set (otherwise derived from the stored ID).
+		WantMaxStub      int
+		WantInlineJSON   string
+		WantObjectEquals string
+		WantContains     []string
+		WantMissing      []string
+	}{
+		{
+			Scenario:         "small state redacted inline, no offload",
+			MaxBytes:         1024,
+			Session:          "ns1/s1",
+			CheckpointID:     "ckpt_1",
+			Sequence:         3,
+			State:            json.RawMessage(`{"apiKey":"supersecretvalue","cursor":3}`),
+			WantCheckpointID: "ckpt_1",
+			WantInlineJSON:   `{"apiKey":"[REDACTED]","cursor":3}`,
+		},
+		{
+			Scenario:         "oversized state offloaded redacted with ref stub",
+			MaxBytes:         64,
+			Session:          "ns1/s1",
+			CheckpointID:     "ckpt_big",
+			Sequence:         9,
+			State:            bigState,
+			WantCheckpointID: "ckpt_big",
+			WantOffloaded:    true,
+			WantRef:          url.PathEscape("ns1/s1") + "/chk/ckpt_big",
+			WantMaxStub:      64 + 64,
+			WantContains:     []string{"[REDACTED]", strings.Repeat("x", 100)},
+			WantMissing:      []string{"supersecretvalue"},
+		},
+		{
+			Scenario:        "empty CheckpointID generated before offload",
+			MaxBytes:        64,
+			Session:         "ns1/s2",
+			Sequence:        1,
+			State:           bigState,
+			WantGeneratedID: true,
+			WantOffloaded:   true,
+		},
+		{
+			Scenario:         "non-JSON oversized state offloaded as-is",
+			MaxBytes:         16,
+			Session:          "s1",
+			CheckpointID:     "ckpt_raw",
+			Sequence:         1,
+			State:            json.RawMessage(strings.Repeat("y", 100)),
+			WantCheckpointID: "ckpt_raw",
+			WantOffloaded:    true,
+			WantObjectEquals: strings.Repeat("y", 100),
+		},
+		{
+			Scenario:         "latest wins: replacement stores its own inline state",
+			MaxBytes:         64,
+			Session:          "ns1/s1",
+			CheckpointID:     "ckpt_new",
+			Sequence:         10,
+			State:            json.RawMessage(`{"cursor":10}`),
+			Prior:            &Checkpoint{CheckpointID: "ckpt_big", Sequence: 9, State: bigState},
+			WantCheckpointID: "ckpt_new",
+			WantInlineJSON:   `{"cursor":10}`,
+		},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			objects := NewFilesystemObjectStore(t.TempDir())
+			s := NewLimitingStore(NewMemoryStore(), objects, tc.MaxBytes)
+			ctx := context.Background()
+
+			if tc.Prior != nil {
+				require.NoError(t, s.CreateCheckpoint(ctx, tc.Session, *tc.Prior))
+			}
+			require.NoError(t, s.CreateCheckpoint(ctx, tc.Session, Checkpoint{CheckpointID: tc.CheckpointID, Sequence: tc.Sequence, State: tc.State}))
+
+			cp, err := s.GetCheckpoint(ctx, tc.Session)
+			require.NoError(t, err)
+			require.NotNil(t, cp)
+			if tc.WantCheckpointID != "" {
+				assert.Equal(t, tc.WantCheckpointID, cp.CheckpointID)
+			}
+			if tc.WantGeneratedID {
+				assert.True(t, strings.HasPrefix(cp.CheckpointID, "ckpt_"), "ID must be generated, got %q", cp.CheckpointID)
+			}
+			assert.Equal(t, tc.Sequence, cp.Sequence)
+
+			if tc.WantOffloaded {
+				var ref testPayloadRef
+				require.NoError(t, json.Unmarshal(cp.State, &ref), "oversized state must be the stub")
+				wantRef := tc.WantRef
+				if wantRef == "" {
+					wantRef = url.PathEscape(tc.Session) + "/chk/" + url.PathEscape(cp.CheckpointID)
+				}
+				assert.Equal(t, wantRef, ref.Ref)
+				if tc.WantMaxStub > 0 {
+					assert.LessOrEqual(t, len(cp.State), tc.WantMaxStub, "stored state must be the small stub")
+				}
+				raw, err := objects.Get(ctx, ref.Ref)
+				require.NoError(t, err)
+				assert.Len(t, raw, ref.Size, "size must be the offloaded (redacted) state length")
+				if tc.WantObjectEquals != "" {
+					assert.Equal(t, tc.WantObjectEquals, string(raw))
+				}
+				for _, want := range tc.WantContains {
+					assert.Contains(t, string(raw), want)
+				}
+				for _, missing := range tc.WantMissing {
+					assert.NotContains(t, string(raw), missing)
+				}
+				return
+			}
+
+			assert.JSONEq(t, tc.WantInlineJSON, string(cp.State))
+			_, err = objects.Get(ctx, url.PathEscape(tc.Session)+"/chk/"+url.PathEscape(cp.CheckpointID))
+			require.ErrorIs(t, err, os.ErrNotExist, "small state must not be offloaded")
+		})
+	}
+}
+
+// Kept scenario test (multi-append aliasing regression): offload keys escape
+// each path segment, so composed namespace/sessionID keys and caller-set
+// EventIDs containing "/" cannot alias another session/event's object. Before
+// escaping, ("ns/a", "b") and ("ns", "a/b") both produced the key "ns/a/b".
+// The cross-append distinctness assertions do not fit a per-row table.
 func TestLimitingStoreOffloadKeyEscapesSegments(t *testing.T) {
 	objects := NewFilesystemObjectStore(t.TempDir())
 	s := NewLimitingStore(NewMemoryStore(), objects, 64)
@@ -565,9 +693,11 @@ func TestLimitingStoreOffloadKeyEscapesSegments(t *testing.T) {
 	assert.Contains(t, string(raw3), strings.Repeat("x", 100))
 }
 
-// Escaped segments must stay compatible with FilesystemObjectStore validation:
-// a literal ".." session is still rejected, while "a/../b" becomes a single
-// harmless segment that resolves inside the root.
+// Kept scenario test (filesystem-layout regression): escaped segments must
+// stay compatible with FilesystemObjectStore validation: a literal ".."
+// session is still rejected, while "a/../b" becomes a single harmless segment
+// that resolves inside the root. The directory-layout assertions span the
+// whole store root, so this stays a scenario test.
 func TestLimitingStoreOffloadKeyValidationCompatible(t *testing.T) {
 	root := t.TempDir()
 	objects := NewFilesystemObjectStore(root)
@@ -597,107 +727,11 @@ func TestLimitingStoreOffloadKeyValidationCompatible(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrNotExist, "no unescaped traversal directory may be created")
 }
 
-// Regression: redaction re-marshal must not HTML-escape surviving <>&
-// bytes in the offloaded payload.
-func TestLimitingStoreOffloadPreservesHTMLChars(t *testing.T) {
-	objects := NewFilesystemObjectStore(t.TempDir())
-	s := NewLimitingStore(NewMemoryStore(), objects, 64)
-	ctx := context.Background()
-
-	payload := json.RawMessage(`{"token":"supersecretvalue","html":"<b>a & b</b>","data":"` + strings.Repeat("x", 100) + `"}`)
-	id, err := s.Append(ctx, "s1", Event{Type: TypeToolCallResult, Payload: payload})
-	require.NoError(t, err)
-
-	ev, err := s.Get(ctx, "s1", id)
-	require.NoError(t, err)
-	require.True(t, ev.Redaction.Applied)
-	var ref testPayloadRef
-	require.NoError(t, json.Unmarshal(ev.Payload, &ref))
-	raw, err := objects.Get(ctx, ref.Ref)
-	require.NoError(t, err)
-	assert.Contains(t, string(raw), `<b>a & b</b>`, "surviving HTML characters must stay literal")
-	assert.NotContains(t, string(raw), "u003c", "no HTML escaping on re-marshal")
-	assert.NotContains(t, string(raw), "u003e")
-	assert.NotContains(t, string(raw), "u0026")
-	assert.NotContains(t, string(raw), "supersecretvalue")
-}
-
-// Regression: checkpoint state must go through RedactPayload exactly like
-// event payloads; small state stays inline (no offload object).
-func TestLimitingStoreCheckpointRedaction(t *testing.T) {
-	objects := NewFilesystemObjectStore(t.TempDir())
-	s := NewLimitingStore(NewMemoryStore(), objects, 1024)
-	ctx := context.Background()
-
-	state := json.RawMessage(`{"apiKey":"supersecretvalue","cursor":3}`)
-	require.NoError(t, s.CreateCheckpoint(ctx, "ns1/s1", Checkpoint{CheckpointID: "ckpt_1", Sequence: 3, State: state}))
-
-	cp, err := s.GetCheckpoint(ctx, "ns1/s1")
-	require.NoError(t, err)
-	require.NotNil(t, cp)
-	assert.JSONEq(t, `{"apiKey":"[REDACTED]","cursor":3}`, string(cp.State))
-	assert.Equal(t, "ckpt_1", cp.CheckpointID)
-	assert.Equal(t, int64(3), cp.Sequence)
-
-	_, err = objects.Get(ctx, url.PathEscape("ns1/s1")+"/chk/ckpt_1")
-	require.ErrorIs(t, err, os.ErrNotExist, "small state must not be offloaded")
-}
-
-// Regression: oversized checkpoint state is offloaded to the ObjectStore
-// under "<escaped sessionID>/chk/<escaped checkpointID>" and replaced by the
-// {"$ref","size"} stub; GetCheckpoint returns the stored form as-is and the
-// object round-trips with redaction applied.
-func TestLimitingStoreCheckpointOffload(t *testing.T) {
-	objects := NewFilesystemObjectStore(t.TempDir())
-	s := NewLimitingStore(NewMemoryStore(), objects, 64)
-	ctx := context.Background()
-
-	state := json.RawMessage(`{"token":"supersecretvalue","data":"` + strings.Repeat("x", 100) + `"}`)
-	require.NoError(t, s.CreateCheckpoint(ctx, "ns1/s1", Checkpoint{CheckpointID: "ckpt_big", Sequence: 9, State: state}))
-
-	cp, err := s.GetCheckpoint(ctx, "ns1/s1")
-	require.NoError(t, err)
-	require.NotNil(t, cp)
-	var ref testPayloadRef
-	require.NoError(t, json.Unmarshal(cp.State, &ref), "oversized state must be the stub")
-	assert.Equal(t, url.PathEscape("ns1/s1")+"/chk/ckpt_big", ref.Ref)
-	assert.LessOrEqual(t, len(cp.State), 64+64, "stored state must be the small stub")
-
-	raw, err := objects.Get(ctx, ref.Ref)
-	require.NoError(t, err)
-	assert.Len(t, raw, ref.Size, "size must be the offloaded (redacted) state length")
-	assert.NotContains(t, string(raw), "supersecretvalue", "offloaded state must be redacted")
-	assert.Contains(t, string(raw), "[REDACTED]")
-	assert.Contains(t, string(raw), strings.Repeat("x", 100), "non-sensitive content must survive offload")
-
-	// Empty CheckpointID: an ID is generated before offload so the key matches
-	// the stored checkpoint (same convention as the inner stores).
-	require.NoError(t, s.CreateCheckpoint(ctx, "ns1/s2", Checkpoint{Sequence: 1, State: state}))
-	cp2, err := s.GetCheckpoint(ctx, "ns1/s2")
-	require.NoError(t, err)
-	require.NotNil(t, cp2)
-	assert.True(t, strings.HasPrefix(cp2.CheckpointID, "ckpt_"), "ID must be generated, got %q", cp2.CheckpointID)
-	var ref2 testPayloadRef
-	require.NoError(t, json.Unmarshal(cp2.State, &ref2))
-	assert.Equal(t, url.PathEscape("ns1/s2")+"/chk/"+url.PathEscape(cp2.CheckpointID), ref2.Ref)
-	_, err = objects.Get(ctx, ref2.Ref)
-	require.NoError(t, err)
-
-	// Latest wins: a replacement checkpoint stores its own stub; the stored
-	// form is returned as-is (no dereferencing).
-	require.NoError(t, s.CreateCheckpoint(ctx, "ns1/s1", Checkpoint{CheckpointID: "ckpt_new", Sequence: 10, State: json.RawMessage(`{"cursor":10}`)}))
-	cp3, err := s.GetCheckpoint(ctx, "ns1/s1")
-	require.NoError(t, err)
-	require.NotNil(t, cp3)
-	assert.Equal(t, "ckpt_new", cp3.CheckpointID)
-	assert.JSONEq(t, `{"cursor":10}`, string(cp3.State))
-}
-
-// Regression: a caller-set EventID "chk_X" and a
-// CheckpointID "X" in the same session must not alias the same offload
-// object. Checkpoint keys live in a distinct "/chk/" path namespace
-// ("<escaped sessionID>/chk/<escaped checkpointID>"), never a prefix
-// concatenation that an event ID could reproduce.
+// Kept scenario test (cross-entity aliasing regression): a caller-set EventID
+// "chk_X" and a CheckpointID "X" in the same session must not alias the same
+// offload object, in either creation order. Checkpoint keys live in a distinct
+// "/chk/" path namespace, never a prefix concatenation an event ID could
+// reproduce. The two-order event+checkpoint interleaving is multi-step.
 func TestLimitingStoreCheckpointKeyDoesNotAliasEventID(t *testing.T) {
 	objects := NewFilesystemObjectStore(t.TempDir())
 	s := NewLimitingStore(NewMemoryStore(), objects, 64)
@@ -750,21 +784,32 @@ func TestLimitingStoreCheckpointKeyDoesNotAliasEventID(t *testing.T) {
 	assert.Contains(t, string(cp2Raw), `"marker":"checkpoint"`, "later event append must not overwrite the checkpoint object")
 }
 
-// Regression: non-JSON oversized state is offloaded as-is (no redaction),
-// mirroring the event payload path.
-func TestLimitingStoreCheckpointOffloadsNonJSONState(t *testing.T) {
+// Kept scenario test (subscription lifecycle): Subscribe/Get/checkpoint
+// methods delegate unchanged and the subscription closes on cancellation.
+func TestLimitingStoreDelegatesOtherMethods(t *testing.T) {
 	objects := NewFilesystemObjectStore(t.TempDir())
-	s := NewLimitingStore(NewMemoryStore(), objects, 16)
-	ctx := context.Background()
+	s := NewLimitingStore(NewMemoryStore(), objects, DefaultMaxPayloadBytes)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 
-	raw := json.RawMessage(strings.Repeat("y", 100))
-	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "ckpt_raw", Sequence: 1, State: raw}))
+	ch, err := s.Subscribe(ctx, "s1", 0)
+	require.NoError(t, err)
+
+	id, err := s.Append(ctx, "s1", Event{Type: TypeUserMessage, Payload: json.RawMessage(`{"text":"hi"}`)})
+	require.NoError(t, err)
+	ev := recvEvent(t, ch)
+	assert.Equal(t, id, ev.EventID)
+
+	got, err := s.Get(ctx, "s1", id)
+	require.NoError(t, err)
+	assert.Equal(t, id, got.EventID)
+
+	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{Sequence: 1, State: json.RawMessage(`{"cursor":1}`)}))
 	cp, err := s.GetCheckpoint(ctx, "s1")
 	require.NoError(t, err)
 	require.NotNil(t, cp)
-	var ref testPayloadRef
-	require.NoError(t, json.Unmarshal(cp.State, &ref))
-	stored, err := objects.Get(ctx, ref.Ref)
-	require.NoError(t, err)
-	assert.Equal(t, string(raw), string(stored))
+	assert.Equal(t, int64(1), cp.Sequence)
+
+	cancel()
+	requireClosed(t, ch)
 }

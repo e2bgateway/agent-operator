@@ -276,28 +276,29 @@ func TestPostgresSubscribeReadErrorLogged(t *testing.T) {
 // caller value is preserved. lib/pq forwards statement_timeout as a startup
 // runtime parameter, so it applies to every pooled connection.
 func TestWithStatementTimeout(t *testing.T) {
-	cases := []struct {
-		name, dsn, want string
+	for _, tc := range []struct {
+		Scenario string
+		DSN      string
+		Want     string
 	}{
-		{"url", "postgres://u:p@h:5432/db?sslmode=disable", "postgres://u:p@h:5432/db?sslmode=disable&statement_timeout=30000"},
-		{"url postgresql scheme", "postgresql://h/db", "postgresql://h/db?statement_timeout=30000"},
-		{"url explicit preserved", "postgres://h/db?statement_timeout=5000", "postgres://h/db?statement_timeout=5000"},
-		{"keyvalue", "host=h user=u dbname=db", "host=h user=u dbname=db statement_timeout=30000"},
-		{"keyvalue explicit preserved", "host=h statement_timeout=1000", "host=h statement_timeout=1000"},
-		{"keyvalue explicit amid other tokens", "host=h statement_timeout=1000 user=u", "host=h statement_timeout=1000 user=u"},
+		{Scenario: "url", DSN: "postgres://u:p@h:5432/db?sslmode=disable", Want: "postgres://u:p@h:5432/db?sslmode=disable&statement_timeout=30000"},
+		{Scenario: "url postgresql scheme", DSN: "postgresql://h/db", Want: "postgresql://h/db?statement_timeout=30000"},
+		{Scenario: "url explicit preserved", DSN: "postgres://h/db?statement_timeout=5000", Want: "postgres://h/db?statement_timeout=5000"},
+		{Scenario: "keyvalue", DSN: "host=h user=u dbname=db", Want: "host=h user=u dbname=db statement_timeout=30000"},
+		{Scenario: "keyvalue explicit preserved", DSN: "host=h statement_timeout=1000", Want: "host=h statement_timeout=1000"},
+		{Scenario: "keyvalue explicit amid other tokens", DSN: "host=h statement_timeout=1000 user=u", Want: "host=h statement_timeout=1000 user=u"},
 		// A password merely containing the substring must NOT suppress the
 		// default: only a whitespace-delimited token with the
 		// "statement_timeout=" prefix counts as caller-set.
-		{"keyvalue password contains substring", "host=h user=u password=xstatement_timeouty dbname=db",
-			"host=h user=u password=xstatement_timeouty dbname=db statement_timeout=30000"},
-		{"keyvalue password equals substring", "password=statement_timeout host=h",
-			"password=statement_timeout host=h statement_timeout=30000"},
-		{"url password contains substring", "postgres://u:xstatement_timeouty@h/db?sslmode=disable",
-			"postgres://u:xstatement_timeouty@h/db?sslmode=disable&statement_timeout=30000"},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			require.Equal(t, c.want, withStatementTimeout(c.dsn))
+		{Scenario: "keyvalue password contains substring", DSN: "host=h user=u password=xstatement_timeouty dbname=db",
+			Want: "host=h user=u password=xstatement_timeouty dbname=db statement_timeout=30000"},
+		{Scenario: "keyvalue password equals substring", DSN: "password=statement_timeout host=h",
+			Want: "password=statement_timeout host=h statement_timeout=30000"},
+		{Scenario: "url password contains substring", DSN: "postgres://u:xstatement_timeouty@h/db?sslmode=disable",
+			Want: "postgres://u:xstatement_timeouty@h/db?sslmode=disable&statement_timeout=30000"},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			require.Equal(t, tc.Want, withStatementTimeout(tc.DSN))
 		})
 	}
 }
