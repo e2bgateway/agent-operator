@@ -588,6 +588,139 @@ func TestMapEnvironmentToSessions(t *testing.T) {
 	require.ElementsMatch(t, []string{"wa-s5", "wa-s6"}, names(r.mapEnvironmentToSessions(context.Background(), env2)))
 }
 
+// G4 round 1: the terminal short-circuit must retry a failed lifecycle append
+// once the store recovers — otherwise the publish's 30s requeue is dead code
+// and the terminal event is lost forever. The idempotency key is unchanged
+// from the failed pass (pointers only advance on success), so retries dedupe.
+func TestTerminalAppendRetriedAfterRecovery(t *testing.T) {
+	s := hardeningSession("tar-sess", agentv1alpha1.SessionPhaseCancelled)
+	s.Status.EventSequence = 3
+	s.Status.LastEventID = "ev3"
+	s.Status.Conditions = []metav1.Condition{{
+		Type: agentv1alpha1.ConditionEventStoreReady, Status: metav1.ConditionFalse,
+		Reason: "EventAppendFailed", Message: "store down", LastTransitionTime: metav1.Now(),
+	}}
+	mem := events.NewMemoryStore()
+	// Mirror a live stream: three events already stored before the failure.
+	for _, ty := range []string{events.TypeSessionCreated, events.TypeSandboxProvisioning, events.TypeSessionStarted} {
+		_, err := mem.Append(context.Background(), sessionStreamKey(s), events.Event{Type: ty, Producer: "agent-operator"})
+		require.NoError(t, err)
+	}
+	store := &g4Store{EventStore: mem, failAll: true}
+	c := g4SessionClient(t, s)
+	r := &AgentSessionReconciler{Client: c, Scheme: hardeningScheme(t), Events: store}
+
+	// Store still down: keep False, phase stays Cancelled, 30s retry cadence.
+	res, err := r.Reconcile(context.Background(), ctrlRequest(s.Name))
+	require.NoError(t, err)
+	require.Equal(t, 30*time.Second, res.RequeueAfter)
+	live := g4GetSession(t, c, s.Name)
+	require.Equal(t, agentv1alpha1.SessionPhaseCancelled, live.Status.Phase)
+	require.Equal(t, metav1.ConditionFalse, eventStoreReadyCond(live).Status)
+
+	// Store heals: the retry lands the terminal event, flips the condition,
+	// advances the pointers, and stops requeueing (terminal).
+	store.failAll = false
+	res, err = r.Reconcile(context.Background(), ctrlRequest(s.Name))
+	require.NoError(t, err)
+	require.Equal(t, ctrl.Result{}, res, "a healed terminal session must not keep requeueing")
+	live = g4GetSession(t, c, s.Name)
+	require.Equal(t, agentv1alpha1.SessionPhaseCancelled, live.Status.Phase)
+	cond := eventStoreReadyCond(live)
+	require.NotNil(t, cond)
+	require.Equal(t, metav1.ConditionTrue, cond.Status)
+	require.Greater(t, live.Status.EventSequence, int64(3), "pointers must advance to the retried event")
+	evs, err := mem.Read(context.Background(), sessionStreamKey(live), 0, 1000)
+	require.NoError(t, err)
+	types := make([]string, 0, len(evs))
+	for _, ev := range evs {
+		types = append(types, ev.Type)
+	}
+	require.Equal(t, 1, countType(types, events.TypeSessionCancelled), "types: %v", types)
+
+	// Further passes append nothing (condition True short-circuits).
+	_, err = r.Reconcile(context.Background(), ctrlRequest(s.Name))
+	require.NoError(t, err)
+	evs, err = mem.Read(context.Background(), sessionStreamKey(live), 0, 1000)
+	require.NoError(t, err)
+	require.Len(t, evs, 4)
+}
+
+// G4 round 1: a terminal session whose pointers are still empty (the created
+// bootstrap failed too) retries both created and the terminal event.
+func TestTerminalAppendRetryBootstrapsEmptyPointers(t *testing.T) {
+	s := hardeningSession("tarb-sess", agentv1alpha1.SessionPhaseExpired)
+	s.Status.EventSequence = 0
+	s.Status.LastEventID = ""
+	s.Status.Conditions = []metav1.Condition{{
+		Type: agentv1alpha1.ConditionEventStoreReady, Status: metav1.ConditionFalse,
+		Reason: "EventAppendFailed", Message: "store down since creation", LastTransitionTime: metav1.Now(),
+	}}
+	mem := events.NewMemoryStore()
+	c := g4SessionClient(t, s)
+	r := &AgentSessionReconciler{Client: c, Scheme: hardeningScheme(t), Events: &g4Store{EventStore: mem}}
+	res, err := r.Reconcile(context.Background(), ctrlRequest(s.Name))
+	require.NoError(t, err)
+	require.Equal(t, ctrl.Result{}, res)
+	live := g4GetSession(t, c, s.Name)
+	require.Equal(t, agentv1alpha1.SessionPhaseExpired, live.Status.Phase)
+	require.Equal(t, metav1.ConditionTrue, eventStoreReadyCond(live).Status)
+	require.Positive(t, live.Status.EventSequence)
+	evs, err := mem.Read(context.Background(), sessionStreamKey(live), 0, 1000)
+	require.NoError(t, err)
+	types := make([]string, 0, len(evs))
+	for _, ev := range evs {
+		types = append(types, ev.Type)
+	}
+	require.Equal(t, 1, countType(types, events.TypeSessionCreated), "types: %v", types)
+	require.Equal(t, 1, countType(types, events.TypeSessionExpired), "types: %v", types)
+}
+
+// G4 round 1: Events==nil (legacy behavior) and a True/absent condition keep
+// the plain terminal short-circuit — no append, no requeue, no condition edit.
+func TestTerminalShortCircuitUnchangedWithoutFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		events     events.EventStore
+		condStatus metav1.ConditionStatus
+		hasCond    bool
+	}{
+		{"no-store", nil, metav1.ConditionFalse, true},
+		{"cond-true", events.NewMemoryStore(), metav1.ConditionTrue, true},
+		{"cond-absent", events.NewMemoryStore(), "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := hardeningSession("tsc-sess", agentv1alpha1.SessionPhaseCancelled)
+			if tc.hasCond {
+				s.Status.Conditions = []metav1.Condition{{
+					Type: agentv1alpha1.ConditionEventStoreReady, Status: tc.condStatus,
+					Reason: "EventStoreReady", Message: "x", LastTransitionTime: metav1.Now(),
+				}}
+			}
+			mem := events.NewMemoryStore()
+			var store events.EventStore
+			if tc.events != nil {
+				store = &g4Store{EventStore: mem}
+			}
+			c := g4SessionClient(t, s)
+			r := &AgentSessionReconciler{Client: c, Scheme: hardeningScheme(t), Events: store}
+			res, err := r.Reconcile(context.Background(), ctrlRequest(s.Name))
+			require.NoError(t, err)
+			require.Equal(t, ctrl.Result{}, res)
+			live := g4GetSession(t, c, s.Name)
+			require.Equal(t, agentv1alpha1.SessionPhaseCancelled, live.Status.Phase)
+			if tc.hasCond {
+				require.Equal(t, tc.condStatus, eventStoreReadyCond(live).Status, "condition must be untouched")
+			} else {
+				require.Nil(t, eventStoreReadyCond(live))
+			}
+			evs, err := mem.Read(context.Background(), sessionStreamKey(live), 0, 1000)
+			require.NoError(t, err)
+			require.Empty(t, evs, "no append may happen on the plain short-circuit")
+		})
+	}
+}
+
 // G4 item 13: reference loss must be observed immediately via the
 // ManagedAgent/AgentEnvironment watches — no spec touch, no 30s wait.
 func TestEventSessionReferenceLossWatched(t *testing.T) {

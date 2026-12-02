@@ -52,7 +52,11 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 	}
 	switch s.Status.Phase {
 	case agentv1alpha1.SessionPhaseCancelled, agentv1alpha1.SessionPhaseCompleted, agentv1alpha1.SessionPhaseExpired:
-		return ctrl.Result{}, nil // terminal
+		// Terminal — but a lifecycle append that failed on the way in gets
+		// retried here once the store recovers (the publish's 30s requeue
+		// lands in this short-circuit; without the retry it would be dead
+		// code and the terminal event lost forever).
+		return r.retryTerminalAppend(ctx, s)
 	}
 
 	setCond := func(condType, reason, msg string) {
@@ -80,8 +84,9 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 	// the session to a recoverable Failed with EventStoreReady=False (30s
 	// requeue) — except for the terminal targets Cancelled/Expired, which
 	// are published best-effort with the failure carried by the condition
-	// (G4 terminal exemption). Events==nil skips the event path entirely
-	// (legacy behavior).
+	// (G4 terminal exemption); the terminal short-circuit retries that
+	// append after store recovery (retryTerminalAppend). Events==nil skips
+	// the event path entirely (legacy behavior).
 	publish := func(phase string, after time.Duration) (ctrl.Result, error) {
 		oldPhase := s.Status.Phase
 		s.Status.Phase = phase
@@ -336,6 +341,52 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 		return publish(agentv1alpha1.SessionPhasePaused, 0)
 	}
 	return publish(agentv1alpha1.SessionPhaseRunning, idleRequeue(s, &a, &env))
+}
+
+// retryTerminalAppend gives a terminal session whose lifecycle append failed
+// (EventStoreReady=False, reason EventAppendFailed) another chance once the
+// store recovers: the terminal short-circuit never re-runs publish, so without
+// this retry the publish's 30s requeue would be dead code and the terminal
+// event lost forever. The idempotency keys are unchanged from the failed pass
+// (pointers only advance on success), so a retry dedupes any append that
+// actually landed. On success the condition flips to True, the pointers
+// advance (monotonic guard), and the session stops requeueing; on failure the
+// condition stays False and the 30s cadence continues. Events==nil or a
+// True/absent condition keeps the plain terminal short-circuit.
+func (r *AgentSessionReconciler) retryTerminalAppend(ctx context.Context, s *agentv1alpha1.AgentSession) (ctrl.Result, error) {
+	if r.Events == nil {
+		return ctrl.Result{}, nil
+	}
+	cond := meta.FindStatusCondition(s.Status.Conditions, agentv1alpha1.ConditionEventStoreReady)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "EventAppendFailed" {
+		return ctrl.Result{}, nil
+	}
+	et := phaseToEventType(s.Status.Phase, s.Status.Phase)
+	if et == "" {
+		return ctrl.Result{}, nil // Completed emits no lifecycle event
+	}
+	var appendErr error
+	// Mirror publish's bootstrap: a store down since creation may have lost
+	// session.created too; the idempotency key dedupes if it already exists.
+	if s.Status.EventSequence == 0 && s.Status.LastEventID == "" {
+		appendErr = r.appendLifecycleEvent(ctx, s, events.TypeSessionCreated, "created")
+	}
+	if appendErr == nil {
+		appendErr = r.appendLifecycleEvent(ctx, s, et, s.Status.Phase)
+	}
+	if appendErr != nil {
+		// Still down: keep False (no status churn) and retry on cadence.
+		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+	}
+	meta.SetStatusCondition(&s.Status.Conditions, metav1.Condition{
+		Type: agentv1alpha1.ConditionEventStoreReady, Status: metav1.ConditionTrue,
+		Reason: "EventStoreReady", Message: "lifecycle events appended",
+		ObservedGeneration: s.Generation, LastTransitionTime: metav1.Now(),
+	})
+	if err := r.Client.Status().Update(ctx, s); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	return ctrl.Result{}, nil
 }
 
 // sessionAdmitted reports whether the session passed quota admission and

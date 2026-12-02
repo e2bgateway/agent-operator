@@ -285,6 +285,43 @@ func TestEventSessionEventStoreRecoveryWithoutSpecChange(t *testing.T) {
 	require.Positive(t, live.Status.EventSequence)
 }
 
+// G4 round 1: a terminal (Cancelled) publish whose append failed must retry
+// the terminal event once the store heals — NO spec change. The publish's 30s
+// requeue lands in the terminal short-circuit, which retries the append with
+// the same idempotency key; the event lands exactly once and EventStoreReady
+// flips back to True while the phase stays Cancelled.
+func TestEventSessionTerminalAppendRetriedAfterStoreRecovery(t *testing.T) {
+	skipWithoutEnvtest(t)
+	newEventSessionFixture(t, "tars", "10.1.4.15")
+	suiteEventStore.failAppend.Store(true)
+	t.Cleanup(func() { suiteEventStore.failAppend.Store(false) })
+
+	// Cancel while the store is down: terminal exemption publishes Cancelled
+	// with EventStoreReady=False instead of demoting to Failed.
+	setDesiredState(t, "tars-sess", agentv1alpha1.DesiredStateCancelled)
+	eventually(t, 30*time.Second, func() bool {
+		live := getSession(t, "tars-sess")
+		cond := eventStoreReadyCond(live)
+		return live.Status.Phase == agentv1alpha1.SessionPhaseCancelled &&
+			cond != nil && cond.Status == metav1.ConditionFalse
+	})
+
+	// Heal the store and DO NOT touch the spec: the 30s requeue must retry
+	// the terminal append on its own (tolerate ~35-40s).
+	suiteEventStore.failAppend.Store(false)
+	eventually(t, 40*time.Second, func() bool {
+		live := getSession(t, "tars-sess")
+		cond := eventStoreReadyCond(live)
+		return live.Status.Phase == agentv1alpha1.SessionPhaseCancelled &&
+			cond != nil && cond.Status == metav1.ConditionTrue
+	})
+	live := getSession(t, "tars-sess")
+	types := eventTypes(t, live)
+	require.Equal(t, 1, countType(types, events.TypeSessionCancelled), "types: %v", types)
+	require.Positive(t, live.Status.EventSequence)
+	require.NotEmpty(t, live.Status.LastEventID)
+}
+
 // Acceptance 4: a legacy session (no environmentRef/execution) never writes
 // events, even though the suite reconciler has a store injected.
 func TestLegacySessionNoEvents(t *testing.T) {

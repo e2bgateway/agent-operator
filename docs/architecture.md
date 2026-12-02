@@ -404,7 +404,9 @@ idempotency key `<UID>:<phase>:<seq>` dedupes retries). Append failure sets
 `EventStoreReady=False` and demotes the session to a recoverable Failed with
 a 30s retry until the store recovers — except for the terminal targets
 Cancelled/Expired, which are published best-effort with the failure carried
-by the condition (terminal exemption). Status pointers only advance: a stale
+by the condition (terminal exemption); the terminal short-circuit retries the
+failed append after store recovery (same idempotency key, dedupes) and flips
+EventStoreReady back to True. Status pointers only advance: a stale
 Get after an Append never regresses `eventSequence`/`lastEventID`. Resuming
 is an intermediate state and emits no event; the subsequent Running publish
 emits `session.resumed`. The expiry snapshot is refreshed from a live env
