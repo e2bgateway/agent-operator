@@ -19,17 +19,38 @@ import (
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+
+	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 )
 
 func TestBuildServices(t *testing.T) {
-	a := testAgent()
-	h := BuildHeadlessService(a)
-	require.Equal(t, "demo-headless", h.Name)
-	require.Equal(t, corev1.ClusterIPNone, h.Spec.ClusterIP)
-	require.Equal(t, Labels(a), h.Spec.Selector)
-
-	s := BuildService(a)
-	require.Equal(t, "demo", s.Name)
-	require.Equal(t, int32(RuntimePort), s.Spec.Ports[0].Port)
-	require.Equal(t, Labels(a), s.Spec.Selector)
+	for _, tc := range []struct {
+		Scenario       string
+		Build          func(*agentv1alpha1.ManagedAgent) *corev1.Service
+		ExpectName     string
+		ExpectHeadless bool
+	}{
+		{
+			Scenario:       "headless service",
+			Build:          BuildHeadlessService,
+			ExpectName:     "demo-headless",
+			ExpectHeadless: true,
+		},
+		{
+			Scenario:   "client service",
+			Build:      BuildService,
+			ExpectName: "demo",
+		},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			a := testAgent()
+			s := tc.Build(a)
+			require.Equal(t, tc.ExpectName, s.Name)
+			require.Equal(t, int32(RuntimePort), s.Spec.Ports[0].Port)
+			require.Equal(t, Labels(a), s.Spec.Selector)
+			if tc.ExpectHeadless {
+				require.Equal(t, corev1.ClusterIPNone, s.Spec.ClusterIP)
+			}
+		})
+	}
 }

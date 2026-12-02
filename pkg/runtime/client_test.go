@@ -26,67 +26,201 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func fakeRuntime(t *testing.T) *httptest.Server {
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /tasks", func(w http.ResponseWriter, r *http.Request) {
-		var req TaskRequest
-		assert.NoError(t, json.NewDecoder(r.Body).Decode(&req))
-		assert.Equal(t, "t1", req.TaskID)
-		w.WriteHeader(http.StatusAccepted)
-		_ = json.NewEncoder(w).Encode(map[string]string{"taskId": req.TaskID})
-	})
-	mux.HandleFunc("GET /tasks/{id}", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(TaskStatus{
-			Phase:  TaskSucceeded,
-			Output: json.RawMessage(`{"echo":"hi"}`),
-			Usage:  &Usage{InputTokens: 3, OutputTokens: 5},
+func TestSubmitTask(t *testing.T) {
+	for _, tc := range []struct {
+		Scenario       string
+		Request        TaskRequest
+		ResponseStatus int
+		ExpectError    bool
+	}{
+		{
+			Scenario:       "accepted echoes task id",
+			Request:        TaskRequest{TaskID: "t1", Input: json.RawMessage(`{"msg":"hi"}`)},
+			ResponseStatus: http.StatusAccepted,
+		},
+		{
+			Scenario:       "unexpected status fails",
+			Request:        TaskRequest{TaskID: "t1", Input: json.RawMessage(`{"msg":"hi"}`)},
+			ResponseStatus: http.StatusInternalServerError,
+			ExpectError:    true,
+		},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("POST /tasks", func(w http.ResponseWriter, r *http.Request) {
+				var req TaskRequest
+				assert.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+				assert.Equal(t, tc.Request.TaskID, req.TaskID)
+				w.WriteHeader(tc.ResponseStatus)
+				_ = json.NewEncoder(w).Encode(map[string]string{"taskId": req.TaskID})
+			})
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+
+			err := NewClient(2*time.Second).SubmitTask(context.Background(), srv.URL, tc.Request)
+			if tc.ExpectError {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
 		})
-	})
-	mux.HandleFunc("DELETE /tasks/{id}", func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, "t1", r.PathValue("id"))
-		w.WriteHeader(http.StatusNoContent)
-	})
-	mux.HandleFunc("GET /tasks", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode([]string{"t1", "t2"})
-	})
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
-	return httptest.NewServer(mux)
+	}
 }
 
-func TestSubmitAndGet(t *testing.T) {
-	srv := fakeRuntime(t)
-	defer srv.Close()
-	c := NewClient(2 * time.Second)
-	ctx := context.Background()
+func TestGetTask(t *testing.T) {
+	for _, tc := range []struct {
+		Scenario           string
+		TaskID             string
+		ResponseStatus     int
+		ResponseBody       string
+		ExpectPhase        string
+		ExpectOutputTokens int64
+		ExpectNotFound     bool
+	}{
+		{
+			Scenario:           "succeeded task with usage",
+			TaskID:             "t1",
+			ResponseStatus:     http.StatusOK,
+			ResponseBody:       `{"phase":"succeeded","output":{"echo":"hi"},"usage":{"inputTokens":3,"outputTokens":5}}`,
+			ExpectPhase:        TaskSucceeded,
+			ExpectOutputTokens: 5,
+		},
+		{
+			Scenario:       "not found maps to ErrTaskNotFound",
+			TaskID:         "nope",
+			ResponseStatus: http.StatusNotFound,
+			ExpectNotFound: true,
+		},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /tasks/{id}", func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.ResponseStatus)
+				if tc.ResponseBody != "" {
+					_, _ = w.Write([]byte(tc.ResponseBody))
+				}
+			})
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
 
-	err := c.SubmitTask(ctx, srv.URL, TaskRequest{TaskID: "t1", Input: json.RawMessage(`{"msg":"hi"}`)})
-	require.NoError(t, err)
-
-	st, err := c.GetTask(ctx, srv.URL, "t1")
-	require.NoError(t, err)
-	require.Equal(t, TaskSucceeded, st.Phase)
-	require.Equal(t, int64(5), st.Usage.OutputTokens)
+			st, err := NewClient(2*time.Second).GetTask(context.Background(), srv.URL, tc.TaskID)
+			if tc.ExpectNotFound {
+				require.ErrorIs(t, err, ErrTaskNotFound)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.ExpectPhase, st.Phase)
+			require.Equal(t, tc.ExpectOutputTokens, st.Usage.OutputTokens)
+		})
+	}
 }
 
-func TestDeleteAndList(t *testing.T) {
-	srv := fakeRuntime(t)
-	defer srv.Close()
-	c := NewClient(2 * time.Second)
-	ctx := context.Background()
+func TestDeleteTask(t *testing.T) {
+	for _, tc := range []struct {
+		Scenario       string
+		ResponseStatus int
+		ExpectError    bool
+	}{
+		{
+			Scenario:       "no content",
+			ResponseStatus: http.StatusNoContent,
+		},
+		{
+			Scenario:       "not found is tolerated",
+			ResponseStatus: http.StatusNotFound,
+		},
+		{
+			Scenario:       "unexpected status fails",
+			ResponseStatus: http.StatusInternalServerError,
+			ExpectError:    true,
+		},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("DELETE /tasks/{id}", func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "t1", r.PathValue("id"))
+				w.WriteHeader(tc.ResponseStatus)
+			})
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
 
-	require.NoError(t, c.DeleteTask(ctx, srv.URL, "t1"))
-	ids, err := c.ListTasks(ctx, srv.URL)
-	require.NoError(t, err)
-	require.Equal(t, []string{"t1", "t2"}, ids)
-	require.True(t, c.Healthy(ctx, srv.URL))
+			err := NewClient(2*time.Second).DeleteTask(context.Background(), srv.URL, "t1")
+			if tc.ExpectError {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }
 
-func TestGetTaskNotFound(t *testing.T) {
-	srv := httptest.NewServer(http.NotFoundHandler())
-	defer srv.Close()
-	c := NewClient(2 * time.Second)
-	_, err := c.GetTask(context.Background(), srv.URL, "nope")
-	require.ErrorIs(t, err, ErrTaskNotFound)
+func TestListTasks(t *testing.T) {
+	for _, tc := range []struct {
+		Scenario       string
+		ResponseStatus int
+		ResponseBody   string
+		ExpectIDs      []string
+		ExpectError    bool
+	}{
+		{
+			Scenario:       "returns in-flight task ids",
+			ResponseStatus: http.StatusOK,
+			ResponseBody:   `["t1","t2"]`,
+			ExpectIDs:      []string{"t1", "t2"},
+		},
+		{
+			Scenario:       "unexpected status fails",
+			ResponseStatus: http.StatusInternalServerError,
+			ExpectError:    true,
+		},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /tasks", func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.ResponseStatus)
+				if tc.ResponseBody != "" {
+					_, _ = w.Write([]byte(tc.ResponseBody))
+				}
+			})
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+
+			ids, err := NewClient(2*time.Second).ListTasks(context.Background(), srv.URL)
+			if tc.ExpectError {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.ExpectIDs, ids)
+		})
+	}
+}
+
+func TestHealthy(t *testing.T) {
+	for _, tc := range []struct {
+		Scenario       string
+		ResponseStatus int
+		ExpectHealthy  bool
+	}{
+		{
+			Scenario:       "healthy on OK",
+			ResponseStatus: http.StatusOK,
+			ExpectHealthy:  true,
+		},
+		{
+			Scenario:       "unhealthy on service unavailable",
+			ResponseStatus: http.StatusServiceUnavailable,
+		},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.ResponseStatus)
+			})
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+
+			require.Equal(t, tc.ExpectHealthy, NewClient(2*time.Second).Healthy(context.Background(), srv.URL))
+		})
+	}
 }

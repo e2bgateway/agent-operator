@@ -42,36 +42,48 @@ func TestNewRegistry(t *testing.T) {
 	require.True(t, names["agent_operator_build_info"], "version collector missing")
 }
 
-func TestRegisterBuildInfoIntoExistingRegistry(t *testing.T) {
-	// Mirrors the operator wiring: an existing registry (controller-runtime's
-	// global one already carries init-time metrics) gains build info without
-	// losing what was registered before.
-	r := prometheus.NewRegistry()
-	pre := prometheus.NewGauge(prometheus.GaugeOpts{Name: "pre_existing"})
-	r.MustRegister(pre)
-	pre.Set(1)
+// TestRegisterBuildInfo mirrors the operator wiring: an existing registry
+// (controller-runtime's global one already carries init-time metrics) gains
+// build info without losing what was registered before. controller-runtime
+// registers Go (MetricsAll) and process collectors at init time; the
+// augmentation must not re-register them (regression: MustRegister panicked
+// on duplicate descriptors in kind).
+func TestRegisterBuildInfo(t *testing.T) {
+	for _, tc := range []struct {
+		Scenario    string
+		Setup       func(*prometheus.Registry)
+		ExpectNames []string
+	}{
+		{
+			Scenario: "existing registry keeps pre-registered metrics",
+			Setup: func(r *prometheus.Registry) {
+				pre := prometheus.NewGauge(prometheus.GaugeOpts{Name: "pre_existing"})
+				r.MustRegister(pre)
+				pre.Set(1)
+			},
+			ExpectNames: []string{"pre_existing", "agent_operator_build_info"},
+		},
+		{
+			Scenario: "alongside controller-runtime collectors",
+			Setup: func(r *prometheus.Registry) {
+				r.MustRegister(
+					collectors.NewGoCollector(collectors.WithGoCollectorRuntimeMetrics(collectors.MetricsAll)),
+					collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
+				)
+			},
+			ExpectNames: []string{"go_sync_mutex_wait_total_seconds_total", "process_open_fds", "agent_operator_build_info"},
+		},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			r := prometheus.NewRegistry()
+			tc.Setup(r)
 
-	RegisterBuildInfo(r, "agent_operator")
+			require.NotPanics(t, func() { RegisterBuildInfo(r, "agent_operator") })
 
-	names := gatherNames(t, r)
-	require.True(t, names["pre_existing"], "pre-existing metric lost")
-	require.True(t, names["agent_operator_build_info"])
-}
-
-// controller-runtime registers Go (MetricsAll) and process collectors into its
-// global registry at init time; the augmentation must not re-register them
-// (regression: MustRegister panicked on duplicate descriptors in kind).
-func TestRegisterBuildInfoAlongsideControllerRuntimeCollectors(t *testing.T) {
-	r := prometheus.NewRegistry()
-	r.MustRegister(
-		collectors.NewGoCollector(collectors.WithGoCollectorRuntimeMetrics(collectors.MetricsAll)),
-		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
-	)
-
-	require.NotPanics(t, func() { RegisterBuildInfo(r, "agent_operator") })
-
-	names := gatherNames(t, r)
-	require.True(t, names["go_sync_mutex_wait_total_seconds_total"], "runtime metrics lost")
-	require.True(t, names["process_open_fds"])
-	require.True(t, names["agent_operator_build_info"])
+			names := gatherNames(t, r)
+			for _, name := range tc.ExpectNames {
+				require.True(t, names[name], "metric %s lost", name)
+			}
+		})
+	}
 }
