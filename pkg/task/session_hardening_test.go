@@ -129,221 +129,6 @@ func reconcileTask(t *testing.T, r *AgentTaskReconciler, name string) (ctrl.Resu
 	})
 }
 
-// #8a: resuming a Paused session must persist Resuming before sandbox
-// verification; while the sandbox is not Ready the session stays Resuming
-// (not Starting) and requeues, then reaches Running once it is Ready.
-func TestResumePersistsResumingUntilSandboxReady(t *testing.T) {
-	s := hardeningSession("rz-sess", agentv1alpha1.SessionPhasePaused)
-	s.Generation = 2 // explicit resume: spec changed past the observed generation
-	stale := metav1.NewTime(time.Now().Add(-time.Hour))
-	s.Status.LastActiveTime = &stale
-	s.Status.Sandbox = &agentv1alpha1.SessionSandboxStatus{Phase: agentv1alpha1.PhaseReady, Name: "rz-sess-sbx", Endpoint: "10.0.0.5:8080"}
-	sb := hardeningSandbox("rz-sess-sbx", false) // sandbox degraded while paused
-	sch := hardeningScheme(t)
-	c := fake.NewClientBuilder().WithScheme(sch).
-		WithObjects(s, hardeningAgent("rz-sess-agent"), hardeningReadyEnv("rz-sess-env"), sb).
-		WithStatusSubresource(s).Build()
-	r := &AgentSessionReconciler{Client: c, Scheme: sch, RESTMapper: sandboxMapper()}
-
-	res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: s.Name, Namespace: "default"}})
-	require.NoError(t, err)
-	var live agentv1alpha1.AgentSession
-	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: s.Name, Namespace: "default"}, &live))
-	require.Equal(t, agentv1alpha1.SessionPhaseResuming, live.Status.Phase,
-		"resume must persist Resuming while the sandbox is not Ready")
-	require.Positive(t, res.RequeueAfter, "a not-Ready sandbox must requeue the Resuming session")
-
-	// Sandbox recovers: the resume completes into Running.
-	sb = getSandbox(t, c, "rz-sess-sbx")
-	require.NoError(t, unstructured.SetNestedStringSlice(sb.Object, []string{"10.0.0.5"}, "status", "podIPs"))
-	require.NoError(t, unstructured.SetNestedSlice(sb.Object, []any{map[string]any{
-		"type": "Ready", "status": "True",
-	}}, "status", "conditions"))
-	require.NoError(t, c.Update(context.Background(), sb))
-	_, err = r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: s.Name, Namespace: "default"}})
-	require.NoError(t, err)
-	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: s.Name, Namespace: "default"}, &live))
-	require.Equal(t, agentv1alpha1.SessionPhaseRunning, live.Status.Phase)
-	require.Equal(t, "10.0.0.5:8080", live.Status.Sandbox.Endpoint)
-}
-
-// #8a guard: an idle-paused session whose activity is still stale and whose
-// spec did not change must stay Paused — persisting Resuming on every pass
-// would flap Paused↔Resuming forever (each write triggers the watch).
-func TestIdlePausedStaleSessionStaysPaused(t *testing.T) {
-	s := hardeningSession("ip-sess", agentv1alpha1.SessionPhasePaused)
-	idle := int64(3600)
-	s.Spec.IdleTimeoutSeconds = &idle
-	stale := metav1.NewTime(time.Now().Add(-time.Hour))
-	s.Status.LastActiveTime = &stale
-	s.Status.Sandbox = &agentv1alpha1.SessionSandboxStatus{Phase: agentv1alpha1.PhaseReady, Name: "ip-sess-sbx", Endpoint: "10.0.0.5:8080"}
-	sch := hardeningScheme(t)
-	c := fake.NewClientBuilder().WithScheme(sch).
-		WithObjects(s, hardeningAgent("ip-sess-agent"), hardeningReadyEnv("ip-sess-env"), hardeningSandbox("ip-sess-sbx", true)).
-		WithStatusSubresource(s).Build()
-	r := &AgentSessionReconciler{Client: c, Scheme: sch, RESTMapper: sandboxMapper()}
-	require.NoError(t, reconcileSession(t, r, s.Name))
-	var live agentv1alpha1.AgentSession
-	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: s.Name, Namespace: "default"}, &live))
-	require.Equal(t, agentv1alpha1.SessionPhasePaused, live.Status.Phase,
-		"a stale idle pause without wake must not persist Resuming")
-}
-
-// #8b: when the environment resolves with lifecycle.maxLifetimeSeconds, the
-// controller snapshots status.expiryTime = creationTimestamp + max.
-func TestExpirySnapshotWrittenFromEnvLifecycle(t *testing.T) {
-	s := hardeningSession("ex-sess", "")
-	env := hardeningReadyEnv("ex-sess-env")
-	env.Spec.Sandbox = nil // no-sandbox Running path
-	max := int64(3600)
-	env.Spec.Lifecycle = &agentv1alpha1.EnvironmentLifecycle{MaxLifetimeSeconds: &max}
-	sch := hardeningScheme(t)
-	c := fake.NewClientBuilder().WithScheme(sch).
-		WithObjects(s, hardeningAgent("ex-sess-agent"), env).
-		WithStatusSubresource(s).Build()
-	r := &AgentSessionReconciler{Client: c, Scheme: sch}
-	require.NoError(t, reconcileSession(t, r, s.Name))
-	var live agentv1alpha1.AgentSession
-	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: s.Name, Namespace: "default"}, &live))
-	require.Equal(t, agentv1alpha1.SessionPhaseRunning, live.Status.Phase)
-	require.NotNil(t, live.Status.ExpiryTime, "expiryTime must be snapshotted from the env lifecycle")
-	want := metav1.NewTime(live.CreationTimestamp.Add(time.Duration(max) * time.Second))
-	require.True(t, live.Status.ExpiryTime.Equal(&want), "expiryTime must equal creationTimestamp + maxLifetimeSeconds")
-}
-
-// #8b: the Expired check uses status.expiryTime first, so a session still
-// expires after its environment is deleted.
-func TestExpiredAfterEnvDeletionUsesSnapshot(t *testing.T) {
-	s := hardeningSession("exd-sess", agentv1alpha1.SessionPhaseRunning)
-	past := metav1.NewTime(time.Now().Add(-time.Minute))
-	s.Status.ExpiryTime = &past
-	sch := hardeningScheme(t)
-	// Environment intentionally absent.
-	c := fake.NewClientBuilder().WithScheme(sch).
-		WithObjects(s, hardeningAgent("exd-sess-agent")).
-		WithStatusSubresource(s).Build()
-	r := &AgentSessionReconciler{Client: c, Scheme: sch}
-	require.NoError(t, reconcileSession(t, r, s.Name))
-	var live agentv1alpha1.AgentSession
-	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: s.Name, Namespace: "default"}, &live))
-	require.Equal(t, agentv1alpha1.SessionPhaseExpired, live.Status.Phase,
-		"expiry must fire from the snapshot even with the environment deleted")
-}
-
-// #8b/#8c: env missing and no expiryTime keeps the current Pending behavior
-// for a not-yet-admitted session.
-func TestEnvMissingWithoutExpiryKeepsPending(t *testing.T) {
-	s := hardeningSession("exn-sess", agentv1alpha1.SessionPhasePending)
-	sch := hardeningScheme(t)
-	c := fake.NewClientBuilder().WithScheme(sch).
-		WithObjects(s, hardeningAgent("exn-sess-agent")).
-		WithStatusSubresource(s).Build()
-	r := &AgentSessionReconciler{Client: c, Scheme: sch}
-	res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: s.Name, Namespace: "default"}})
-	require.NoError(t, err)
-	var live agentv1alpha1.AgentSession
-	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: s.Name, Namespace: "default"}, &live))
-	require.Equal(t, agentv1alpha1.SessionPhasePending, live.Status.Phase)
-	_, ok := sessionCondition(&live, agentv1alpha1.ConditionEnvironmentNotReady)
-	require.True(t, ok)
-	require.Equal(t, 30*time.Second, res.RequeueAfter)
-}
-
-// #8c: an admitted (Running) session keeps its phase when the ManagedAgent
-// is deleted; it gets the AgentNotReady condition and a 30s requeue instead
-// of a Pending demotion.
-func TestRunningKeepsPhaseOnAgentDeleted(t *testing.T) {
-	s := hardeningSession("agd-sess", agentv1alpha1.SessionPhaseRunning)
-	sch := hardeningScheme(t)
-	// Agent intentionally absent; env present.
-	c := fake.NewClientBuilder().WithScheme(sch).
-		WithObjects(s, hardeningReadyEnv("agd-sess-env")).
-		WithStatusSubresource(s).Build()
-	r := &AgentSessionReconciler{Client: c, Scheme: sch}
-	res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: s.Name, Namespace: "default"}})
-	require.NoError(t, err)
-	var live agentv1alpha1.AgentSession
-	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: s.Name, Namespace: "default"}, &live))
-	require.Equal(t, agentv1alpha1.SessionPhaseRunning, live.Status.Phase,
-		"an admitted session must keep its phase when the agent is deleted")
-	_, ok := sessionCondition(&live, agentv1alpha1.ConditionAgentNotReady)
-	require.True(t, ok, "AgentNotReady condition must be set")
-	require.Equal(t, 30*time.Second, res.RequeueAfter)
-}
-
-// #8c: the Pending demotion is kept for not-yet-admitted sessions.
-func TestPendingKeptOnAgentDeleted(t *testing.T) {
-	s := hardeningSession("agp-sess", agentv1alpha1.SessionPhasePending)
-	sch := hardeningScheme(t)
-	c := fake.NewClientBuilder().WithScheme(sch).
-		WithObjects(s, hardeningReadyEnv("agp-sess-env")).
-		WithStatusSubresource(s).Build()
-	r := &AgentSessionReconciler{Client: c, Scheme: sch}
-	require.NoError(t, reconcileSession(t, r, s.Name))
-	var live agentv1alpha1.AgentSession
-	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: s.Name, Namespace: "default"}, &live))
-	require.Equal(t, agentv1alpha1.SessionPhasePending, live.Status.Phase)
-}
-
-// #8c: env deleted but the session sandbox still exists and is Ready —
-// Running is maintained (the template is only needed at sandbox create).
-func TestEnvDeletedSandboxReadyKeepsRunning(t *testing.T) {
-	s := hardeningSession("edr-sess", agentv1alpha1.SessionPhaseRunning)
-	s.Status.Sandbox = &agentv1alpha1.SessionSandboxStatus{Phase: agentv1alpha1.PhaseReady, Name: "edr-sess-sbx", Endpoint: "10.0.0.5:8080"}
-	sch := hardeningScheme(t)
-	// Environment intentionally absent; sandbox alive and Ready.
-	c := fake.NewClientBuilder().WithScheme(sch).
-		WithObjects(s, hardeningAgent("edr-sess-agent"), hardeningSandbox("edr-sess-sbx", true)).
-		WithStatusSubresource(s).Build()
-	r := &AgentSessionReconciler{Client: c, Scheme: sch, RESTMapper: sandboxMapper()}
-	res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: s.Name, Namespace: "default"}})
-	require.NoError(t, err)
-	var live agentv1alpha1.AgentSession
-	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: s.Name, Namespace: "default"}, &live))
-	require.Equal(t, agentv1alpha1.SessionPhaseRunning, live.Status.Phase)
-	_, ok := sessionCondition(&live, agentv1alpha1.ConditionEnvironmentNotReady)
-	require.True(t, ok)
-	require.Equal(t, 30*time.Second, res.RequeueAfter)
-}
-
-// #8c: sandbox lost AND env lost → recoverable Failed with SandboxFailed.
-func TestEnvDeletedSandboxLostFails(t *testing.T) {
-	s := hardeningSession("edl-sess", agentv1alpha1.SessionPhaseRunning)
-	s.Status.Sandbox = &agentv1alpha1.SessionSandboxStatus{Phase: agentv1alpha1.PhaseReady, Name: "edl-sess-sbx", Endpoint: "10.0.0.5:8080"}
-	sch := hardeningScheme(t)
-	// Environment AND sandbox intentionally absent.
-	c := fake.NewClientBuilder().WithScheme(sch).
-		WithObjects(s, hardeningAgent("edl-sess-agent")).
-		WithStatusSubresource(s).Build()
-	r := &AgentSessionReconciler{Client: c, Scheme: sch, RESTMapper: sandboxMapper()}
-	res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: s.Name, Namespace: "default"}})
-	require.NoError(t, err)
-	var live agentv1alpha1.AgentSession
-	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: s.Name, Namespace: "default"}, &live))
-	require.Equal(t, agentv1alpha1.SessionPhaseFailed, live.Status.Phase,
-		"sandbox lost plus env lost must fail recoverably")
-	_, ok := sessionCondition(&live, agentv1alpha1.ConditionSandboxFailed)
-	require.True(t, ok, "SandboxFailed condition must be set")
-	require.Equal(t, 30*time.Second, res.RequeueAfter)
-}
-
-// #8c: a session that never had a sandbox (no-sandbox env path) keeps its
-// phase when the env is deleted — there is no sandbox to lose.
-func TestEnvDeletedNoSandboxKeepsPhase(t *testing.T) {
-	s := hardeningSession("edn-sess", agentv1alpha1.SessionPhaseRunning)
-	sch := hardeningScheme(t)
-	c := fake.NewClientBuilder().WithScheme(sch).
-		WithObjects(s, hardeningAgent("edn-sess-agent")).
-		WithStatusSubresource(s).Build()
-	r := &AgentSessionReconciler{Client: c, Scheme: sch}
-	require.NoError(t, reconcileSession(t, r, s.Name))
-	var live agentv1alpha1.AgentSession
-	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: s.Name, Namespace: "default"}, &live))
-	require.Equal(t, agentv1alpha1.SessionPhaseRunning, live.Status.Phase)
-	_, ok := sessionCondition(&live, agentv1alpha1.ConditionEnvironmentNotReady)
-	require.True(t, ok)
-}
-
 // dispatchFixture wires a Pending task bound to a Running event-mode session
 // whose status claims a Ready sandbox endpoint. The sandbox object itself is
 // supplied by the caller (present/absent/degraded).
@@ -384,88 +169,359 @@ func sessionTaskCondition(t *agentv1alpha1.AgentTask, condType string) (string, 
 	return "", false
 }
 
-// #6: the reuse branch must verify the session sandbox still exists before
-// trusting status.sandbox.endpoint — a deleted sandbox refuses dispatch.
-func TestDispatchRefusesLostSessionSandbox(t *testing.T) {
-	r, c, f := dispatchFixture(t, "lost", nil) // sandbox object absent
-	_, err := reconcileTask(t, r, "lost")
-	require.NoError(t, err)
-	requireSessionNotRunning(t, c, "lost")
-	_, submitted := f.submitted("lost")
-	require.False(t, submitted, "no runtime submission may target a dead endpoint")
+// resumeStep describes one reconcile pass of a paused-session scenario.
+// Zero-value fields skip the corresponding assertion.
+type resumeStep struct {
+	MakeSandboxReady bool   // mark the sandbox Ready before the pass
+	WantPhase        string // expected session phase after the pass
+	WantRequeue      bool   // require a positive RequeueAfter
+	WantEndpoint     string // expected status.sandbox.endpoint
 }
 
-// #6: a sandbox that exists but is not Ready is equally unusable.
-func TestDispatchRefusesNotReadySessionSandbox(t *testing.T) {
-	r, c, f := dispatchFixture(t, "degr", hardeningSandbox("degr-sess-sbx", false))
-	_, err := reconcileTask(t, r, "degr")
-	require.NoError(t, err)
-	requireSessionNotRunning(t, c, "degr")
-	_, submitted := f.submitted("degr")
-	require.False(t, submitted)
-}
-
-// #6: NoMatch (Sandbox CRDs absent) is treated as lost — a requeue, not a
-// crash and not a submission.
-func TestDispatchSandboxNoMatchTreatedLost(t *testing.T) {
-	r, c, f := dispatchFixture(t, "nm", hardeningSandbox("nm-sess-sbx", true))
-	r.Client = interceptor.NewClient(c, interceptor.Funcs{
-		Get: func(ctx context.Context, inner client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if u, ok := obj.(*unstructured.Unstructured); ok && u.GroupVersionKind() == SandboxGVK {
-				return &meta.NoKindMatchError{GroupKind: SandboxGVK.GroupKind(), SearchedVersions: []string{SandboxGVK.Version}}
-			}
-			return inner.Get(ctx, key, obj, opts...)
+// TestPausedSessionResume verifies the paused-session wake guard: resuming
+// must persist Resuming before sandbox verification and stay Resuming (with a
+// requeue) until the sandbox is Ready, then complete into Running; an
+// idle-paused session whose activity is still stale and whose spec did not
+// change must stay Paused — persisting Resuming on every pass would flap
+// Paused↔Resuming forever (each write triggers the watch).
+func TestPausedSessionResume(t *testing.T) {
+	for _, tc := range []struct {
+		Scenario           string
+		Generation         int64
+		IdleTimeoutSeconds int64 // 0 leaves the spec unset
+		SandboxReady       bool
+		Steps              []resumeStep
+	}{
+		{
+			Scenario:     "resume persists Resuming until the sandbox is Ready",
+			Generation:   2,     // explicit resume: spec changed past the observed generation
+			SandboxReady: false, // sandbox degraded while paused
+			Steps: []resumeStep{
+				{WantPhase: agentv1alpha1.SessionPhaseResuming, WantRequeue: true},
+				{MakeSandboxReady: true, WantPhase: agentv1alpha1.SessionPhaseRunning, WantEndpoint: "10.0.0.5:8080"},
+			},
 		},
-	})
-	_, err := reconcileTask(t, r, "nm")
-	require.NoError(t, err, "NoMatch must be a requeue, not a controller error")
-	requireSessionNotRunning(t, c, "nm")
-	_, submitted := f.submitted("nm")
-	require.False(t, submitted)
+		{
+			Scenario:           "idle-paused stale session stays Paused",
+			Generation:         1,
+			IdleTimeoutSeconds: 3600,
+			SandboxReady:       true,
+			Steps: []resumeStep{
+				{WantPhase: agentv1alpha1.SessionPhasePaused},
+			},
+		},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			s := hardeningSession("rz-sess", agentv1alpha1.SessionPhasePaused)
+			s.Generation = tc.Generation
+			if tc.IdleTimeoutSeconds != 0 {
+				idle := tc.IdleTimeoutSeconds
+				s.Spec.IdleTimeoutSeconds = &idle
+			}
+			stale := metav1.NewTime(time.Now().Add(-time.Hour))
+			s.Status.LastActiveTime = &stale
+			s.Status.Sandbox = &agentv1alpha1.SessionSandboxStatus{Phase: agentv1alpha1.PhaseReady, Name: "rz-sess-sbx", Endpoint: "10.0.0.5:8080"}
+			sch := hardeningScheme(t)
+			c := fake.NewClientBuilder().WithScheme(sch).
+				WithObjects(s, hardeningAgent("rz-sess-agent"), hardeningReadyEnv("rz-sess-env"), hardeningSandbox("rz-sess-sbx", tc.SandboxReady)).
+				WithStatusSubresource(s).Build()
+			r := &AgentSessionReconciler{Client: c, Scheme: sch, RESTMapper: sandboxMapper()}
+			for _, step := range tc.Steps {
+				if step.MakeSandboxReady {
+					sb := getSandbox(t, c, "rz-sess-sbx")
+					require.NoError(t, unstructured.SetNestedStringSlice(sb.Object, []string{"10.0.0.5"}, "status", "podIPs"))
+					require.NoError(t, unstructured.SetNestedSlice(sb.Object, []any{map[string]any{
+						"type": "Ready", "status": "True",
+					}}, "status", "conditions"))
+					require.NoError(t, c.Update(context.Background(), sb))
+				}
+				res, err := r.Reconcile(context.Background(), ctrlRequest(s.Name))
+				require.NoError(t, err)
+				var live agentv1alpha1.AgentSession
+				require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: s.Name, Namespace: "default"}, &live))
+				require.Equal(t, step.WantPhase, live.Status.Phase,
+					"resume must persist Resuming while the sandbox is not Ready; a stale idle pause without wake must stay Paused")
+				if step.WantRequeue {
+					require.Positive(t, res.RequeueAfter, "a not-Ready sandbox must requeue the Resuming session")
+				}
+				if step.WantEndpoint != "" {
+					require.Equal(t, step.WantEndpoint, live.Status.Sandbox.Endpoint)
+				}
+			}
+		})
+	}
 }
 
-// #7: taking the reuse branch clears a stale EnvironmentNotReady condition.
-func TestDispatchReuseClearsEnvironmentNotReady(t *testing.T) {
-	r, c, f := dispatchFixture(t, "clr", hardeningSandbox("clr-sess-sbx", true))
-	var task agentv1alpha1.AgentTask
-	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: "clr", Namespace: "default"}, &task))
-	task.Status.Conditions = []metav1.Condition{{
-		Type: agentv1alpha1.ConditionEnvironmentNotReady, Status: metav1.ConditionTrue,
-		Reason: "EnvironmentNotFound", Message: "stale", LastTransitionTime: metav1.Now(),
-	}}
-	require.NoError(t, c.Status().Update(context.Background(), &task))
-	_, err := reconcileTask(t, r, "clr")
-	require.NoError(t, err)
-	var live agentv1alpha1.AgentTask
-	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: "clr", Namespace: "default"}, &live))
-	require.Equal(t, agentv1alpha1.TaskPhaseRunning, live.Status.Phase)
-	require.False(t, hasCondition(&live, agentv1alpha1.ConditionEnvironmentNotReady),
-		"the reuse branch must clear EnvironmentNotReady")
-	req, ok := f.submitted("clr")
-	require.True(t, ok)
-	require.Equal(t, "10.0.0.5:8080", req.Sandbox.Endpoint)
+// TestExpirySnapshot verifies the expiry snapshot lifecycle: when the env
+// resolves with lifecycle.maxLifetimeSeconds the controller snapshots
+// status.expiryTime = creationTimestamp + max, and the Expired check uses
+// that snapshot first, so a session still expires after its environment is
+// deleted.
+func TestExpirySnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		Scenario     string
+		InitialPhase string
+		EnvPresent   bool
+		MaxLifetime  int64 // env lifecycle.maxLifetimeSeconds when the env is present
+		PastExpiry   bool  // seed a stale past expiryTime snapshot
+		WantPhase    string
+		WantSnapshot bool // expiryTime must equal creationTimestamp + max
+	}{
+		{
+			Scenario:     "snapshot written from env lifecycle",
+			InitialPhase: "",
+			EnvPresent:   true,
+			MaxLifetime:  3600,
+			WantPhase:    agentv1alpha1.SessionPhaseRunning,
+			WantSnapshot: true,
+		},
+		{
+			Scenario:     "expired from snapshot after env deletion",
+			InitialPhase: agentv1alpha1.SessionPhaseRunning,
+			PastExpiry:   true,
+			WantPhase:    agentv1alpha1.SessionPhaseExpired,
+		},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			s := hardeningSession("ex-sess", tc.InitialPhase)
+			if tc.PastExpiry {
+				past := metav1.NewTime(time.Now().Add(-time.Minute))
+				s.Status.ExpiryTime = &past
+			}
+			objs := []client.Object{s, hardeningAgent("ex-sess-agent")}
+			if tc.EnvPresent {
+				env := hardeningReadyEnv("ex-sess-env")
+				env.Spec.Sandbox = nil // no-sandbox Running path
+				max := tc.MaxLifetime
+				env.Spec.Lifecycle = &agentv1alpha1.EnvironmentLifecycle{MaxLifetimeSeconds: &max}
+				objs = append(objs, env)
+			}
+			sch := hardeningScheme(t)
+			c := fake.NewClientBuilder().WithScheme(sch).WithObjects(objs...).
+				WithStatusSubresource(s).Build()
+			r := &AgentSessionReconciler{Client: c, Scheme: sch}
+			require.NoError(t, reconcileSession(t, r, s.Name))
+			var live agentv1alpha1.AgentSession
+			require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: s.Name, Namespace: "default"}, &live))
+			require.Equal(t, tc.WantPhase, live.Status.Phase,
+				"expiry must fire from the snapshot even with the environment deleted")
+			if tc.WantSnapshot {
+				require.NotNil(t, live.Status.ExpiryTime, "expiryTime must be snapshotted from the env lifecycle")
+				want := metav1.NewTime(live.CreationTimestamp.Add(time.Duration(tc.MaxLifetime) * time.Second))
+				require.True(t, live.Status.ExpiryTime.Equal(&want), "expiryTime must equal creationTimestamp + maxLifetimeSeconds")
+			}
+		})
+	}
 }
 
-// #7: removing spec.environmentRef clears a stale EnvironmentNotReady even
-// when no sandbox path runs at all.
-func TestDispatchNilEnvironmentRefClearsCondition(t *testing.T) {
-	task := newTask("nilenv", "nilenv-agent")
-	task.Status.Conditions = []metav1.Condition{{
-		Type: agentv1alpha1.ConditionEnvironmentNotReady, Status: metav1.ConditionTrue,
-		Reason: "EnvironmentNotFound", Message: "stale", LastTransitionTime: metav1.Now(),
-	}}
-	sch := hardeningScheme(t)
-	c := fake.NewClientBuilder().WithScheme(sch).
-		WithObjects(task, hardeningAgent("nilenv-agent"), hardeningReadyPod("nilenv-0", "nilenv-agent")).
-		WithStatusSubresource(task).Build()
-	f := newFakeRuntime(t)
-	d := &Dispatcher{Runtime: pkgruntime.NewClient(2 * time.Second), URLFor: func(*corev1.Pod) string { return f.server.URL }}
-	r := &AgentTaskReconciler{Client: c, Scheme: sch, Dispatcher: d} // RESTMapper nil: no sandbox path
-	_, err := reconcileTask(t, r, "nilenv")
-	require.NoError(t, err)
-	var live agentv1alpha1.AgentTask
-	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: "nilenv", Namespace: "default"}, &live))
-	require.Equal(t, agentv1alpha1.TaskPhaseRunning, live.Status.Phase)
-	require.False(t, hasCondition(&live, agentv1alpha1.ConditionEnvironmentNotReady),
-		"a removed environmentRef must clear EnvironmentNotReady")
+// TestReferenceLossPhaseRetention verifies the reference-loss stance: an
+// admitted session keeps its phase when the ManagedAgent or environment is
+// deleted (with the matching NotReady/SandboxFailed condition and a 30s
+// requeue), while not-yet-admitted sessions keep/demote to Pending. A Running
+// session whose env is deleted fails recoverably only when its sandbox is
+// lost too — a Ready sandbox (or no sandbox at all) keeps it Running.
+func TestReferenceLossPhaseRetention(t *testing.T) {
+	for _, tc := range []struct {
+		Scenario      string
+		Phase         string
+		AgentPresent  bool
+		EnvPresent    bool
+		SandboxStatus bool // status.sandbox claims a Ready endpoint
+		SandboxObject bool // the Sandbox object itself exists and is Ready
+		WithMapper    bool // RESTMapper for the sandbox liveness probe
+		WantPhase     string
+		WantCond      string        // "" skips the condition assertion
+		WantRequeue   time.Duration // 0 skips the requeue assertion
+	}{
+		{
+			Scenario:     "env missing without expiry keeps Pending",
+			Phase:        agentv1alpha1.SessionPhasePending,
+			AgentPresent: true,
+			WantPhase:    agentv1alpha1.SessionPhasePending,
+			WantCond:     agentv1alpha1.ConditionEnvironmentNotReady,
+			WantRequeue:  30 * time.Second,
+		},
+		{
+			Scenario:    "Running keeps phase on agent deleted",
+			Phase:       agentv1alpha1.SessionPhaseRunning,
+			EnvPresent:  true,
+			WantPhase:   agentv1alpha1.SessionPhaseRunning,
+			WantCond:    agentv1alpha1.ConditionAgentNotReady,
+			WantRequeue: 30 * time.Second,
+		},
+		{
+			Scenario:   "Pending kept on agent deleted",
+			Phase:      agentv1alpha1.SessionPhasePending,
+			EnvPresent: true,
+			WantPhase:  agentv1alpha1.SessionPhasePending,
+		},
+		{
+			Scenario:      "env deleted but Ready sandbox keeps Running",
+			Phase:         agentv1alpha1.SessionPhaseRunning,
+			AgentPresent:  true,
+			SandboxStatus: true,
+			SandboxObject: true,
+			WithMapper:    true,
+			WantPhase:     agentv1alpha1.SessionPhaseRunning,
+			WantCond:      agentv1alpha1.ConditionEnvironmentNotReady,
+			WantRequeue:   30 * time.Second,
+		},
+		{
+			Scenario:      "env deleted and sandbox lost fails recoverably",
+			Phase:         agentv1alpha1.SessionPhaseRunning,
+			AgentPresent:  true,
+			SandboxStatus: true,
+			WithMapper:    true,
+			WantPhase:     agentv1alpha1.SessionPhaseFailed,
+			WantCond:      agentv1alpha1.ConditionSandboxFailed,
+			WantRequeue:   30 * time.Second,
+		},
+		{
+			Scenario:     "env deleted with no sandbox keeps phase",
+			Phase:        agentv1alpha1.SessionPhaseRunning,
+			AgentPresent: true,
+			WantPhase:    agentv1alpha1.SessionPhaseRunning,
+			WantCond:     agentv1alpha1.ConditionEnvironmentNotReady,
+		},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			s := hardeningSession("rl-sess", tc.Phase)
+			if tc.SandboxStatus {
+				s.Status.Sandbox = &agentv1alpha1.SessionSandboxStatus{Phase: agentv1alpha1.PhaseReady, Name: "rl-sess-sbx", Endpoint: "10.0.0.5:8080"}
+			}
+			objs := []client.Object{s}
+			if tc.AgentPresent {
+				objs = append(objs, hardeningAgent("rl-sess-agent"))
+			}
+			if tc.EnvPresent {
+				objs = append(objs, hardeningReadyEnv("rl-sess-env"))
+			}
+			if tc.SandboxObject {
+				objs = append(objs, hardeningSandbox("rl-sess-sbx", true))
+			}
+			sch := hardeningScheme(t)
+			c := fake.NewClientBuilder().WithScheme(sch).WithObjects(objs...).
+				WithStatusSubresource(s).Build()
+			r := &AgentSessionReconciler{Client: c, Scheme: sch}
+			if tc.WithMapper {
+				r.RESTMapper = sandboxMapper()
+			}
+			res, err := r.Reconcile(context.Background(), ctrlRequest(s.Name))
+			require.NoError(t, err)
+			var live agentv1alpha1.AgentSession
+			require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: s.Name, Namespace: "default"}, &live))
+			require.Equal(t, tc.WantPhase, live.Status.Phase,
+				"an admitted session must keep its phase on reference loss; only sandbox+env loss fails recoverably")
+			if tc.WantCond != "" {
+				_, ok := sessionCondition(&live, tc.WantCond)
+				require.True(t, ok, "%s condition must be set", tc.WantCond)
+			}
+			if tc.WantRequeue != 0 {
+				require.Equal(t, tc.WantRequeue, res.RequeueAfter)
+			}
+		})
+	}
+}
+
+// TestDispatchSessionSandboxLiveness verifies that the dispatch reuse branch
+// verifies the session sandbox still exists and is Ready before trusting
+// status.sandbox.endpoint: a deleted, not-Ready, or NoMatch (CRDs absent)
+// sandbox refuses dispatch with SessionNotRunning and no runtime submission.
+func TestDispatchSessionSandboxLiveness(t *testing.T) {
+	for _, tc := range []struct {
+		Scenario string
+		Sandbox  *unstructured.Unstructured // nil: object absent
+		NoMatch  bool                       // Get fails with NoKindMatchError
+	}{
+		{
+			Scenario: "lost sandbox refuses dispatch",
+			Sandbox:  nil,
+		},
+		{
+			Scenario: "not-Ready sandbox refuses dispatch",
+			Sandbox:  hardeningSandbox("lv-sess-sbx", false),
+		},
+		{
+			Scenario: "NoMatch CRD probe treated as lost",
+			Sandbox:  hardeningSandbox("lv-sess-sbx", true),
+			NoMatch:  true,
+		},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			r, c, f := dispatchFixture(t, "lv", tc.Sandbox)
+			if tc.NoMatch {
+				r.Client = interceptor.NewClient(c, interceptor.Funcs{
+					Get: func(ctx context.Context, inner client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if u, ok := obj.(*unstructured.Unstructured); ok && u.GroupVersionKind() == SandboxGVK {
+							return &meta.NoKindMatchError{GroupKind: SandboxGVK.GroupKind(), SearchedVersions: []string{SandboxGVK.Version}}
+						}
+						return inner.Get(ctx, key, obj, opts...)
+					},
+				})
+			}
+			_, err := reconcileTask(t, r, "lv")
+			require.NoError(t, err, "NoMatch must be a requeue, not a controller error")
+			requireSessionNotRunning(t, c, "lv")
+			_, submitted := f.submitted("lv")
+			require.False(t, submitted, "no runtime submission may target a dead endpoint")
+		})
+	}
+}
+
+// TestDispatchClearsStaleEnvironmentNotReady verifies that a stale
+// EnvironmentNotReady condition is cleared both by the dispatch reuse branch
+// (which then dispatches to the verified sandbox endpoint) and by removing
+// spec.environmentRef (no sandbox path runs at all).
+func TestDispatchClearsStaleEnvironmentNotReady(t *testing.T) {
+	for _, tc := range []struct {
+		Scenario     string
+		SessionReuse bool   // dispatch through a Running session with a Ready sandbox
+		WantEndpoint string // "" skips the submission assertion
+	}{
+		{
+			Scenario:     "reuse branch clears stale condition and dispatches",
+			SessionReuse: true,
+			WantEndpoint: "10.0.0.5:8080",
+		},
+		{
+			Scenario: "removed environmentRef clears condition without sandbox path",
+		},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			var r *AgentTaskReconciler
+			var c client.WithWatch
+			var f *fakeRuntime
+			if tc.SessionReuse {
+				r, c, f = dispatchFixture(t, "clr", hardeningSandbox("clr-sess-sbx", true))
+			} else {
+				task := newTask("clr", "clr-agent")
+				sch := hardeningScheme(t)
+				c = fake.NewClientBuilder().WithScheme(sch).
+					WithObjects(task, hardeningAgent("clr-agent"), hardeningReadyPod("clr-0", "clr-agent")).
+					WithStatusSubresource(task).Build()
+				f = newFakeRuntime(t)
+				d := &Dispatcher{Runtime: pkgruntime.NewClient(2 * time.Second), URLFor: func(*corev1.Pod) string { return f.server.URL }}
+				r = &AgentTaskReconciler{Client: c, Scheme: sch, Dispatcher: d} // RESTMapper nil: no sandbox path
+			}
+			var task agentv1alpha1.AgentTask
+			require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: "clr", Namespace: "default"}, &task))
+			task.Status.Conditions = []metav1.Condition{{
+				Type: agentv1alpha1.ConditionEnvironmentNotReady, Status: metav1.ConditionTrue,
+				Reason: "EnvironmentNotFound", Message: "stale", LastTransitionTime: metav1.Now(),
+			}}
+			require.NoError(t, c.Status().Update(context.Background(), &task))
+			_, err := reconcileTask(t, r, "clr")
+			require.NoError(t, err)
+			var live agentv1alpha1.AgentTask
+			require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: "clr", Namespace: "default"}, &live))
+			require.Equal(t, agentv1alpha1.TaskPhaseRunning, live.Status.Phase)
+			require.False(t, hasCondition(&live, agentv1alpha1.ConditionEnvironmentNotReady),
+				"the stale EnvironmentNotReady condition must be cleared")
+			if tc.WantEndpoint != "" {
+				req, ok := f.submitted("clr")
+				require.True(t, ok)
+				require.Equal(t, tc.WantEndpoint, req.Sandbox.Endpoint)
+			}
+		})
+	}
 }

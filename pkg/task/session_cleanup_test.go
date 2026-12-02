@@ -125,113 +125,129 @@ func TestFinalizeSessionRetainStripsOwnerRefs(t *testing.T) {
 	require.Empty(t, got.GetOwnerReferences(), "retain must detach ownership so the sandbox outlives the session")
 }
 
-// Review finding 2: a transient API error on the environment Get must requeue
-// with the finalizer intact — never fall back to the delete policy and destroy
-// a retain-protected sandbox.
-func TestFinalizeSessionTransientEnvErrorRetries(t *testing.T) {
-	s := newDeletingSession("terr-sess")
-	env := newRetainEnv("terr-sess-env")
-	sb := newOwnedSandbox(s)
-	sch := cleanupTestScheme(t, true)
-	inner := fake.NewClientBuilder().WithScheme(sch).WithObjects(s, env, sb).WithStatusSubresource(s).Build()
-	c := interceptor.NewClient(inner, interceptor.Funcs{
-		Get: func(ctx context.Context, inner client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if _, ok := obj.(*agentv1alpha1.AgentEnvironment); ok {
-				return apierrors.NewInternalError(errors.New("etcdserver: request timed out"))
+// TestFinalizeSessionTransientErrorRetries verifies that a transient error
+// anywhere in the cleanup-policy resolution (environment Get, the agent
+// fallback Get, or RESTMapper discovery) requeues with the finalizer intact —
+// never fall back to the delete policy and destroy a retain-protected
+// sandbox.
+func TestFinalizeSessionTransientErrorRetries(t *testing.T) {
+	for _, tc := range []struct {
+		Scenario             string
+		AgentFallback        bool   // no session environmentRef; policy resolves via the ManagedAgent
+		FailGetKind          string // object kind whose Get fails; "" fails discovery instead
+		WithSandbox          bool   // seed a retain env + owned sandbox and assert they stay untouched
+		WantSandboxUntouched bool
+	}{
+		{
+			Scenario:             "transient env Get error retries",
+			FailGetKind:          "AgentEnvironment",
+			WithSandbox:          true,
+			WantSandboxUntouched: true,
+		},
+		{
+			Scenario:             "transient agent Get error retries on the fallback leg",
+			AgentFallback:        true,
+			FailGetKind:          "ManagedAgent",
+			WithSandbox:          true,
+			WantSandboxUntouched: true,
+		},
+		{
+			Scenario:    "transient RESTMapper discovery error retries",
+			WithSandbox: false,
+		},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			s := newDeletingSession("terr-sess")
+			objs := []client.Object{s}
+			if tc.AgentFallback {
+				s.Spec.EnvironmentRef = nil
+				s.Spec.Execution = &agentv1alpha1.SessionExecution{} // still event-mode
+				objs = append(objs, &agentv1alpha1.ManagedAgent{
+					ObjectMeta: metav1.ObjectMeta{Name: s.Name + "-agent", Namespace: "default"},
+					Spec: agentv1alpha1.ManagedAgentSpec{
+						EnvironmentRef: &corev1.LocalObjectReference{Name: s.Name + "-env"},
+					},
+				})
 			}
-			return inner.Get(ctx, key, obj, opts...)
-		},
-	})
-	r := &AgentSessionReconciler{Client: c, Scheme: sch, RESTMapper: sandboxMapper()}
-	require.Error(t, reconcileSession(t, r, s.Name), "transient env Get error must be returned for requeue")
+			if tc.WithSandbox {
+				objs = append(objs, newRetainEnv(s.Name+"-env"), newOwnedSandbox(s))
+			}
+			sch := cleanupTestScheme(t, true)
+			inner := fake.NewClientBuilder().WithScheme(sch).WithObjects(objs...).WithStatusSubresource(s).Build()
+			var c client.Client = inner
+			if tc.FailGetKind != "" {
+				c = interceptor.NewClient(inner, interceptor.Funcs{
+					Get: func(ctx context.Context, inner client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						fail := false
+						switch obj.(type) {
+						case *agentv1alpha1.AgentEnvironment:
+							fail = tc.FailGetKind == "AgentEnvironment"
+						case *agentv1alpha1.ManagedAgent:
+							fail = tc.FailGetKind == "ManagedAgent"
+						}
+						if fail {
+							return apierrors.NewInternalError(errors.New("etcdserver: request timed out"))
+						}
+						return inner.Get(ctx, key, obj, opts...)
+					},
+				})
+			}
+			mapper := sandboxMapper()
+			if tc.FailGetKind == "" {
+				// Mirrors transientErrMapper in sandbox_test.go: never a NoMatch.
+				mapper = transientErrMapper{}
+			}
+			r := &AgentSessionReconciler{Client: c, Scheme: sch, RESTMapper: mapper}
+			require.Error(t, reconcileSession(t, r, s.Name), "transient error must be returned for requeue")
 
-	var live agentv1alpha1.AgentSession
-	require.NoError(t, inner.Get(context.Background(), types.NamespacedName{Name: s.Name, Namespace: "default"}, &live))
-	require.True(t, controllerutil.ContainsFinalizer(&live, sessionCleanupFinalizer), "finalizer must be kept on transient errors")
-	got := getSandbox(t, inner, s.Name+"-sbx")
-	require.Len(t, got.GetOwnerReferences(), 1, "sandbox must be untouched on transient errors")
-}
-
-// Review finding 2 (agent fallback leg): with no session environmentRef, a
-// transient error on the ManagedAgent Get must also requeue, not guess the
-// default delete policy.
-func TestFinalizeSessionTransientAgentErrorRetries(t *testing.T) {
-	s := newDeletingSession("aerr-sess")
-	s.Spec.EnvironmentRef = nil
-	s.Spec.Execution = &agentv1alpha1.SessionExecution{} // still event-mode
-	a := &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: "aerr-sess-agent", Namespace: "default"},
-		Spec: agentv1alpha1.ManagedAgentSpec{
-			EnvironmentRef: &corev1.LocalObjectReference{Name: "aerr-sess-env"},
-		},
+			var live agentv1alpha1.AgentSession
+			require.NoError(t, inner.Get(context.Background(), types.NamespacedName{Name: s.Name, Namespace: "default"}, &live))
+			require.True(t, controllerutil.ContainsFinalizer(&live, sessionCleanupFinalizer), "finalizer must be kept on transient errors")
+			if tc.WantSandboxUntouched {
+				got := getSandbox(t, inner, s.Name+"-sbx")
+				require.Len(t, got.GetOwnerReferences(), 1, "sandbox must be untouched on transient errors")
+			}
+		})
 	}
-	env := newRetainEnv("aerr-sess-env")
-	sb := newOwnedSandbox(s)
-	sch := cleanupTestScheme(t, true)
-	inner := fake.NewClientBuilder().WithScheme(sch).WithObjects(s, a, env, sb).WithStatusSubresource(s).Build()
-	c := interceptor.NewClient(inner, interceptor.Funcs{
-		Get: func(ctx context.Context, inner client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if _, ok := obj.(*agentv1alpha1.ManagedAgent); ok {
-				return apierrors.NewInternalError(errors.New("etcdserver: request timed out"))
-			}
-			return inner.Get(ctx, key, obj, opts...)
+}
+
+// TestFinalizeSessionReleasesFinalizer verifies the structural release paths:
+// with the Sandbox CRD absent (NoMatch probe) the finalizer is released
+// before any sandbox Get is attempted — the scheme here does not even know
+// the Sandbox kind, so a Get would fail with a non-NoMatch error; only the
+// CRD-availability pre-check makes this pass. A legacy-mode session (no
+// environmentRef/execution) that still carries the cleanup finalizer — e.g.
+// it switched from event-mode to legacy before deletion — must also delete
+// cleanly: finalizeSession no-ops safely without event-mode state.
+func TestFinalizeSessionReleasesFinalizer(t *testing.T) {
+	for _, tc := range []struct {
+		Scenario   string
+		LegacyMode bool
+		Mapper     meta.RESTMapper
+	}{
+		{
+			Scenario: "absent Sandbox CRD releases the finalizer structurally",
+			Mapper:   meta.NewDefaultRESTMapper(nil),
 		},
-	})
-	r := &AgentSessionReconciler{Client: c, Scheme: sch, RESTMapper: sandboxMapper()}
-	require.Error(t, reconcileSession(t, r, s.Name), "transient agent Get error must be returned for requeue")
+		{
+			Scenario:   "legacy-mode session with the cleanup finalizer deletes cleanly",
+			LegacyMode: true,
+		},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			s := newDeletingSession("nm-sess")
+			if tc.LegacyMode {
+				s.Spec.EnvironmentRef = nil // legacy: neither environmentRef nor execution
+			}
+			sch := cleanupTestScheme(t, false)
+			c := fake.NewClientBuilder().WithScheme(sch).WithObjects(s).WithStatusSubresource(s).Build()
+			r := &AgentSessionReconciler{Client: c, Scheme: sch, RESTMapper: tc.Mapper}
+			require.NoError(t, reconcileSession(t, r, s.Name))
 
-	var live agentv1alpha1.AgentSession
-	require.NoError(t, inner.Get(context.Background(), types.NamespacedName{Name: s.Name, Namespace: "default"}, &live))
-	require.True(t, controllerutil.ContainsFinalizer(&live, sessionCleanupFinalizer))
-	got := getSandbox(t, inner, s.Name+"-sbx")
-	require.Len(t, got.GetOwnerReferences(), 1, "sandbox must be untouched on transient errors")
-}
-
-// Confirmed ⚠️: with the Sandbox CRD absent (NoMatch probe), the finalizer
-// must be released structurally — before any sandbox Get is attempted. The
-// scheme here does not even know the Sandbox kind, so a Get would fail with a
-// non-NoMatch error; only the CRD-availability pre-check makes this pass.
-func TestFinalizeSessionCRDAbsentReleasesFinalizer(t *testing.T) {
-	s := newDeletingSession("nm-sess")
-	sch := cleanupTestScheme(t, false)
-	c := fake.NewClientBuilder().WithScheme(sch).WithObjects(s).WithStatusSubresource(s).Build()
-	r := &AgentSessionReconciler{Client: c, Scheme: sch, RESTMapper: meta.NewDefaultRESTMapper(nil)}
-	require.NoError(t, reconcileSession(t, r, s.Name))
-
-	var live agentv1alpha1.AgentSession
-	require.True(t, apierrors.IsNotFound(c.Get(context.Background(),
-		types.NamespacedName{Name: s.Name, Namespace: "default"}, &live)), "absent CRDs must not block deletion")
-}
-
-// A transient RESTMapper discovery error during the CRD pre-check must
-// requeue with the finalizer intact (mirrors transientErrMapper in
-// sandbox_test.go: never a NoMatch).
-func TestFinalizeSessionTransientDiscoveryRetries(t *testing.T) {
-	s := newDeletingSession("disc-sess")
-	sch := cleanupTestScheme(t, true)
-	c := fake.NewClientBuilder().WithScheme(sch).WithObjects(s).WithStatusSubresource(s).Build()
-	r := &AgentSessionReconciler{Client: c, Scheme: sch, RESTMapper: transientErrMapper{}}
-	require.Error(t, reconcileSession(t, r, s.Name))
-
-	var live agentv1alpha1.AgentSession
-	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: s.Name, Namespace: "default"}, &live))
-	require.True(t, controllerutil.ContainsFinalizer(&live, sessionCleanupFinalizer))
-}
-
-// I1: a legacy-mode session (no environmentRef/execution) that still carries
-// the cleanup finalizer — e.g. it switched from event-mode to legacy before
-// deletion — must delete cleanly: finalizeSession no-ops safely without
-// event-mode state and always releases the finalizer.
-func TestFinalizeSessionLegacyModeReleasesFinalizer(t *testing.T) {
-	s := newDeletingSession("legacy-sess")
-	s.Spec.EnvironmentRef = nil // legacy: neither environmentRef nor execution
-	sch := cleanupTestScheme(t, false)
-	c := fake.NewClientBuilder().WithScheme(sch).WithObjects(s).WithStatusSubresource(s).Build()
-	r := &AgentSessionReconciler{Client: c, Scheme: sch}
-	require.NoError(t, reconcileSession(t, r, s.Name))
-
-	var live agentv1alpha1.AgentSession
-	require.True(t, apierrors.IsNotFound(c.Get(context.Background(),
-		types.NamespacedName{Name: s.Name, Namespace: "default"}, &live)),
-		"legacy-mode session with the cleanup finalizer must delete cleanly")
+			var live agentv1alpha1.AgentSession
+			require.True(t, apierrors.IsNotFound(c.Get(context.Background(),
+				types.NamespacedName{Name: s.Name, Namespace: "default"}, &live)),
+				"the finalizer must be released so deletion completes")
+		})
+	}
 }

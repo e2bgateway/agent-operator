@@ -46,50 +46,79 @@ func loadServer(t *testing.T, ids []string) *httptest.Server {
 	}))
 }
 
-func TestSelectPodLeastLoad(t *testing.T) {
-	busy := loadServer(t, []string{"a", "b", "c"})
-	defer busy.Close()
-	idle := loadServer(t, []string{})
-	defer idle.Close()
-	pods := []corev1.Pod{fakePod("busy", "10.0.0.1"), fakePod("idle", "10.0.0.2")}
-	d := &Dispatcher{
-		Runtime: runtime.NewClient(2 * time.Second),
-		URLFor: func(p *corev1.Pod) string {
-			if p.Name == "busy" {
-				return busy.URL
-			}
-			return idle.URL
+// TestSelectPod covers the dispatch pod-selection behavior: least-load wins,
+// an explicit prefer overrides load, no ready pods is ErrNoReadyPods, and all
+// runtimes unreachable is ErrNoReachablePods.
+func TestSelectPod(t *testing.T) {
+	for _, tc := range []struct {
+		Scenario string
+		Pods     []corev1.Pod
+		Prefer   string
+		Loads    map[string][]string // pod name -> running task ids its runtime reports
+		FixedURL string              // non-empty: every pod resolves to this URL
+		Timeout  time.Duration       // 0 defaults to 2s
+		WantPod  string
+		WantErr  error
+	}{
+		{
+			Scenario: "least load wins",
+			Pods:     []corev1.Pod{fakePod("busy", "10.0.0.1"), fakePod("idle", "10.0.0.2")},
+			Loads:    map[string][]string{"busy": {"a", "b", "c"}, "idle": {}},
+			WantPod:  "idle",
 		},
+		{
+			Scenario: "prefer overrides load",
+			Pods:     []corev1.Pod{fakePod("p1", "10.0.0.1"), fakePod("p2", "10.0.0.2")},
+			Prefer:   "p2",
+			Loads:    map[string][]string{"p1": {"a"}, "p2": {"a"}},
+			WantPod:  "p2",
+		},
+		{
+			Scenario: "no pods",
+			Pods:     nil,
+			Timeout:  time.Second,
+			WantErr:  ErrNoReadyPods,
+		},
+		{
+			Scenario: "all runtimes unreachable",
+			Pods:     []corev1.Pod{fakePod("dead", "10.0.0.1")},
+			FixedURL: "http://127.0.0.1:1",
+			Timeout:  200 * time.Millisecond,
+			WantErr:  ErrNoReachablePods,
+		},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			servers := map[string]*httptest.Server{}
+			for name, ids := range tc.Loads {
+				srv := loadServer(t, ids)
+				t.Cleanup(srv.Close)
+				servers[name] = srv
+			}
+			timeout := tc.Timeout
+			if timeout == 0 {
+				timeout = 2 * time.Second
+			}
+			d := &Dispatcher{
+				Runtime: runtime.NewClient(timeout),
+				URLFor: func(p *corev1.Pod) string {
+					if tc.FixedURL != "" {
+						return tc.FixedURL
+					}
+					if srv, ok := servers[p.Name]; ok {
+						return srv.URL
+					}
+					return DefaultURL(p)
+				},
+			}
+			got, err := d.SelectPod(context.Background(), tc.Pods, tc.Prefer)
+			if tc.WantErr != nil {
+				require.ErrorIs(t, err, tc.WantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.WantPod, got.Name)
+		})
 	}
-	got, err := d.SelectPod(context.Background(), pods, "")
-	require.NoError(t, err)
-	require.Equal(t, "idle", got.Name)
-}
-
-func TestSelectPodPrefer(t *testing.T) {
-	srv := loadServer(t, []string{"a"})
-	defer srv.Close()
-	pods := []corev1.Pod{fakePod("p1", "10.0.0.1"), fakePod("p2", "10.0.0.2")}
-	d := &Dispatcher{Runtime: runtime.NewClient(2 * time.Second), URLFor: func(*corev1.Pod) string { return srv.URL }}
-	got, err := d.SelectPod(context.Background(), pods, "p2")
-	require.NoError(t, err)
-	require.Equal(t, "p2", got.Name)
-}
-
-func TestSelectPodNoPods(t *testing.T) {
-	d := &Dispatcher{Runtime: runtime.NewClient(time.Second), URLFor: DefaultURL}
-	_, err := d.SelectPod(context.Background(), nil, "")
-	require.ErrorIs(t, err, ErrNoReadyPods)
-}
-
-func TestSelectPodAllUnreachable(t *testing.T) {
-	pods := []corev1.Pod{fakePod("dead", "10.0.0.1")}
-	d := &Dispatcher{
-		Runtime: runtime.NewClient(200 * time.Millisecond),
-		URLFor:  func(*corev1.Pod) string { return "http://127.0.0.1:1" },
-	}
-	_, err := d.SelectPod(context.Background(), pods, "")
-	require.ErrorIs(t, err, ErrNoReachablePods)
 }
 
 func TestDefaultURL(t *testing.T) {

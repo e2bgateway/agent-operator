@@ -253,86 +253,126 @@ func (transientErrMapper) RESTMapping(schema.GroupKind, ...string) (*meta.RESTMa
 	return nil, apierrors.NewInternalError(errors.New("etcdserver: request timed out"))
 }
 
-// Only a NoMatch means the CRDs are absent (terminal sentinel); a transient
-// RESTMapper error must stay non-sentinel so the controller backoff-requeues.
+// TestSandboxCRDProbeErrorClassification verifies that only a NoMatch means
+// the CRDs are absent (terminal sentinel); a transient RESTMapper error must
+// stay non-sentinel so the controller backoff-requeues.
 func TestSandboxCRDProbeErrorClassification(t *testing.T) {
-	s := runtime.NewScheme()
-	require.NoError(t, agentv1alpha1.AddToScheme(s))
-	a := &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: "sbx-probe-agent", Namespace: "default"},
-		Spec: agentv1alpha1.ManagedAgentSpec{
-			Image:   "mock-runtime:dev",
-			Model:   agentv1alpha1.ModelSpec{Endpoint: "http://llm:8000/v1", Name: "m"},
-			Sandbox: &agentv1alpha1.SandboxSpec{TemplateRef: corev1.LocalObjectReference{Name: "tmpl"}},
+	for _, tc := range []struct {
+		Scenario     string
+		Mapper       meta.RESTMapper
+		WantSentinel bool
+	}{
+		{
+			Scenario:     "NoMatch maps to the terminal sentinel",
+			Mapper:       meta.NewDefaultRESTMapper(nil),
+			WantSentinel: true,
 		},
+		{
+			Scenario: "transient discovery error stays non-terminal",
+			Mapper:   transientErrMapper{},
+		},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			s := runtime.NewScheme()
+			require.NoError(t, agentv1alpha1.AddToScheme(s))
+			a := &agentv1alpha1.ManagedAgent{
+				ObjectMeta: metav1.ObjectMeta{Name: "sbx-probe-agent", Namespace: "default"},
+				Spec: agentv1alpha1.ManagedAgentSpec{
+					Image:   "mock-runtime:dev",
+					Model:   agentv1alpha1.ModelSpec{Endpoint: "http://llm:8000/v1", Name: "m"},
+					Sandbox: &agentv1alpha1.SandboxSpec{TemplateRef: corev1.LocalObjectReference{Name: "tmpl"}},
+				},
+			}
+			task := newTask("sbx-probe-task", "sbx-probe-agent")
+			c := fake.NewClientBuilder().WithScheme(s).WithObjects(a, task).Build()
+
+			_, _, err := EnsureSandbox(context.Background(), c, tc.Mapper, task, a)
+			require.Error(t, err)
+			if tc.WantSentinel {
+				require.ErrorIs(t, err, ErrSandboxCRDNotInstalled, "NoMatch must map to the terminal sentinel")
+			} else {
+				require.NotErrorIs(t, err, ErrSandboxCRDNotInstalled, "transient discovery error must not be terminal")
+				require.False(t, meta.IsNoMatchError(err))
+			}
+		})
 	}
-	task := newTask("sbx-probe-task", "sbx-probe-agent")
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(a, task).Build()
-
-	_, _, err := EnsureSandbox(context.Background(), c, meta.NewDefaultRESTMapper(nil), task, a)
-	require.ErrorIs(t, err, ErrSandboxCRDNotInstalled, "NoMatch must map to the terminal sentinel")
-
-	_, _, err = EnsureSandbox(context.Background(), c, transientErrMapper{}, task, a)
-	require.Error(t, err)
-	require.NotErrorIs(t, err, ErrSandboxCRDNotInstalled, "transient discovery error must not be terminal")
-	require.False(t, meta.IsNoMatchError(err))
 }
 
-// A missing Sandbox CRD (NoMatch probe) must fail the task terminally with
-// the SandboxFailed condition. Unit-level: an empty RESTMapper stands in for
-// the absent CRDs, so no envtest is needed.
-func TestSandboxCRDMissingFailsTask(t *testing.T) {
-	s := runtime.NewScheme()
-	require.NoError(t, agentv1alpha1.AddToScheme(s))
-	a := &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: "sbx-nocrd-agent", Namespace: "default"},
-		Spec: agentv1alpha1.ManagedAgentSpec{
-			Image:   "mock-runtime:dev",
-			Model:   agentv1alpha1.ModelSpec{Endpoint: "http://llm:8000/v1", Name: "m"},
-			Sandbox: &agentv1alpha1.SandboxSpec{TemplateRef: corev1.LocalObjectReference{Name: "tmpl"}},
+// TestSandboxProvisioningErrorHandling verifies the task-level outcome of a
+// failing sandbox path: a missing Sandbox CRD (NoMatch probe) fails the task
+// terminally with the SandboxFailed condition, while transient discovery or
+// API errors keep the task Pending with a SandboxFailed condition and a retry
+// requeue, matching the agent-side backoff behavior. Unit-level: fake
+// RESTMapper/interceptor stand in for the absent CRDs and API errors, so no
+// envtest is needed.
+func TestSandboxProvisioningErrorHandling(t *testing.T) {
+	for _, tc := range []struct {
+		Scenario    string
+		Mapper      meta.RESTMapper
+		FlakyGet    bool          // interceptor fails every sandbox (unstructured) Get
+		WantRequeue time.Duration // 0 skips the requeue assertion
+		WantFailed  bool
+	}{
+		{
+			Scenario:   "missing Sandbox CRD fails the task terminally",
+			Mapper:     meta.NewDefaultRESTMapper(nil),
+			WantFailed: true,
 		},
-	}
-	a.Status.Phase = agentv1alpha1.PhaseReady
-	task := newTask("sbx-nocrd-task", "sbx-nocrd-agent")
-	task.CreationTimestamp = metav1.Now()
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(a, task).WithStatusSubresource(a, task).Build()
-	r := &AgentTaskReconciler{Client: c, Scheme: s, RESTMapper: meta.NewDefaultRESTMapper(nil)}
-	nn := types.NamespacedName{Name: task.Name, Namespace: task.Namespace}
-	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: nn})
-	require.NoError(t, err)
-	var got agentv1alpha1.AgentTask
-	require.NoError(t, c.Get(context.Background(), nn, &got))
-	require.Equal(t, agentv1alpha1.TaskPhaseFailed, got.Status.Phase)
-	require.True(t, hasCondition(&got, agentv1alpha1.ConditionSandboxFailed))
-}
-
-// A transient RESTMapper discovery error during the CRD probe must keep the
-// task Pending with a SandboxFailed condition and a retry requeue, matching
-// the agent-side backoff behavior.
-func TestSandboxDiscoveryTransientErrorRetries(t *testing.T) {
-	s := runtime.NewScheme()
-	require.NoError(t, agentv1alpha1.AddToScheme(s))
-	a := &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: "sbx-disc-agent", Namespace: "default"},
-		Spec: agentv1alpha1.ManagedAgentSpec{
-			Image:   "mock-runtime:dev",
-			Model:   agentv1alpha1.ModelSpec{Endpoint: "http://llm:8000/v1", Name: "m"},
-			Sandbox: &agentv1alpha1.SandboxSpec{TemplateRef: corev1.LocalObjectReference{Name: "tmpl"}},
+		{
+			Scenario:    "transient discovery error keeps the task retrying",
+			Mapper:      transientErrMapper{},
+			WantRequeue: notReadyRequeue,
 		},
+		{
+			Scenario:    "transient API error keeps the task retrying",
+			Mapper:      sandboxMapper(),
+			FlakyGet:    true,
+			WantRequeue: notReadyRequeue,
+		},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			s := runtime.NewScheme()
+			require.NoError(t, agentv1alpha1.AddToScheme(s))
+			a := &agentv1alpha1.ManagedAgent{
+				ObjectMeta: metav1.ObjectMeta{Name: "sbx-unit-agent", Namespace: "default"},
+				Spec: agentv1alpha1.ManagedAgentSpec{
+					Image:   "mock-runtime:dev",
+					Model:   agentv1alpha1.ModelSpec{Endpoint: "http://llm:8000/v1", Name: "m"},
+					Sandbox: &agentv1alpha1.SandboxSpec{TemplateRef: corev1.LocalObjectReference{Name: "tmpl"}},
+				},
+			}
+			a.Status.Phase = agentv1alpha1.PhaseReady
+			task := newTask("sbx-unit-task", "sbx-unit-agent")
+			task.CreationTimestamp = metav1.Now()
+			c := fake.NewClientBuilder().WithScheme(s).WithObjects(a, task).WithStatusSubresource(a, task).Build()
+			var cl client.Client = c
+			if tc.FlakyGet {
+				cl = interceptor.NewClient(c, interceptor.Funcs{
+					Get: func(ctx context.Context, inner client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*unstructured.Unstructured); ok {
+							return apierrors.NewInternalError(errors.New("etcdserver: request timed out"))
+						}
+						return inner.Get(ctx, key, obj, opts...)
+					},
+				})
+			}
+			r := &AgentTaskReconciler{Client: cl, Scheme: s, RESTMapper: tc.Mapper}
+			nn := types.NamespacedName{Name: task.Name, Namespace: task.Namespace}
+			res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: nn})
+			require.NoError(t, err)
+			if tc.WantRequeue != 0 {
+				require.Equal(t, tc.WantRequeue, res.RequeueAfter)
+			}
+			var got agentv1alpha1.AgentTask
+			require.NoError(t, c.Get(context.Background(), nn, &got))
+			if tc.WantFailed {
+				require.Equal(t, agentv1alpha1.TaskPhaseFailed, got.Status.Phase)
+			} else {
+				require.NotEqual(t, agentv1alpha1.TaskPhaseFailed, got.Status.Phase)
+			}
+			require.True(t, hasCondition(&got, agentv1alpha1.ConditionSandboxFailed))
+		})
 	}
-	a.Status.Phase = agentv1alpha1.PhaseReady
-	task := newTask("sbx-disc-task", "sbx-disc-agent")
-	task.CreationTimestamp = metav1.Now()
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(a, task).WithStatusSubresource(a, task).Build()
-	r := &AgentTaskReconciler{Client: c, Scheme: s, RESTMapper: transientErrMapper{}}
-	nn := types.NamespacedName{Name: task.Name, Namespace: task.Namespace}
-	res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: nn})
-	require.NoError(t, err)
-	require.Equal(t, notReadyRequeue, res.RequeueAfter)
-	var got agentv1alpha1.AgentTask
-	require.NoError(t, c.Get(context.Background(), nn, &got))
-	require.NotEqual(t, agentv1alpha1.TaskPhaseFailed, got.Status.Phase)
-	require.True(t, hasCondition(&got, agentv1alpha1.ConditionSandboxFailed))
 }
 
 // The dispatch gate must hold the task Pending while the sandbox provisions,
@@ -376,45 +416,6 @@ func TestSandboxCreateFailureFailsTask(t *testing.T) {
 	var done agentv1alpha1.AgentTask
 	require.NoError(t, k8sClient.Get(ctx, types.NamespacedName{Name: "sbx-bad-task", Namespace: "default"}, &done))
 	require.True(t, hasCondition(&done, agentv1alpha1.ConditionSandboxFailed))
-}
-
-// Transient API errors during sandbox provisioning must keep the task
-// Pending with a SandboxFailed condition and a retry requeue, not fail it.
-// Unit-level: an interceptor injects the API error, so no envtest is needed.
-func TestSandboxTransientErrorRetries(t *testing.T) {
-	s := runtime.NewScheme()
-	require.NoError(t, agentv1alpha1.AddToScheme(s))
-	a := &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: "sbx-transient-agent", Namespace: "default"},
-		Spec: agentv1alpha1.ManagedAgentSpec{
-			Image:   "mock-runtime:dev",
-			Model:   agentv1alpha1.ModelSpec{Endpoint: "http://llm:8000/v1", Name: "m"},
-			Sandbox: &agentv1alpha1.SandboxSpec{TemplateRef: corev1.LocalObjectReference{Name: "tmpl"}},
-		},
-	}
-	a.Status.Phase = agentv1alpha1.PhaseReady
-	task := newTask("sbx-transient-task", "sbx-transient-agent")
-	task.CreationTimestamp = metav1.Now()
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(a, task).WithStatusSubresource(a, task).Build()
-	mapper := meta.NewDefaultRESTMapper(nil)
-	mapper.Add(SandboxGVK, meta.RESTScopeNamespace)
-	flaky := interceptor.NewClient(c, interceptor.Funcs{
-		Get: func(ctx context.Context, inner client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if _, ok := obj.(*unstructured.Unstructured); ok {
-				return apierrors.NewInternalError(errors.New("etcdserver: request timed out"))
-			}
-			return inner.Get(ctx, key, obj, opts...)
-		},
-	})
-	r := &AgentTaskReconciler{Client: flaky, Scheme: s, RESTMapper: mapper}
-	nn := types.NamespacedName{Name: task.Name, Namespace: task.Namespace}
-	res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: nn})
-	require.NoError(t, err)
-	require.Equal(t, notReadyRequeue, res.RequeueAfter)
-	var got agentv1alpha1.AgentTask
-	require.NoError(t, c.Get(context.Background(), nn, &got))
-	require.NotEqual(t, agentv1alpha1.TaskPhaseFailed, got.Status.Phase)
-	require.True(t, hasCondition(&got, agentv1alpha1.ConditionSandboxFailed))
 }
 
 // A Pending task waiting on a sandbox that never becomes Ready must still

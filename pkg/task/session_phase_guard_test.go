@@ -58,74 +58,107 @@ func pollRebindFixture(t *testing.T, prefix string, sess *agentv1alpha1.AgentSes
 	return &AgentTaskReconciler{Client: c, Scheme: sch, Dispatcher: d}, c, task
 }
 
-func TestPollRebindKeepsEventModePhase(t *testing.T) {
-	sess := hardeningSession("prb-sess", agentv1alpha1.SessionPhaseRunning)
-	// BoundPod intentionally empty: dispatch's session update "conflicted".
-	r, c, task := pollRebindFixture(t, "prb", sess)
-	_, err := r.poll(context.Background(), task, sess)
-	require.NoError(t, err)
-	var live agentv1alpha1.AgentSession
-	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: sess.Name, Namespace: "default"}, &live))
-	require.Equal(t, "prb-0", live.Status.BoundPod, "re-bind must still write the binding")
-	require.NotNil(t, live.Status.LastActiveTime, "re-bind must still refresh activity")
-	require.Equal(t, agentv1alpha1.SessionPhaseRunning, live.Status.Phase,
-		"poll re-bind must not write Active on an event-mode session")
-}
-
-func TestPollRebindLegacySessionGoesActive(t *testing.T) {
-	sess := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "prbl-sess", Namespace: "default"},
+// legacyGuardSession is a non-event-mode session in the given phase.
+func legacyGuardSession(name, phase string) *agentv1alpha1.AgentSession {
+	return &agentv1alpha1.AgentSession{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
 		Spec: agentv1alpha1.AgentSessionSpec{
-			AgentRef: corev1.LocalObjectReference{Name: "prbl-agent"},
+			AgentRef: corev1.LocalObjectReference{Name: name + "-agent"},
 		},
-		Status: agentv1alpha1.AgentSessionStatus{Phase: agentv1alpha1.SessionPhaseIdle},
+		Status: agentv1alpha1.AgentSessionStatus{Phase: phase},
 	}
-	r, c, task := pollRebindFixture(t, "prbl", sess)
-	_, err := r.poll(context.Background(), task, sess)
-	require.NoError(t, err)
-	var live agentv1alpha1.AgentSession
-	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: sess.Name, Namespace: "default"}, &live))
-	require.Equal(t, agentv1alpha1.SessionPhaseActive, live.Status.Phase,
-		"legacy sessions keep the Active/Idle semantics on re-bind")
 }
 
-func TestTouchSessionKeepsEventModePhase(t *testing.T) {
-	for _, phase := range []string{
-		agentv1alpha1.SessionPhaseRunning,
-		agentv1alpha1.SessionPhasePaused,
-		agentv1alpha1.SessionPhaseResuming,
+// TestPollRebindPhaseGuard verifies that the poll re-bind path writes the
+// binding/activity fields but never Phase=Active on an event-mode session,
+// while legacy sessions keep the Active/Idle semantics.
+func TestPollRebindPhaseGuard(t *testing.T) {
+	for _, tc := range []struct {
+		Scenario     string
+		Session      *agentv1alpha1.AgentSession
+		WantPhase    string
+		WantBoundPod string // "" skips the binding assertion
+		WantActivity bool
+	}{
+		{
+			Scenario: "event-mode session keeps its controller-owned phase",
+			// BoundPod intentionally empty: dispatch's session update "conflicted".
+			Session:      hardeningSession("prb-sess", agentv1alpha1.SessionPhaseRunning),
+			WantPhase:    agentv1alpha1.SessionPhaseRunning,
+			WantBoundPod: "prb-0",
+			WantActivity: true,
+		},
+		{
+			Scenario:  "legacy session goes Active on re-bind",
+			Session:   legacyGuardSession("prb-sess", agentv1alpha1.SessionPhaseIdle),
+			WantPhase: agentv1alpha1.SessionPhaseActive,
+		},
 	} {
-		t.Run(phase, func(t *testing.T) {
-			sess := hardeningSession("tch-sess", phase)
-			sch := hardeningScheme(t)
-			c := fake.NewClientBuilder().WithScheme(sch).
-				WithObjects(sess).WithStatusSubresource(sess).Build()
-			r := &AgentTaskReconciler{Client: c, Scheme: sch}
-			r.touchSession(context.Background(), sess)
+		t.Run(tc.Scenario, func(t *testing.T) {
+			r, c, task := pollRebindFixture(t, "prb", tc.Session)
+			_, err := r.poll(context.Background(), task, tc.Session)
+			require.NoError(t, err)
 			var live agentv1alpha1.AgentSession
-			require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: sess.Name, Namespace: "default"}, &live))
-			require.NotNil(t, live.Status.LastActiveTime, "touchSession must refresh activity")
-			require.Equal(t, phase, live.Status.Phase,
-				"touchSession must not write Active on an event-mode session")
+			require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: tc.Session.Name, Namespace: "default"}, &live))
+			if tc.WantBoundPod != "" {
+				require.Equal(t, tc.WantBoundPod, live.Status.BoundPod, "re-bind must still write the binding")
+			}
+			if tc.WantActivity {
+				require.NotNil(t, live.Status.LastActiveTime, "re-bind must still refresh activity")
+			}
+			require.Equal(t, tc.WantPhase, live.Status.Phase,
+				"poll re-bind must not write Active on an event-mode session; legacy sessions keep Active/Idle")
 		})
 	}
 }
 
-func TestTouchSessionLegacySessionGoesActive(t *testing.T) {
-	sess := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "tchl-sess", Namespace: "default"},
-		Spec: agentv1alpha1.AgentSessionSpec{
-			AgentRef: corev1.LocalObjectReference{Name: "tchl-agent"},
+// TestTouchSessionPhaseGuard verifies that touchSession refreshes activity
+// without writing Phase=Active on an event-mode session, while legacy
+// sessions keep the Active/Idle semantics.
+func TestTouchSessionPhaseGuard(t *testing.T) {
+	for _, tc := range []struct {
+		Scenario     string
+		Session      *agentv1alpha1.AgentSession
+		WantPhase    string
+		WantActivity bool
+	}{
+		{
+			Scenario:     "Running kept",
+			Session:      hardeningSession("tch-sess", agentv1alpha1.SessionPhaseRunning),
+			WantPhase:    agentv1alpha1.SessionPhaseRunning,
+			WantActivity: true,
 		},
-		Status: agentv1alpha1.AgentSessionStatus{Phase: agentv1alpha1.SessionPhaseIdle},
+		{
+			Scenario:     "Paused kept",
+			Session:      hardeningSession("tch-sess", agentv1alpha1.SessionPhasePaused),
+			WantPhase:    agentv1alpha1.SessionPhasePaused,
+			WantActivity: true,
+		},
+		{
+			Scenario:     "Resuming kept",
+			Session:      hardeningSession("tch-sess", agentv1alpha1.SessionPhaseResuming),
+			WantPhase:    agentv1alpha1.SessionPhaseResuming,
+			WantActivity: true,
+		},
+		{
+			Scenario:  "legacy session goes Active on touch",
+			Session:   legacyGuardSession("tch-sess", agentv1alpha1.SessionPhaseIdle),
+			WantPhase: agentv1alpha1.SessionPhaseActive,
+		},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			sch := hardeningScheme(t)
+			c := fake.NewClientBuilder().WithScheme(sch).
+				WithObjects(tc.Session).WithStatusSubresource(tc.Session).Build()
+			r := &AgentTaskReconciler{Client: c, Scheme: sch}
+			r.touchSession(context.Background(), tc.Session)
+			var live agentv1alpha1.AgentSession
+			require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: tc.Session.Name, Namespace: "default"}, &live))
+			if tc.WantActivity {
+				require.NotNil(t, live.Status.LastActiveTime, "touchSession must refresh activity")
+			}
+			require.Equal(t, tc.WantPhase, live.Status.Phase,
+				"touchSession must not write Active on an event-mode session; legacy sessions keep Active/Idle")
+		})
 	}
-	sch := hardeningScheme(t)
-	c := fake.NewClientBuilder().WithScheme(sch).
-		WithObjects(sess).WithStatusSubresource(sess).Build()
-	r := &AgentTaskReconciler{Client: c, Scheme: sch}
-	r.touchSession(context.Background(), sess)
-	var live agentv1alpha1.AgentSession
-	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: sess.Name, Namespace: "default"}, &live))
-	require.Equal(t, agentv1alpha1.SessionPhaseActive, live.Status.Phase,
-		"legacy sessions keep the Active/Idle semantics on touch")
 }
