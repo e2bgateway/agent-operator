@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 )
 
 // DefaultMaxPayloadBytes is the inline payload size limit used when
@@ -34,8 +35,10 @@ type payloadRef struct {
 // LimitingStore wraps an EventStore: before Append/AppendIfAbsent it redacts
 // the payload (setting Redaction.Applied when anything changed) and offloads
 // payloads larger than maxPayloadBytes to an ObjectStore under the key
-// "<sessionID>/<eventID>", replacing the stored payload with
-// {"$ref":"<key>","size":<n>}. All other methods delegate unchanged.
+// "<url.PathEscape(sessionID)>/<url.PathEscape(eventID)>", replacing the
+// stored payload with {"$ref":"<key>","size":<n>}. Each segment is escaped so
+// composed namespace/sessionID keys and IDs containing "/" cannot alias
+// another session/event's object. All other methods delegate unchanged.
 type LimitingStore struct {
 	inner           EventStore
 	objects         ObjectStore
@@ -53,13 +56,20 @@ func NewLimitingStore(inner EventStore, objects ObjectStore, maxPayloadBytes int
 	return &LimitingStore{inner: inner, objects: objects, maxPayloadBytes: maxPayloadBytes}
 }
 
-// Append implements EventStore.
+// Append implements EventStore. A non-empty IdempotencyKey makes the append
+// idempotent; a hit with a generated EventID orphans the freshly offloaded
+// object, which is deleted best-effort (same cleanup as AppendIfAbsent).
 func (s *LimitingStore) Append(ctx context.Context, sessionID string, event Event) (string, error) {
-	processed, _, err := s.process(ctx, sessionID, event)
+	processed, offloadKey, err := s.process(ctx, sessionID, event)
 	if err != nil {
 		return "", err
 	}
-	return s.inner.Append(ctx, sessionID, processed)
+	id, err := s.inner.Append(ctx, sessionID, processed)
+	if err != nil {
+		return "", err
+	}
+	s.deleteOrphanedOffload(ctx, id, processed.EventID, offloadKey)
+	return id, nil
 }
 
 // AppendIfAbsent implements EventStore. Idempotency is decided by the inner
@@ -77,11 +87,22 @@ func (s *LimitingStore) AppendIfAbsent(ctx context.Context, sessionID, idempoten
 	if err != nil {
 		return "", err
 	}
-	if offloadKey != "" && id != processed.EventID {
-		// Idempotency hit with a generated ID: drop the orphaned object.
+	s.deleteOrphanedOffload(ctx, id, processed.EventID, offloadKey)
+	return id, nil
+}
+
+// deleteOrphanedOffload drops a freshly written object when the append turned
+// out to be an idempotency hit on a different event (e.g. a size-boundary
+// retry whose oversized payload offloads before the hit is known). The offload
+// key is a pure function of (sessionID, EventID), so a returned ID different
+// from the processed one means the stored event references a different key or
+// is inline, and this pass's object is an orphan. The original referenced
+// object is never touched. Best-effort: a failed Delete leaves an orphan, not
+// a broken reference.
+func (s *LimitingStore) deleteOrphanedOffload(ctx context.Context, storedID, processedID, offloadKey string) {
+	if offloadKey != "" && storedID != processedID {
 		_ = s.objects.Delete(ctx, offloadKey)
 	}
-	return id, nil
 }
 
 // Read implements EventStore.
@@ -143,7 +164,9 @@ func (s *LimitingStore) process(ctx context.Context, sessionID string, event Eve
 			return Event{}, "", fmt.Errorf("pre-check event %q for offload: %w", event.EventID, err)
 		}
 	}
-	key := sessionID + "/" + event.EventID
+	// Escape each segment so "/" inside a composed namespace/sessionID or a
+	// caller-set EventID cannot alias another session/event's object path.
+	key := url.PathEscape(sessionID) + "/" + url.PathEscape(event.EventID)
 	size := len(event.Payload)
 	if err := s.objects.Put(ctx, key, event.Payload); err != nil {
 		return Event{}, "", fmt.Errorf("offload payload for session %q: %w", sessionID, err)

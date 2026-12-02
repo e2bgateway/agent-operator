@@ -55,7 +55,9 @@ func NewFilesystemObjectStore(rootDir string) *FilesystemObjectStore {
 	return &FilesystemObjectStore{rootDir: rootDir}
 }
 
-// Put implements ObjectStore.
+// Put implements ObjectStore. The write is atomic: data goes to a temp file
+// in the destination directory and is renamed into place, so concurrent
+// readers see either the old or the new complete object, never a torn one.
 func (s *FilesystemObjectStore) Put(ctx context.Context, key string, data []byte) error {
 	path, err := s.path(key)
 	if err != nil {
@@ -64,10 +66,26 @@ func (s *FilesystemObjectStore) Put(ctx context.Context, key string, data []byte
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("put object %q: %w", key, err)
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return fmt.Errorf("put object %q: %w", key, err)
 	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	// Same directory so the rename stays within one filesystem.
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return fmt.Errorf("put object %q: %w", key, err)
+	}
+	tmpPath := tmp.Name()
+	defer func() { _ = os.Remove(tmpPath) }() // no-op once renamed
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("put object %q: %w", key, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("put object %q: %w", key, err)
+	}
+	// os.CreateTemp creates with 0600, matching the previous WriteFile mode.
+	if err := os.Rename(tmpPath, path); err != nil {
 		return fmt.Errorf("put object %q: %w", key, err)
 	}
 	return nil

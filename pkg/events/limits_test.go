@@ -18,7 +18,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -396,4 +398,226 @@ func TestLimitingStoreDelegatesOtherMethods(t *testing.T) {
 
 	cancel()
 	requireClosed(t, ch)
+}
+
+// appendersFor adapts Append/AppendIfAbsent to a common signature so the
+// orphan-cleanup regressions run against both entry points of the same store.
+func appendersFor(s *LimitingStore) map[string]func(ctx context.Context, sessionID, key string, ev Event) (string, error) {
+	return map[string]func(ctx context.Context, sessionID, key string, ev Event) (string, error){
+		"Append": func(ctx context.Context, sessionID, key string, ev Event) (string, error) {
+			ev.IdempotencyKey = key
+			return s.Append(ctx, sessionID, ev)
+		},
+		"AppendIfAbsent": s.AppendIfAbsent,
+	}
+}
+
+// Regression (G1-a): plain Append with a non-empty IdempotencyKey is idempotent,
+// so a hit with a generated EventID must clean up the freshly offloaded orphan
+// exactly like AppendIfAbsent does.
+func TestLimitingStoreAppendHitCleansOrphan(t *testing.T) {
+	objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
+	s := NewLimitingStore(NewMemoryStore(), objects, 64)
+	ctx := context.Background()
+
+	ev := Event{IdempotencyKey: "k", Type: TypeToolCallResult, Payload: largePayload()}
+	id1, err := s.Append(ctx, "s1", ev)
+	require.NoError(t, err)
+	id2, err := s.Append(ctx, "s1", ev)
+	require.NoError(t, err)
+	assert.Equal(t, id1, id2)
+
+	require.Len(t, objects.puts, 2)
+	require.Len(t, objects.deletes, 1, "the orphaned second object must be deleted")
+	assert.Equal(t, objects.puts[1], objects.deletes[0])
+	assert.NotEqual(t, "s1/"+id1, objects.deletes[0], "the referenced object must survive")
+
+	_, err = objects.Get(ctx, objects.deletes[0])
+	require.ErrorIs(t, err, os.ErrNotExist)
+	raw, err := objects.Get(ctx, "s1/"+id1)
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), strings.Repeat("x", 100))
+
+	got, err := s.Read(ctx, "s1", 0, 0)
+	require.NoError(t, err)
+	assert.Len(t, got, 1)
+}
+
+// Regression (G1-b): size-boundary retry. The original append stored a small
+// inline payload; the retry with the same idempotency key carries an oversized
+// payload, so this pass Puts a fresh object before the inner store reports the
+// hit. The fresh orphan must be deleted and the original inline event (which
+// references no object) must stay untouched. Also covers an offloaded original
+// retried with a different oversized payload: the original object survives.
+func TestLimitingStoreSizeBoundaryRetryCleansOrphan(t *testing.T) {
+	ctx := context.Background()
+	for _, name := range []string{"Append", "AppendIfAbsent"} {
+		t.Run(name+"/inline original, oversized retry", func(t *testing.T) {
+			objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
+			s := NewLimitingStore(NewMemoryStore(), objects, 64)
+			appendKey := appendersFor(s)[name]
+
+			small := Event{Type: TypeUserMessage, Payload: json.RawMessage(`{"text":"hello"}`)}
+			id1, err := appendKey(ctx, "s1", "k", small)
+			require.NoError(t, err)
+			require.Empty(t, objects.puts, "small payloads are not offloaded")
+
+			id2, err := appendKey(ctx, "s1", "k", Event{Type: TypeToolCallResult, Payload: largePayload()})
+			require.NoError(t, err)
+			assert.Equal(t, id1, id2)
+
+			require.Len(t, objects.puts, 1, "the oversized retry offloads before the hit is known")
+			require.Len(t, objects.deletes, 1, "the fresh orphan must be deleted on the hit")
+			assert.Equal(t, objects.puts[0], objects.deletes[0])
+			_, err = objects.Get(ctx, objects.puts[0])
+			require.ErrorIs(t, err, os.ErrNotExist)
+
+			got, err := s.Read(ctx, "s1", 0, 0)
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			assert.JSONEq(t, `{"text":"hello"}`, string(got[0].Payload), "original inline event must be preserved")
+		})
+
+		t.Run(name+"/offloaded original, different oversized retry", func(t *testing.T) {
+			objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
+			s := NewLimitingStore(NewMemoryStore(), objects, 64)
+			appendKey := appendersFor(s)[name]
+
+			id1, err := appendKey(ctx, "s1", "k", Event{Type: TypeToolCallResult, Payload: largePayload()})
+			require.NoError(t, err)
+
+			p2 := json.RawMessage(`{"token":"anothersecret","data":"` + strings.Repeat("z", 120) + `"}`)
+			id2, err := appendKey(ctx, "s1", "k", Event{Type: TypeToolCallResult, Payload: p2})
+			require.NoError(t, err)
+			assert.Equal(t, id1, id2)
+
+			require.Len(t, objects.puts, 2)
+			require.Len(t, objects.deletes, 1)
+			assert.Equal(t, objects.puts[1], objects.deletes[0], "only the fresh orphan is deleted")
+			assert.NotEqual(t, "s1/"+id1, objects.deletes[0])
+
+			raw, err := objects.Get(ctx, "s1/"+id1)
+			require.NoError(t, err)
+			assert.Contains(t, string(raw), strings.Repeat("x", 100), "original referenced object must survive")
+			assert.NotContains(t, string(raw), strings.Repeat("z", 120))
+
+			got, err := s.Read(ctx, "s1", 0, 0)
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			var ref testPayloadRef
+			require.NoError(t, json.Unmarshal(got[0].Payload, &ref))
+			assert.Equal(t, "s1/"+id1, ref.Ref)
+			assert.Len(t, raw, ref.Size, "stored stub must still describe the original object")
+		})
+	}
+}
+
+// Regression (G1-c): offload keys escape each path segment, so composed
+// namespace/sessionID keys and caller-set EventIDs containing "/" cannot alias
+// another session/event's object. Before escaping, ("ns/a", "b") and
+// ("ns", "a/b") both produced the key "ns/a/b".
+func TestLimitingStoreOffloadKeyEscapesSegments(t *testing.T) {
+	objects := NewFilesystemObjectStore(t.TempDir())
+	s := NewLimitingStore(NewMemoryStore(), objects, 64)
+	ctx := context.Background()
+
+	p1 := json.RawMessage(`{"token":"secret1","data":"` + strings.Repeat("x", 100) + `"}`)
+	p2 := json.RawMessage(`{"token":"secret2","data":"` + strings.Repeat("z", 100) + `"}`)
+
+	id1, err := s.Append(ctx, "ns/a", Event{EventID: "b", Type: TypeToolCallResult, Payload: p1})
+	require.NoError(t, err)
+	id2, err := s.Append(ctx, "ns", Event{EventID: "a/b", Type: TypeToolCallResult, Payload: p2})
+	require.NoError(t, err)
+	require.Equal(t, "b", id1)
+	require.Equal(t, "a/b", id2)
+
+	ev1, err := s.Get(ctx, "ns/a", "b")
+	require.NoError(t, err)
+	ev2, err := s.Get(ctx, "ns", "a/b")
+	require.NoError(t, err)
+	var ref1, ref2 testPayloadRef
+	require.NoError(t, json.Unmarshal(ev1.Payload, &ref1))
+	require.NoError(t, json.Unmarshal(ev2.Payload, &ref2))
+
+	assert.Equal(t, url.PathEscape("ns/a")+"/b", ref1.Ref)
+	assert.Equal(t, "ns/"+url.PathEscape("a/b"), ref2.Ref)
+	assert.NotEqual(t, ref1.Ref, ref2.Ref, "distinct session/event combos must not alias")
+
+	raw1, err := objects.Get(ctx, ref1.Ref)
+	require.NoError(t, err)
+	raw2, err := objects.Get(ctx, ref2.Ref)
+	require.NoError(t, err)
+	assert.Contains(t, string(raw1), strings.Repeat("x", 100))
+	assert.NotContains(t, string(raw1), strings.Repeat("z", 100))
+	assert.Contains(t, string(raw2), strings.Repeat("z", 100))
+	assert.NotContains(t, string(raw2), strings.Repeat("x", 100))
+
+	// Composed namespace/sessionID keys escape the "/" too.
+	id3, err := s.Append(ctx, "default/sess-1", Event{Type: TypeToolCallResult, Payload: p1})
+	require.NoError(t, err)
+	ev3, err := s.Get(ctx, "default/sess-1", id3)
+	require.NoError(t, err)
+	var ref3 testPayloadRef
+	require.NoError(t, json.Unmarshal(ev3.Payload, &ref3))
+	assert.Equal(t, "default%2Fsess-1/"+id3, ref3.Ref)
+	raw3, err := objects.Get(ctx, ref3.Ref)
+	require.NoError(t, err)
+	assert.Contains(t, string(raw3), strings.Repeat("x", 100))
+}
+
+// Escaped segments must stay compatible with FilesystemObjectStore validation:
+// a literal ".." session is still rejected, while "a/../b" becomes a single
+// harmless segment that resolves inside the root.
+func TestLimitingStoreOffloadKeyValidationCompatible(t *testing.T) {
+	root := t.TempDir()
+	objects := NewFilesystemObjectStore(root)
+	s := NewLimitingStore(NewMemoryStore(), objects, 64)
+	ctx := context.Background()
+
+	_, err := s.Append(ctx, "..", Event{Type: TypeToolCallResult, Payload: largePayload()})
+	require.Error(t, err, "a literal .. segment must still be rejected")
+
+	id, err := s.Append(ctx, "a/../b", Event{Type: TypeToolCallResult, Payload: largePayload()})
+	require.NoError(t, err)
+	ev, err := s.Get(ctx, "a/../b", id)
+	require.NoError(t, err)
+	var ref testPayloadRef
+	require.NoError(t, json.Unmarshal(ev.Payload, &ref))
+	assert.Equal(t, "a%2F..%2Fb/"+id, ref.Ref)
+	raw, err := objects.Get(ctx, ref.Ref)
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), strings.Repeat("x", 100))
+	// The object lives in a single literal directory inside the root.
+	entries, err := os.ReadDir(root)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "a%2F..%2Fb", entries[0].Name())
+	assert.True(t, entries[0].IsDir())
+	_, err = os.Stat(filepath.Join(root, "a"))
+	require.ErrorIs(t, err, os.ErrNotExist, "no unescaped traversal directory may be created")
+}
+
+// Regression (G1-d): redaction re-marshal must not HTML-escape surviving <>&
+// bytes in the offloaded payload.
+func TestLimitingStoreOffloadPreservesHTMLChars(t *testing.T) {
+	objects := NewFilesystemObjectStore(t.TempDir())
+	s := NewLimitingStore(NewMemoryStore(), objects, 64)
+	ctx := context.Background()
+
+	payload := json.RawMessage(`{"token":"supersecretvalue","html":"<b>a & b</b>","data":"` + strings.Repeat("x", 100) + `"}`)
+	id, err := s.Append(ctx, "s1", Event{Type: TypeToolCallResult, Payload: payload})
+	require.NoError(t, err)
+
+	ev, err := s.Get(ctx, "s1", id)
+	require.NoError(t, err)
+	require.True(t, ev.Redaction.Applied)
+	var ref testPayloadRef
+	require.NoError(t, json.Unmarshal(ev.Payload, &ref))
+	raw, err := objects.Get(ctx, ref.Ref)
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), `<b>a & b</b>`, "surviving HTML characters must stay literal")
+	assert.NotContains(t, string(raw), "u003c", "no HTML escaping on re-marshal")
+	assert.NotContains(t, string(raw), "u003e")
+	assert.NotContains(t, string(raw), "u0026")
+	assert.NotContains(t, string(raw), "supersecretvalue")
 }

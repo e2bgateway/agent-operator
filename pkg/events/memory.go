@@ -39,8 +39,8 @@ type MemoryStore struct {
 type sessionState struct {
 	events       []Event
 	lastSequence int64
-	eventIDs     map[string]struct{} // stored EventIDs, for duplicate rejection
-	idempotency  map[string]string   // idempotencyKey -> EventID
+	eventIndex   map[string]int    // EventID -> index in events (duplicate rejection + O(1) Get)
+	idempotency  map[string]string // idempotencyKey -> EventID
 	checkpoint   *Checkpoint
 	subscribers  []chan Event
 }
@@ -102,15 +102,19 @@ func (s *MemoryStore) Read(ctx context.Context, sessionID string, afterSequence 
 	if st == nil {
 		return nil, nil
 	}
-	var out []Event
-	for _, ev := range st.events {
-		if ev.Sequence <= afterSequence {
-			continue
-		}
-		out = append(out, cloneEvent(ev))
-		if len(out) == limit {
-			break
-		}
+	// Sequences are dense from 1 (events[i].Sequence == i+1), so the events
+	// after afterSequence start exactly at index afterSequence.
+	start := max(afterSequence, 0)
+	if start >= int64(len(st.events)) {
+		return nil, nil
+	}
+	tail := st.events[start:]
+	if len(tail) > limit {
+		tail = tail[:limit]
+	}
+	out := make([]Event, len(tail))
+	for i, ev := range tail {
+		out[i] = cloneEvent(ev)
 	}
 	return out, nil
 }
@@ -122,10 +126,8 @@ func (s *MemoryStore) Get(ctx context.Context, sessionID, eventID string) (Event
 
 	st := s.sessions[sessionID]
 	if st != nil {
-		for _, ev := range st.events {
-			if ev.EventID == eventID {
-				return cloneEvent(ev), nil
-			}
+		if i, ok := st.eventIndex[eventID]; ok {
+			return cloneEvent(st.events[i]), nil
 		}
 	}
 	return Event{}, ErrEventNotFound
@@ -204,7 +206,7 @@ func (s *MemoryStore) sessionLocked(sessionID string) *sessionState {
 	st, ok := s.sessions[sessionID]
 	if !ok {
 		st = &sessionState{
-			eventIDs:    make(map[string]struct{}),
+			eventIndex:  make(map[string]int),
 			idempotency: make(map[string]string),
 		}
 		s.sessions[sessionID] = st
@@ -222,7 +224,7 @@ func (s *MemoryStore) appendLocked(sessionID string, event Event) (string, error
 		}
 		event.EventID = id
 	}
-	if _, dup := st.eventIDs[event.EventID]; dup {
+	if _, dup := st.eventIndex[event.EventID]; dup {
 		return "", fmt.Errorf("append event %q to session %q: %w", event.EventID, sessionID, ErrDuplicateEventID)
 	}
 	event.SessionID = sessionID
@@ -236,7 +238,7 @@ func (s *MemoryStore) appendLocked(sessionID string, event Event) (string, error
 	}
 	// Clone on write so callers cannot mutate stored data via their slice.
 	event.Payload = bytes.Clone(event.Payload)
-	st.eventIDs[event.EventID] = struct{}{}
+	st.eventIndex[event.EventID] = len(st.events)
 	st.events = append(st.events, event)
 	for _, ch := range st.subscribers {
 		deliverLocked(ch, event)

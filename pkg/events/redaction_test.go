@@ -153,3 +153,19 @@ func TestRedactPayloadSensitiveKeyWithObjectValue(t *testing.T) {
 	require.True(t, applied)
 	assert.JSONEq(t, `{"client_secret":"[REDACTED]","keep":"yes"}`, string(out))
 }
+
+// Regression (G1-d): re-marshaling after redaction must preserve surviving
+// <>& bytes literally (json.Encoder with SetEscapeHTML(false)), not turn them
+// into backslash-u HTML escapes.
+func TestRedactPayloadPreservesHTMLCharacters(t *testing.T) {
+	payload := json.RawMessage(`{"token":"secret","html":"<b>a & b</b>","cmp":"1 < 2 > 0"}`)
+
+	out, applied := RedactPayload(payload)
+	require.True(t, applied)
+	assert.Contains(t, string(out), `<b>a & b</b>`, "surviving HTML characters must stay literal")
+	assert.Contains(t, string(out), `1 < 2 > 0`)
+	assert.NotContains(t, string(out), "u003c", "no HTML escaping on re-marshal")
+	assert.NotContains(t, string(out), "u003e")
+	assert.NotContains(t, string(out), "u0026")
+	assert.JSONEq(t, `{"token":"[REDACTED]","html":"<b>a & b</b>","cmp":"1 < 2 > 0"}`, string(out))
+}

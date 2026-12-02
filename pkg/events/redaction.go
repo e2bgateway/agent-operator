@@ -55,12 +55,16 @@ func RedactPayload(payload json.RawMessage) (json.RawMessage, bool) {
 	if !applied {
 		return payload, false
 	}
-	out, err := json.Marshal(redacted)
-	if err != nil {
+	// Re-marshal without HTML escaping so surviving <>& bytes stay literal.
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(redacted); err != nil {
 		// Unreachable for values decoded from valid JSON; be conservative.
 		return payload, false
 	}
-	return out, true
+	// Encode appends exactly one trailing newline; strip it.
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), true
 }
 
 // redactValue walks a decoded JSON value, redacting in place, and reports
