@@ -48,7 +48,7 @@ const (
 	defaultBackoff  = int64(10)
 
 	// taskCleanupFinalizer holds a deleted AgentTask long enough to cancel
-	// its runtime task (spec §8.4).
+	// its runtime task.
 	taskCleanupFinalizer = "agent.managed.io/task-cleanup"
 
 	// sandboxWaitAnnotation records (RFC3339Nano) when the current attempt
@@ -66,7 +66,7 @@ type AgentTaskReconciler struct {
 	RESTMapper meta.RESTMapper
 	// Events is the session event store (production: events.HTTPStore against
 	// the operator-managed event-api data plane; tests: memory store). nil
-	// skips all event paths, preserving legacy behavior (enabled in P2-6).
+	// skips all event paths, preserving legacy behavior.
 	Events events.EventStore
 }
 
@@ -139,7 +139,7 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		sess = &s
 	}
 
-	// Session-mode tasks (P2-6) execute through the event store instead of
+	// Session-mode tasks execute through the event store instead of
 	// the runtime; with no store configured they fall back to legacy dispatch.
 	if r.sessionModeEnabled(&t) {
 		return r.reconcileSessionMode(ctx, &t, &a, sess)
@@ -176,8 +176,8 @@ func (r *AgentTaskReconciler) reconcileRunning(ctx context.Context, t *agentv1al
 	return r.poll(ctx, t, sess)
 }
 
-// finalize best-effort cancels the runtime task before releasing the object
-// (spec §8.4): deleting an AgentTask must not leave the runtime running it.
+// finalize best-effort cancels the runtime task before releasing the object:
+// deleting an AgentTask must not leave the runtime running it.
 func (r *AgentTaskReconciler) finalize(ctx context.Context, t *agentv1alpha1.AgentTask) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(t, taskCleanupFinalizer) {
 		return ctrl.Result{}, nil
@@ -209,7 +209,7 @@ func (r *AgentTaskReconciler) conditionRequeue(ctx context.Context, t *agentv1al
 
 func (r *AgentTaskReconciler) dispatch(ctx context.Context, t *agentv1alpha1.AgentTask, a *agentv1alpha1.ManagedAgent, sess *agentv1alpha1.AgentSession) (ctrl.Result, error) {
 	// Session gate: an event-mode session must be Running before work is
-	// dispatched into it (Paused/Starting/terminal sessions block; spec §6.2).
+	// dispatched into it (Paused/Starting/terminal sessions block).
 	// Exception (wake-on-task): an idle-paused session — phase Paused while
 	// desiredState is still Running — accepts dispatch; the binding write
 	// below refreshes LastActiveTime and the session controller resumes it.
@@ -232,24 +232,24 @@ func (r *AgentTaskReconciler) dispatch(ctx context.Context, t *agentv1alpha1.Age
 
 	// Sandbox gate: resolve the sandbox endpoint before selecting a runtime
 	// pod. A Running event-mode session's Ready sandbox is reused as-is
-	// (spec §6.2 reuseWithinSession); otherwise a per-task Sandbox is
+	// (reuseWithinSession); otherwise a per-task Sandbox is
 	// provisioned from the agent's template, overridden by the task's
 	// environmentRef. A nil RESTMapper (sandbox-unaware registrations)
 	// skips provisioning.
 	sandboxEndpoint := ""
-	// A removed environmentRef clears any stale EnvironmentNotReady
-	// (followup #7); the resolution and reuse branches clear it too.
+	// A removed environmentRef clears any stale EnvironmentNotReady;
+	// the resolution and reuse branches clear it too.
 	if t.Spec.EnvironmentRef == nil {
 		meta.RemoveStatusCondition(&t.Status.Conditions, agentv1alpha1.ConditionEnvironmentNotReady)
 	}
 	switch {
 	case sess != nil && sess.IsEventMode() && sess.Status.Sandbox != nil && sess.Status.Sandbox.Endpoint != "":
 		// Reuse the session-owned sandbox; no per-task sandbox is created.
-		// Clear any stale EnvironmentNotReady BEFORE the liveness gate (G4
-		// clear ordering): the reuse branch does not resolve an environment,
+		// Clear any stale EnvironmentNotReady BEFORE the liveness gate
+		// (clear ordering): the reuse branch does not resolve an environment,
 		// so the condition must not linger even when the gate refuses.
 		meta.RemoveStatusCondition(&t.Status.Conditions, agentv1alpha1.ConditionEnvironmentNotReady)
-		// Liveness gate (followup #6): status.sandbox.endpoint may be stale —
+		// Liveness gate: status.sandbox.endpoint may be stale —
 		// never submit to a dead endpoint. The sandbox must still exist and
 		// be Ready; absent CRDs (NoMatch) count as lost too.
 		sb := &unstructured.Unstructured{}
@@ -445,9 +445,9 @@ func (r *AgentTaskReconciler) poll(ctx context.Context, t *agentv1alpha1.AgentTa
 			return ctrl.Result{}, client.IgnoreNotFound(err)
 		}
 		r.doCallback(ctx, t)
-		// Usage aggregation (P2-5): an event-mode session accumulates the
+		// Usage aggregation: an event-mode session accumulates the
 		// token usage of its Succeeded tasks into status.usage (initialized
-		// on first use). Conflicts re-read and re-add (G4) so a racing
+		// on first use). Conflicts re-read and re-add so a racing
 		// session-controller write cannot lose the tokens; legacy sessions
 		// keep their Active/Idle semantics.
 		if sess != nil && sess.IsEventMode() && t.Status.Usage != nil {
@@ -563,7 +563,7 @@ func (r *AgentTaskReconciler) clearSandboxWait(ctx context.Context, t *agentv1al
 }
 
 // aggregateSessionUsage adds a Succeeded task's token usage into the
-// event-mode session's status.usage with bounded conflict retries (G4):
+// event-mode session's status.usage with bounded conflict retries:
 // each retry re-reads the live session and re-adds the task's tokens, so a
 // concurrent session-controller status write cannot drop the aggregation.
 // Activity is touched in the same write (wake-on-task). On persistent

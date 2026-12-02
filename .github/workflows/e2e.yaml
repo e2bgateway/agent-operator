@@ -33,7 +33,7 @@ jobs:
           kubectl -n default rollout status deployment/agent-toolserver --timeout=180s
           kubectl apply -f example/agenttool.yaml -f example/managedagent.yaml
           kubectl apply -f example/builtin-tools/
-          # M3 sandboxed-task tests need the agent-sandbox CRDs + controller
+          # Sandboxed-task tests need the agent-sandbox CRDs + controller
           # (mirrors hack/e2e.sh). Without a local AGENT_SANDBOX_SRC checkout
           # the script clones upstream at the pinned commit and builds the
           # controller image into kind.

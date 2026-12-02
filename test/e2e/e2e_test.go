@@ -96,7 +96,7 @@ func TestPodLossRecovery(t *testing.T) {
 	require.InDelta(t, float64(2), out.Previous.Round, 0)
 }
 
-// M2.5: builtin bash tool through the full chain.
+// Builtin bash tool through the full chain.
 func TestBuiltinToolExecution(t *testing.T) {
 	ctx := context.Background()
 	require.NoError(t, f.CreateAgent(ctx, "demo-tools", []string{"bash"}))
@@ -114,7 +114,7 @@ func TestBuiltinToolExecution(t *testing.T) {
 	require.Contains(t, out.ToolResult.Stdout, "hello-builtin")
 }
 
-// M2.5: file tools roundtrip on the shared workspace, one session.
+// File tools roundtrip on the shared workspace, one session.
 func TestFileToolsRoundtrip(t *testing.T) {
 	ctx := context.Background()
 	require.NoError(t, f.CreateAgent(ctx, "demo-files", []string{"write", "read", "edit", "glob"}))
@@ -145,7 +145,7 @@ func TestFileToolsRoundtrip(t *testing.T) {
 	require.Contains(t, string(done.Status.Output.Raw), "world")
 }
 
-// M3 demo 5: spec change creates revision 2; rollback annotation restores
+// Spec change creates revision 2; rollback annotation restores
 // revision 1 and the agent returns to Ready.
 func TestRevisionRollback(t *testing.T) {
 	ctx := context.Background()
@@ -159,14 +159,14 @@ func TestRevisionRollback(t *testing.T) {
 	require.NoError(t, f.WaitForAgentReady(ctx, "demo", 3*time.Minute))
 }
 
-// M3 demo 6: tokensPerDay budget already consumed by earlier successful tasks
+// TokensPerDay budget already consumed by earlier successful tasks
 // (each reports usage >= 1 token) denies a new task: it is not dispatched and
 // surfaces QuotaExceeded. hard 0 would mean unlimited, so the limit must be 1.
 func TestQuotaExceeded(t *testing.T) {
 	ctx := context.Background()
 	require.NoError(t, f.CreateQuota(ctx, f.Namespace, agentv1alpha1.QuotaList{TokensPerDay: 1}))
 	// Cleanup must run even if an assertion fails: a leftover tokensPerDay
-	// budget also denies agent creation in later tests (M3 admission gates).
+	// budget also denies agent creation in later tests (admission gates).
 	t.Cleanup(func() {
 		if err := f.DeleteQuota(context.Background(), f.Namespace); err != nil {
 			t.Errorf("cleanup DeleteQuota: %v", err)
@@ -181,7 +181,7 @@ func TestQuotaExceeded(t *testing.T) {
 	require.Contains(t, []string{"", agentv1alpha1.TaskPhasePending}, denied.Status.Phase)
 }
 
-// M3: sandboxed task — the operator provisions a per-task Sandbox from the
+// Sandboxed task — the operator provisions a per-task Sandbox from the
 // agent's SandboxTemplate and only dispatches once it is Ready.
 func TestSandboxedTask(t *testing.T) {
 	ctx := context.Background()

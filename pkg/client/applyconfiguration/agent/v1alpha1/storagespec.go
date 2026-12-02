@@ -29,7 +29,7 @@ type StorageSpecApplyConfiguration struct {
 	SessionSize *resource.Quantity `json:"sessionSize,omitempty"`
 	// storageClassName selects the StorageClass for the session PVC.
 	StorageClassName *string `json:"storageClassName,omitempty"`
-	// retainOnDelete is inert until M3: the session PVC currently always carries
+	// retainOnDelete is inert: the session PVC currently always carries
 	// a controller ownerReference and is garbage-collected with the agent.
 	RetainOnDelete *bool `json:"retainOnDelete,omitempty"`
 }

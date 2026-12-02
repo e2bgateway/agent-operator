@@ -25,7 +25,7 @@ import (
 	"time"
 )
 
-// Event type constants (spec §7.2 minimal set, plus session.expired).
+// Event type constants (minimal set, plus session.expired).
 const (
 	TypeSessionCreated     = "session.created"
 	TypeSessionStarted     = "session.started"
@@ -64,7 +64,7 @@ const (
 	VisibilityInternal = "internal"
 )
 
-// Event is a single entry in a session's event stream (spec §7.3).
+// Event is a single entry in a session's event stream.
 type Event struct {
 	EventID        string          `json:"eventId"`
 	SessionID      string          `json:"sessionId"`

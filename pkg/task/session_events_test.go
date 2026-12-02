@@ -136,7 +136,7 @@ func TestEventSessionLifecycleEvents(t *testing.T) {
 	require.Equal(t, "agent-operator", last.Producer)
 }
 
-// Review finding 1 (P2-4a): a session in a NON-default namespace must have
+// Review finding: a session in a NON-default namespace must have
 // its events stored under "<namespace>/sess_<uid>" — the controller composes
 // the stream key so the data plane isolates streams per Kubernetes namespace
 // instead of collapsing every operator stream into "default".
@@ -252,7 +252,7 @@ func TestEventSessionEventStoreFailureRecovery(t *testing.T) {
 	require.Positive(t, live.Status.EventSequence)
 }
 
-// G4 item 5 (recovery test split): the store heals but the spec is UNCHANGED
+// Recovery test split: the store heals but the spec is UNCHANGED
 // — the session must recover autonomously via the 30s failure requeue, with
 // no spec flip to force a reconcile. The heal+flip variant stays covered by
 // TestEventSessionEventStoreFailureRecovery above.
@@ -285,7 +285,7 @@ func TestEventSessionEventStoreRecoveryWithoutSpecChange(t *testing.T) {
 	require.Positive(t, live.Status.EventSequence)
 }
 
-// G4 round 1: a terminal (Cancelled) publish whose append failed must retry
+// A terminal (Cancelled) publish whose append failed must retry
 // the terminal event once the store heals — NO spec change. The publish's 30s
 // requeue lands in the terminal short-circuit, which retries the append with
 // the same idempotency key; the event lands exactly once and EventStoreReady

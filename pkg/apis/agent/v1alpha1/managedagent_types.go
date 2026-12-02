@@ -222,7 +222,7 @@ type StorageSpec struct {
 	// storageClassName selects the StorageClass for the session PVC.
 	// +optional
 	StorageClassName *string `json:"storageClassName,omitempty"`
-	// retainOnDelete is inert until M3: the session PVC currently always carries
+	// retainOnDelete is inert: the session PVC currently always carries
 	// a controller ownerReference and is garbage-collected with the agent.
 	// +optional
 	RetainOnDelete bool `json:"retainOnDelete,omitempty"`
@@ -245,7 +245,7 @@ type ManagedAgentSpec struct {
 	// tools lists the AgentTools exposed to this agent's runtime.
 	// +optional
 	Tools []ToolReference `json:"tools,omitempty"`
-	// sandbox optionally configures sandboxed execution (M3).
+	// sandbox optionally configures sandboxed execution.
 	// +optional
 	Sandbox *SandboxSpec `json:"sandbox,omitempty"`
 	// policyRef references an execution policy for tool invocations.

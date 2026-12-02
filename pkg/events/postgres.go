@@ -31,9 +31,9 @@ import (
 
 // postgresDDL is auto-applied by OpenPostgres (idempotent: IF NOT EXISTS for
 // tables/indexes, CREATE OR REPLACE + DROP IF EXISTS for the NOTIFY trigger).
-// agent_events_event_id is the structural TOCTOU guarantee from the P2-2
-// review: UNIQUE (session_id, event_id) makes it impossible for a rejected
-// duplicate Append to leave a committed event, even under concurrency.
+// agent_events_event_id is the structural TOCTOU guarantee from review:
+// UNIQUE (session_id, event_id) makes it impossible for a rejected duplicate
+// Append to leave a committed event, even under concurrency.
 // agent_events_notify_trg fires pg_notify('agent_events', session_id) on every
 // INSERT so Subscribe can wake on notifications instead of waiting for the
 // fallback poll tick.
@@ -82,7 +82,7 @@ const (
 	eventIDUniqueIndex = "agent_events_event_id"
 )
 
-// PostgresStore is a durable EventStore backed by PostgreSQL (spec §7).
+// PostgresStore is a durable EventStore backed by PostgreSQL.
 // It is safe for concurrent use: sequence assignment is serialized per
 // session with a transaction-scoped advisory lock, and uniqueness of
 // caller-set EventIDs and idempotency keys is enforced by unique indexes.

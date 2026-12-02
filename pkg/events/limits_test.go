@@ -260,7 +260,7 @@ func TestLimitingStoreAppendIfAbsentHitCleansOrphan(t *testing.T) {
 	assert.Len(t, got, 1)
 }
 
-// Regression (P2-2 review r1): a rejected duplicate Append must not overwrite
+// Regression: a rejected duplicate Append must not overwrite
 // the offloaded object of the original event.
 func TestLimitingStoreDuplicateAppendDoesNotOverwriteObject(t *testing.T) {
 	objects := NewFilesystemObjectStore(t.TempDir())
@@ -292,7 +292,7 @@ func TestLimitingStoreDuplicateAppendDoesNotOverwriteObject(t *testing.T) {
 	assert.Len(t, raw, ref.Size, "stored stub must still describe the original object")
 }
 
-// Regression (P2-2 review r1): AppendIfAbsent with a different idempotency key
+// Regression: AppendIfAbsent with a different idempotency key
 // but the same caller-set EventID must also leave the object untouched.
 func TestLimitingStoreAppendIfAbsentDuplicateIDDoesNotOverwriteObject(t *testing.T) {
 	objects := NewFilesystemObjectStore(t.TempDir())
@@ -412,7 +412,7 @@ func appendersFor(s *LimitingStore) map[string]func(ctx context.Context, session
 	}
 }
 
-// Regression (G1-a): plain Append with a non-empty IdempotencyKey is idempotent,
+// Regression: plain Append with a non-empty IdempotencyKey is idempotent,
 // so a hit with a generated EventID must clean up the freshly offloaded orphan
 // exactly like AppendIfAbsent does.
 func TestLimitingStoreAppendHitCleansOrphan(t *testing.T) {
@@ -443,7 +443,7 @@ func TestLimitingStoreAppendHitCleansOrphan(t *testing.T) {
 	assert.Len(t, got, 1)
 }
 
-// Regression (G1-b): size-boundary retry. The original append stored a small
+// Regression: size-boundary retry. The original append stored a small
 // inline payload; the retry with the same idempotency key carries an oversized
 // payload, so this pass Puts a fresh object before the inner store reports the
 // hit. The fresh orphan must be deleted and the original inline event (which
@@ -512,7 +512,7 @@ func TestLimitingStoreSizeBoundaryRetryCleansOrphan(t *testing.T) {
 	}
 }
 
-// Regression (G1-c): offload keys escape each path segment, so composed
+// Regression: offload keys escape each path segment, so composed
 // namespace/sessionID keys and caller-set EventIDs containing "/" cannot alias
 // another session/event's object. Before escaping, ("ns/a", "b") and
 // ("ns", "a/b") both produced the key "ns/a/b".
@@ -597,7 +597,7 @@ func TestLimitingStoreOffloadKeyValidationCompatible(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrNotExist, "no unescaped traversal directory may be created")
 }
 
-// Regression (G1-d): redaction re-marshal must not HTML-escape surviving <>&
+// Regression: redaction re-marshal must not HTML-escape surviving <>&
 // bytes in the offloaded payload.
 func TestLimitingStoreOffloadPreservesHTMLChars(t *testing.T) {
 	objects := NewFilesystemObjectStore(t.TempDir())
@@ -622,7 +622,7 @@ func TestLimitingStoreOffloadPreservesHTMLChars(t *testing.T) {
 	assert.NotContains(t, string(raw), "supersecretvalue")
 }
 
-// Regression (G3): checkpoint state must go through RedactPayload exactly like
+// Regression: checkpoint state must go through RedactPayload exactly like
 // event payloads; small state stays inline (no offload object).
 func TestLimitingStoreCheckpointRedaction(t *testing.T) {
 	objects := NewFilesystemObjectStore(t.TempDir())
@@ -643,7 +643,7 @@ func TestLimitingStoreCheckpointRedaction(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrNotExist, "small state must not be offloaded")
 }
 
-// Regression (G3): oversized checkpoint state is offloaded to the ObjectStore
+// Regression: oversized checkpoint state is offloaded to the ObjectStore
 // under "<escaped sessionID>/chk/<escaped checkpointID>" and replaced by the
 // {"$ref","size"} stub; GetCheckpoint returns the stored form as-is and the
 // object round-trips with redaction applied.
@@ -693,7 +693,7 @@ func TestLimitingStoreCheckpointOffload(t *testing.T) {
 	assert.JSONEq(t, `{"cursor":10}`, string(cp3.State))
 }
 
-// Regression (final review F2): a caller-set EventID "chk_X" and a
+// Regression: a caller-set EventID "chk_X" and a
 // CheckpointID "X" in the same session must not alias the same offload
 // object. Checkpoint keys live in a distinct "/chk/" path namespace
 // ("<escaped sessionID>/chk/<escaped checkpointID>"), never a prefix
@@ -750,7 +750,7 @@ func TestLimitingStoreCheckpointKeyDoesNotAliasEventID(t *testing.T) {
 	assert.Contains(t, string(cp2Raw), `"marker":"checkpoint"`, "later event append must not overwrite the checkpoint object")
 }
 
-// Regression (G3): non-JSON oversized state is offloaded as-is (no redaction),
+// Regression: non-JSON oversized state is offloaded as-is (no redaction),
 // mirroring the event payload path.
 func TestLimitingStoreCheckpointOffloadsNonJSONState(t *testing.T) {
 	objects := NewFilesystemObjectStore(t.TempDir())

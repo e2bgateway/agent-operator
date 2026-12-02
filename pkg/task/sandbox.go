@@ -58,7 +58,7 @@ func SandboxCRDAvailable(mapper meta.RESTMapper) (bool, error) {
 
 // sandboxReady reports whether the Sandbox's Ready condition is True. Shared
 // by provisioning (EnsureSandboxFromTemplate) and the dispatch reuse liveness
-// gate (followup #6) so both read readiness identically.
+// gate so both read readiness identically.
 func sandboxReady(sb *unstructured.Unstructured) bool {
 	conds, _, _ := unstructured.NestedSlice(sb.Object, "status", "conditions")
 	for _, cnd := range conds {

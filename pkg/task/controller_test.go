@@ -206,7 +206,7 @@ func TestTaskDeletionCancelsRuntime(t *testing.T) {
 	require.Contains(t, running.Finalizers, "agent.managed.io/task-cleanup")
 	require.NoError(t, k8sClient.Delete(ctx, &running))
 
-	// spec §8.4: deletion best-effort cancels the runtime task, then the
+	// Deletion best-effort cancels the runtime task, then the
 	// finalizer is released and the object goes away.
 	eventually(t, 20*time.Second, func() bool { return f.receivedDelete("task-del") })
 	eventually(t, 20*time.Second, func() bool {

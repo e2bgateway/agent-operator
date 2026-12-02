@@ -29,7 +29,7 @@ func legacySpec() agentv1alpha1.ManagedAgentSpec {
 	}
 }
 
-// 新增字段必须进入 SpecHash（即进入 AgentRevision 快照，规格 §6.8）。
+// New spec fields must enter SpecHash (i.e. the AgentRevision snapshot).
 func TestSpecHashCoversManagedAgentExtensions(t *testing.T) {
 	base := &agentv1alpha1.ManagedAgent{Spec: legacySpec()}
 	h0 := SpecHash(base)
@@ -58,7 +58,8 @@ func TestSpecHashCoversManagedAgentExtensions(t *testing.T) {
 	}
 }
 
-// legacy spec（不含任何新字段）的 hash 必须与扩展前一致：omitempty 保证序列化不变。
+// A legacy spec (no new fields) must hash identically to the pre-extension form:
+// omitempty guarantees unchanged serialization.
 func TestSpecHashLegacyUnchanged(t *testing.T) {
 	a := &agentv1alpha1.ManagedAgent{Spec: legacySpec()}
 	b := &agentv1alpha1.ManagedAgent{Spec: legacySpec()}

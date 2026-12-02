@@ -263,7 +263,7 @@ components:
           type: string
           description: >-
             non-empty, no whitespace/control characters. Extensible set; the
-            spec §7.2 minimal set includes session.created/started/paused/
+            minimal type set includes session.created/started/paused/
             resumed/interrupted/completed/failed/cancelled/expired,
             user.message, assistant.message, tool.call.started/result,
             sandbox.provisioning/ready/failed, harness.started/checkpointed/

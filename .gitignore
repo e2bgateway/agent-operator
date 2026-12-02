@@ -12,6 +12,11 @@ stripped-down-crds.yaml
 # SDD scratch workspace (session artifacts, not source)
 .superpowers/
 
+# Local implementation plans (SDD session artifacts; never pushed).
+# Their durable content lives in docs/architecture.md,
+# docs/managed-agents-spec.md and docs/unimplemented-features.md.
+docs/superpowers/
+
 # Editors / OS
 .idea
 *.iml

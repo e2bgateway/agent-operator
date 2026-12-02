@@ -161,7 +161,7 @@ func TestDispatchEnvironmentRefSandboxSource(t *testing.T) {
 		sb.SetGroupVersionKind(SandboxGVK)
 		return k8sClient.Get(ctx, types.NamespacedName{Name: "envsrc-task-sbx", Namespace: "default"}, sb) == nil
 	})
-	// C1: the environmentRef override path must label the sandbox (CR
+	// The environmentRef override path must label the sandbox (CR
 	// metadata AND podTemplate, where Pod labels come from) so the
 	// environment's egress NetworkPolicy actually selects its Pods.
 	sb := &unstructured.Unstructured{}

@@ -201,7 +201,7 @@ func TestEnsureIngressNetworkPolicy(t *testing.T) {
 	assert.Equal(t, 8082, rule.Ports[0].Port.IntValue())
 }
 
-// TestEnsureIngressNetworkPolicyCustomPeer (final review F1): a configured
+// TestEnsureIngressNetworkPolicyCustomPeer: a configured
 // peer label and peer namespace are reflected in the NP from-peer, and drift
 // on both selectors is restored by re-apply. This is the nameOverride /
 // cross-namespace --event-api-namespace path that NP-enforcing CNIs require.
@@ -237,7 +237,7 @@ func TestEnsureIngressNetworkPolicyCustomPeer(t *testing.T) {
 	assert.Equal(t, map[string]string{"kubernetes.io/metadata.name": peerNS}, np.Spec.Ingress[0].From[0].NamespaceSelector.MatchLabels)
 }
 
-// TestPeerOptionsDefaults (final review F1): peer identity defaults to
+// TestPeerOptionsDefaults: peer identity defaults to
 // app.kubernetes.io/name=agent-operator in the target namespace; explicit
 // values are preserved. cmd/operator overrides PeerNamespace from
 // POD_NAMESPACE so the peer stays in the operator's own namespace even when
@@ -257,7 +257,7 @@ func TestPeerOptionsDefaults(t *testing.T) {
 	assert.Equal(t, "events-ns", Options{Namespace: "events-ns"}.withDefaults().PeerNamespace)
 }
 
-// TestHelmPeerLabelWiring (final review F1): the chart must pass the peer
+// TestHelmPeerLabelWiring: the chart must pass the peer
 // label value from the SAME helper that produces the operator pod labels
 // (agent-operator.name, honoring nameOverride), so the NP peer can never
 // drift from the actual operator pod identity.

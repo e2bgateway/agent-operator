@@ -47,7 +47,7 @@ const (
 )
 
 // sessionModeEnabled reports whether the task takes the event-store path
-// (P2-6): a configured store AND an explicit non-legacy execution mode.
+// A configured store AND an explicit non-legacy execution mode.
 // Events==nil means the event store is disabled, so session modes are
 // unavailable and the task falls back to legacy dispatch unchanged.
 func (r *AgentTaskReconciler) sessionModeEnabled(t *agentv1alpha1.AgentTask) bool {
@@ -56,7 +56,7 @@ func (r *AgentTaskReconciler) sessionModeEnabled(t *agentv1alpha1.AgentTask) boo
 }
 
 // sessionBlocksDispatch reports whether an event-mode session gates work
-// (spec §6.2): Running passes; an idle-paused session — phase Paused while
+// Running passes; an idle-paused session — phase Paused while
 // desiredState is still Running — passes for wake-on-task; an explicit pause
 // (desiredState=Paused) and every other non-Running phase block. Legacy
 // sessions keep their Active/Idle semantics and are never gated.
@@ -161,7 +161,7 @@ func (r *AgentTaskReconciler) interruptSession(ctx context.Context, t *agentv1al
 		return r.conditionRequeue(ctx, t, agentv1alpha1.ConditionSessionNotFound, "session not found", missingRequeue)
 	}
 	if !sess.IsEventMode() {
-		// Distinct diagnosis (G4): a legacy session has no event stream to
+		// Distinct diagnosis: a legacy session has no event stream to
 		// interrupt — this is not a phase-based refusal.
 		return r.conditionRequeue(ctx, t, agentv1alpha1.ConditionSessionNotRunning,
 			"session is not event-mode", notReadyRequeue)
@@ -204,7 +204,7 @@ func (r *AgentTaskReconciler) interruptSession(ctx context.Context, t *agentv1al
 // taskSessionName derives the create-session session name <task>-sess.
 // Kubernetes names are capped at 63 chars: an overlong task name is
 // deterministically truncated and suffixed with an fnv-1a hash of the FULL
-// task name (G4), so distinct long tasks never collide on one session. The
+// task name, so distinct long tasks never collide on one session. The
 // task label keeps the full name for the reuse validation.
 func taskSessionName(taskName string) string {
 	name := taskName + "-sess"
@@ -227,7 +227,7 @@ func taskSessionName(taskName string) string {
 var errSessionReuseMismatch = errors.New("session reuse mismatch")
 
 // validateTaskSessionReuse checks that an existing <task>-sess really belongs
-// to this task (G4): the task label AND the agentRef must match. A foreign
+// to this task: the task label AND the agentRef must match. A foreign
 // session squatting on the name must never receive this task's work.
 func validateTaskSessionReuse(t *agentv1alpha1.AgentTask, s *agentv1alpha1.AgentSession) error {
 	if got := s.Labels[taskSessionLabel]; got != t.Name {

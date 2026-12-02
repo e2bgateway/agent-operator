@@ -38,7 +38,7 @@ func TestConfigStoreDefaultsAndReload(t *testing.T) {
 	require.False(t, p.Enabled)
 	require.Equal(t, "require-approval", p.ApprovalPolicy)
 	// Fail-closed: once a config file exists, unlisted tools are disabled
-	// (intentional M3.5 behavior change; defaults only apply when the file
+	// (intentional behavior change; defaults only apply when the file
 	// is absent).
 	require.False(t, s.Policy("grep").Enabled)
 }

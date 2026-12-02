@@ -60,7 +60,7 @@ func (r *AgentPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	for i := range agents.Items {
 		a := &agents.Items[i]
 		matched[a.Name] = true
-		// Mirror agent.Labels inline: pkg/agent imports governance (M3 quota
+		// Mirror agent.Labels inline: pkg/agent imports governance (quota
 		// wiring), so governance must not import pkg/agent.
 		lbls := map[string]string{
 			"app.kubernetes.io/name": "managed-agent",
@@ -80,7 +80,7 @@ func (r *AgentPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			return ctrl.Result{}, err
 		}
 	}
-	// Delete NPs this policy created for now-unmatched agents. M3 limitation:
+	// Delete NPs this policy created for now-unmatched agents. Known limitation:
 	// this removes ANY *-egress NP in the namespace not matched by this
 	// policy, including ones owned by other policies (single-policy-per-agent
 	// demo scope). Environment-labeled NPs are exempt (see below).

@@ -27,8 +27,9 @@ import (
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 )
 
-// 规格 §6.8：revision 快照必须覆盖 harness/environmentRef/sessionDefaults/quotaRef/model.provider。
-// 行为钉死测试（规格 §15.9）：快照本就是全 spec JSON，此测试在兼容性改动前固定该行为。
+// The revision snapshot must cover harness/environmentRef/sessionDefaults/quotaRef/model.provider.
+// Behavior-pinning test: the snapshot is the whole spec JSON; this test pins
+// that behavior ahead of compatibility changes.
 func TestRevisionSnapshotCoversExtensions(t *testing.T) {
 	skipWithoutEnvtest(t)
 	a := &agentv1alpha1.ManagedAgent{
@@ -66,8 +67,9 @@ func TestRevisionSnapshotCoversExtensions(t *testing.T) {
 	require.Equal(t, "anthropic", snap.Model.Provider, "snapshot must cover model.provider")
 }
 
-// legacy 兼容回归：不含任何新字段的 spec 仍正常生成 revision，快照中扩展字段
-// 保持缺省（omitempty 不引入新键），且快照回读后的 SpecHash 与 revision 记录一致。
+// Legacy compatibility regression: a spec without any new fields still produces
+// a revision; extension fields stay absent in the snapshot (omitempty introduces
+// no new keys), and the SpecHash of the decoded snapshot matches the revision record.
 func TestRevisionSnapshotLegacyCompat(t *testing.T) {
 	skipWithoutEnvtest(t)
 	a := &agentv1alpha1.ManagedAgent{
@@ -83,7 +85,7 @@ func TestRevisionSnapshotLegacyCompat(t *testing.T) {
 	eventually(t, 30*time.Second, func() bool {
 		return k8sClient.Get(ctx, types.NamespacedName{Name: "snap-legacy-rev-1", Namespace: "default"}, &rev) == nil
 	})
-	// followup #10: raw-JSON key absence — omitempty must not introduce the
+	// Raw-JSON key absence — omitempty must not introduce the
 	// extension keys into a legacy spec snapshot (decoded-struct Nil checks
 	// alone would also pass if the keys were present with null/zero values).
 	for _, key := range []string{`"harness"`, `"environmentRef"`, `"sessionDefaults"`, `"quotaRef"`, `"provider"`} {

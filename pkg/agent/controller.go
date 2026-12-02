@@ -60,7 +60,7 @@ func (r *ManagedAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if !a.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, nil // ownerRef cascade handles children; PVC finalizer is M3
+		return ctrl.Result{}, nil // ownerRef cascade handles children; a PVC retention finalizer is future work
 	}
 
 	// Sandbox support needs the agent-sandbox CRDs (task.SandboxGVK); surface
@@ -117,7 +117,7 @@ func (r *ManagedAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionToolNotFound)
 
 	// Resolve the execution policy, if referenced. A missing policy imposes
-	// no constraints (M3: no condition surfaced for it).
+	// no constraints (no condition surfaced for it).
 	var opts RenderOptions
 	var caps corev1.ResourceList
 	if a.Spec.PolicyRef != nil {

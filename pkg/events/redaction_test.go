@@ -154,7 +154,7 @@ func TestRedactPayloadSensitiveKeyWithObjectValue(t *testing.T) {
 	assert.JSONEq(t, `{"client_secret":"[REDACTED]","keep":"yes"}`, string(out))
 }
 
-// Regression (G1-d): re-marshaling after redaction must preserve surviving
+// Regression: re-marshaling after redaction must preserve surviving
 // <>& bytes literally (json.Encoder with SetEscapeHTML(false)), not turn them
 // into backslash-u HTML escapes.
 func TestRedactPayloadPreservesHTMLCharacters(t *testing.T) {

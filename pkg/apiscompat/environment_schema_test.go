@@ -53,7 +53,7 @@ func TestAgentEnvironmentSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	cleanupObject(t, env)
-	// followup #10: full default assertions (6 of the 7 env defaults; the
+	// Full default assertions (6 of the 7 env defaults; the
 	// mode default is covered by TestAgentEnvironmentModeDefault below).
 	if env.Spec.Sandbox.Provisioner != "agent-sandbox" {
 		t.Fatal("sandbox.provisioner must default to agent-sandbox")
@@ -75,7 +75,7 @@ func TestAgentEnvironmentSchema(t *testing.T) {
 	}
 }
 
-// followup #10: the 7th env default — spec.mode defaults to platform.
+// The 7th env default — spec.mode defaults to platform.
 func TestAgentEnvironmentModeDefault(t *testing.T) {
 	skipWithoutEnvtest(t)
 	env := &agentv1alpha1.AgentEnvironment{

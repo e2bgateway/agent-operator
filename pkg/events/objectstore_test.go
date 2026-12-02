@@ -27,7 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Regression (G1): Put writes a temp file and renames it, so concurrent
+// Regression: Put writes a temp file and renames it, so concurrent
 // readers always see a complete object (old or new), never a truncated or
 // torn one. Best-effort: the non-atomic truncate+write implementation loses
 // this race only probabilistically, but the atomic implementation can never

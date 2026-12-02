@@ -74,7 +74,7 @@ func skipWithoutEnvtest(t *testing.T) {
 }
 
 // cleanupObject registers a best-effort deletion of obj at test end so
-// envtest runs do not accumulate objects across tests (followup #10).
+// envtest runs do not accumulate objects across tests.
 func cleanupObject(t *testing.T, obj client.Object) {
 	t.Helper()
 	t.Cleanup(func() { _ = k8sClient.Delete(ctx, obj) })

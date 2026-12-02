@@ -35,7 +35,7 @@ type ManagedAgentSpecApplyConfiguration struct {
 	SystemPrompt *string `json:"systemPrompt,omitempty"`
 	// tools lists the AgentTools exposed to this agent's runtime.
 	Tools []ToolReferenceApplyConfiguration `json:"tools,omitempty"`
-	// sandbox optionally configures sandboxed execution (M3).
+	// sandbox optionally configures sandboxed execution.
 	Sandbox *SandboxSpecApplyConfiguration `json:"sandbox,omitempty"`
 	// policyRef references an execution policy for tool invocations.
 	PolicyRef *v1.LocalObjectReference `json:"policyRef,omitempty"`

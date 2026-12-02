@@ -23,7 +23,7 @@ import (
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 )
 
-// M1: no network spec means no boundary to render; the builder must return
+// No network spec means no boundary to render; the builder must return
 // nil instead of dereferencing Spec.Network.
 func TestBuildEnvironmentNetworkPolicyNilNetwork(t *testing.T) {
 	env := &agentv1alpha1.AgentEnvironment{

@@ -409,7 +409,7 @@ func validSessionName(s string) bool {
 }
 
 // validEventType accepts non-empty types without whitespace or control
-// characters. The type set is extensible (spec §7.2 defines a minimal set),
+// characters. The type set is extensible (a minimal set is predefined),
 // so unknown-but-well-formed types are allowed.
 func validEventType(t string) bool {
 	return t != "" && !strings.ContainsFunc(t, func(r rune) bool {

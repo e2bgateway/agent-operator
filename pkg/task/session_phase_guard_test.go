@@ -30,7 +30,7 @@ import (
 	pkgruntime "github.com/e2bgateway/agent-operator/pkg/runtime"
 )
 
-// followup #10: direct regression tests for the event-mode phase guard.
+// Direct regression tests for the event-mode phase guard.
 // Event-mode session phases are owned by the session controller; the task
 // controller's poll re-bind and touchSession paths may only write
 // activity/binding fields, never Phase=Active. Legacy sessions keep the

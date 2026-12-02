@@ -38,7 +38,7 @@ import (
 )
 
 // cleanupObject registers a best-effort deletion of obj at test end so
-// envtest runs do not accumulate objects across tests (followup #10).
+// envtest runs do not accumulate objects across tests.
 // AgentEnvironment has no finalizer and envtest has no GC, so controller-
 // created egress NetworkPolicies must be cleaned up explicitly too.
 func cleanupObject(t *testing.T, obj client.Object) {
@@ -269,7 +269,7 @@ func TestEnvironmentTemplateRecovery(t *testing.T) {
 	}
 }
 
-// F1: a same-named <env>-egress NetworkPolicy that this env does not control
+// A same-named <env>-egress NetworkPolicy that this env does not control
 // must survive reconciles with no CIDR boundary: neither an unowned NP nor one
 // whose controller ownerRef points at a different object may be deleted.
 func TestEnvironmentEgressPolicyForeignSurvives(t *testing.T) {

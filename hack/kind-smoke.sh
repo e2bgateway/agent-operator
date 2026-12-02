@@ -21,4 +21,4 @@ kubectl apply -f example/managedagent.yaml
 kubectl wait --for=jsonpath='{.status.phase}'=Ready managedagent/demo --timeout=180s
 kubectl get managedagent demo -o wide
 kubectl get statefulset demo
-echo "M1 SMOKE OK"
+echo "SMOKE OK"

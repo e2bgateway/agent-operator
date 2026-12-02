@@ -114,7 +114,7 @@ func testStoreContract(t *testing.T, store EventStore) {
 		assert.Len(t, got, 2)
 	})
 
-	// Review fix (P2-3 round 1): a non-empty IdempotencyKey makes plain Append
+	// Review fix: a non-empty IdempotencyKey makes plain Append
 	// idempotent on every backend, identical to AppendIfAbsent.
 	t.Run("AppendWithIdempotencyKeyIsIdempotent", func(t *testing.T) {
 		p := sessionPrefix(t)
@@ -322,7 +322,7 @@ func testStoreContract(t *testing.T, store EventStore) {
 		require.ErrorIs(t, err, ErrEventNotFound)
 	})
 
-	// Regression (P2-1 review): returned Payload/State slices must be clones, so
+	// Regression: returned Payload/State slices must be clones, so
 	// mutating them cannot corrupt stored data.
 	t.Run("ReturnedDataIsCloned", func(t *testing.T) {
 		p := sessionPrefix(t)
@@ -379,7 +379,7 @@ func testStoreContract(t *testing.T, store EventStore) {
 		assert.JSONEq(t, `{"cursor":1}`, string(cp.State))
 	})
 
-	// Regression (P2-1 review): reusing a caller-set EventID in the same session
+	// Regression: reusing a caller-set EventID in the same session
 	// must be rejected; LimitingStore relies on IDs as offload keys.
 	t.Run("AppendDuplicateEventIDRejected", func(t *testing.T) {
 		p := sessionPrefix(t)
@@ -408,7 +408,7 @@ func testStoreContract(t *testing.T, store EventStore) {
 		require.NoError(t, err)
 	})
 
-	// Regression (P2-2 review, TOCTOU): concurrent appends of the same caller-set
+	// Regression (TOCTOU): concurrent appends of the same caller-set
 	// EventID must yield exactly one stored event; every loser gets
 	// ErrDuplicateEventID and no rejected append may leave a committed event.
 	// PostgreSQL enforces this structurally via UNIQUE (session_id, event_id).
@@ -451,7 +451,7 @@ func testStoreContract(t *testing.T, store EventStore) {
 		assert.JSONEq(t, `{"n":1}`, string(got[0].Payload))
 	})
 
-	// Regression (P2-2 review, TOCTOU): concurrent AppendIfAbsent with the same
+	// Regression (TOCTOU): concurrent AppendIfAbsent with the same
 	// idempotency key must converge on one EventID and one stored event.
 	t.Run("ConcurrentAppendIfAbsentSameKey", func(t *testing.T) {
 		p := sessionPrefix(t)

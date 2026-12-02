@@ -41,9 +41,9 @@ import (
 	pkgruntime "github.com/e2bgateway/agent-operator/pkg/runtime"
 )
 
-// g4Store wraps an EventStore with append-failure injection and a stale-Get
-// override for the G4 lifecycle regression tests. Reads otherwise delegate
-// to the inner memory store.
+// G4Store wraps an EventStore with append-failure injection and a stale-Get
+// Override for the lifecycle regression tests. Reads otherwise delegate
+// To the inner memory store.
 type g4Store struct {
 	events.EventStore
 	mu        sync.Mutex
@@ -95,7 +95,7 @@ func g4GetSession(t *testing.T, c client.Client, name string) *agentv1alpha1.Age
 	return &live
 }
 
-// G4 item 1: a Cancelled target phase is terminal — an append failure must
+// A Cancelled target phase is terminal — an append failure must
 // NOT demote it to Failed. The phase is published best-effort with
 // EventStoreReady=False and a 30s requeue; no session.failed is attempted.
 func TestTerminalCancelledExemptFromAppendFailure(t *testing.T) {
@@ -123,7 +123,7 @@ func TestTerminalCancelledExemptFromAppendFailure(t *testing.T) {
 	}
 }
 
-// G4 item 1: same exemption for the Expired target phase.
+// Same exemption for the Expired target phase.
 func TestTerminalExpiredExemptFromAppendFailure(t *testing.T) {
 	s := hardeningSession("tex-sess", agentv1alpha1.SessionPhaseRunning)
 	s.Status.EventSequence = 3
@@ -147,8 +147,8 @@ func TestTerminalExpiredExemptFromAppendFailure(t *testing.T) {
 	}
 }
 
-// G4 item 2: a stale Get after a successful Append (read lag) must never
-// regress the status pointers — they only advance.
+// A stale Get after a successful Append (read lag) must never
+// Regress the status pointers — they only advance.
 func TestAppendStaleGetDoesNotRegressPointers(t *testing.T) {
 	s := hardeningSession("mono-sess", agentv1alpha1.SessionPhaseRunning)
 	s.Status.EventSequence = 5
@@ -167,8 +167,8 @@ func TestAppendStaleGetDoesNotRegressPointers(t *testing.T) {
 	require.Equal(t, "ev5", live.Status.LastEventID, "a stale Get must not regress LastEventID")
 }
 
-// G4 item 2 control: from empty pointers the fetched event still advances
-// them (the monotonicity guard must not block the first assignment).
+// Pointer-monotonicity control: from empty pointers the fetched event still advances
+// Them (the monotonicity guard must not block the first assignment).
 func TestAppendGetAdvancesFromEmptyPointers(t *testing.T) {
 	s := hardeningSession("monoe-sess", "")
 	env := hardeningReadyEnv("monoe-sess-env")
@@ -183,11 +183,11 @@ func TestAppendGetAdvancesFromEmptyPointers(t *testing.T) {
 	require.NotEmpty(t, live.Status.LastEventID)
 }
 
-// G4 item 3: the intermediate publish(Resuming) result must not be discarded
+// The intermediate publish(Resuming) result must not be discarded
 // — its 30s failure requeue merges into the final result (smallest positive
-// wins). Fixture: a Paused session with empty pointers (bootstrap recovery)
-// whose first append fails, then the store heals; the final Running publish
-// succeeds with after=0, so only the merged requeue keeps the 30s cadence.
+// Wins). Fixture: a Paused session with empty pointers (bootstrap recovery)
+// Whose first append fails, then the store heals; the final Running publish
+// Succeeds with after=0, so only the merged requeue keeps the 30s cadence.
 func TestResumingPublishRequeueMerged(t *testing.T) {
 	s := hardeningSession("rzm-sess", agentv1alpha1.SessionPhasePaused)
 	s.Generation = 2 // explicit resume past ObservedGeneration=1
@@ -209,8 +209,8 @@ func TestResumingPublishRequeueMerged(t *testing.T) {
 		"the Resuming publish's failure requeue must merge into the final result")
 }
 
-// G4 item 4: usage aggregation must retry on conflict — re-read the session,
-// re-add the task's tokens, update. A single conflict must not lose usage.
+// Usage aggregation must retry on conflict — re-read the session,
+// Re-add the task's tokens, update. A single conflict must not lose usage.
 func TestUsageAggregationRetriesOnConflict(t *testing.T) {
 	sess := hardeningSession("uag-sess", agentv1alpha1.SessionPhaseRunning)
 	sess.Status.BoundPod = "uag-0" // skip the poll re-bind write
@@ -249,7 +249,7 @@ func TestUsageAggregationRetriesOnConflict(t *testing.T) {
 	require.NotNil(t, live.Status.LastActiveTime, "aggregation must still touch activity")
 }
 
-// G4 item 6: interrupt against a legacy (non-event-mode) session must say
+// Interrupt against a legacy (non-event-mode) session must say
 // "session is not event-mode", not a phase-based refusal.
 func TestInterruptLegacySessionMessage(t *testing.T) {
 	sess := &agentv1alpha1.AgentSession{
@@ -272,9 +272,9 @@ func TestInterruptLegacySessionMessage(t *testing.T) {
 	require.Contains(t, msg, "not event-mode", "legacy refusal must be distinguishable from a phase refusal")
 }
 
-// G4 item 8: reusing an existing <task>-sess requires the task label AND a
-// matching agentRef; a mismatch fails the task with a clear TaskFailed
-// condition instead of stalling silently.
+// Reusing an existing <task>-sess requires the task label AND a
+// Matching agentRef; a mismatch fails the task with a clear TaskFailed
+// Condition instead of stalling silently.
 func TestCreateSessionReuseMismatchFails(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -306,7 +306,7 @@ func TestCreateSessionReuseMismatchFails(t *testing.T) {
 	}
 }
 
-// G4 item 8: the AlreadyExists create path validates the reused object too.
+// The AlreadyExists create path validates the reused object too.
 func TestCreateSessionAlreadyExistsMismatchFails(t *testing.T) {
 	task := newTask("rax-task", "rax-agent")
 	task.Spec.Execution = &agentv1alpha1.TaskExecution{Mode: "create-session"}
@@ -331,8 +331,8 @@ func TestCreateSessionAlreadyExistsMismatchFails(t *testing.T) {
 	require.True(t, ok)
 }
 
-// G4 item 8 control: a correctly-labeled session with a matching agentRef is
-// reused (no second create) and the task succeeds through it.
+// Reuse-validation control: a correctly-labeled session with a matching agentRef is
+// Reused (no second create) and the task succeeds through it.
 func TestCreateSessionReuseValidSucceeds(t *testing.T) {
 	task := newTask("rok-task", "rok-agent")
 	task.Spec.Execution = &agentv1alpha1.TaskExecution{Mode: "create-session"}
@@ -351,9 +351,9 @@ func TestCreateSessionReuseValidSucceeds(t *testing.T) {
 	require.Len(t, sessions.Items, 1, "the existing session must be reused, not duplicated")
 }
 
-// G4 item 10: when the env resolves, expiryTime must be refreshed from the
-// live lifecycle BEFORE the early Expired check — a stale past snapshot with
-// an extended maxLifetime must not prematurely expire the session.
+// When the env resolves, expiryTime must be refreshed from the
+// Live lifecycle BEFORE the early Expired check — a stale past snapshot with
+// An extended maxLifetime must not prematurely expire the session.
 func TestExpiryRefreshedBeforeEarlyExpiredCheck(t *testing.T) {
 	s := hardeningSession("exr-sess", agentv1alpha1.SessionPhaseRunning)
 	past := metav1.NewTime(time.Now().Add(-time.Minute)) // stale snapshot
@@ -373,8 +373,8 @@ func TestExpiryRefreshedBeforeEarlyExpiredCheck(t *testing.T) {
 	require.True(t, live.Status.ExpiryTime.Equal(&want), "expiryTime must be recomputed from the live env")
 }
 
-// G4 item 10: direct write-on-change UPDATE path — extending maxLifetime
-// refreshes the persisted snapshot; an unchanged value is not rewritten.
+// Direct write-on-change UPDATE path — extending maxLifetime
+// Refreshes the persisted snapshot; an unchanged value is not rewritten.
 func TestExpiryExtensionUpdatesSnapshot(t *testing.T) {
 	s := hardeningSession("exu-sess", agentv1alpha1.SessionPhaseRunning)
 	env := hardeningReadyEnv("exu-sess-env")
@@ -407,9 +407,9 @@ func TestExpiryExtensionUpdatesSnapshot(t *testing.T) {
 	require.True(t, live.Status.ExpiryTime.Equal(&want))
 }
 
-// G4 item 11: an env that exists but is not Ready keeps an admitted session's
-// phase (aligning with the NotFound stance) with EnvironmentNotReady and a
-// requeue; only ""/Pending demote to Pending.
+// An env that exists but is not Ready keeps an admitted session's
+// Phase (aligning with the NotFound stance) with EnvironmentNotReady and a
+// Requeue; only ""/Pending demote to Pending.
 func TestEnvNotReadyKeepsAdmittedPhase(t *testing.T) {
 	for _, phase := range []string{
 		agentv1alpha1.SessionPhaseStarting,
@@ -447,9 +447,9 @@ func TestEnvNotReadyKeepsAdmittedPhase(t *testing.T) {
 	}
 }
 
-// G4 item 12: the dispatch reuse branch clears a stale EnvironmentNotReady
+// The dispatch reuse branch clears a stale EnvironmentNotReady
 // BEFORE the liveness gate — even when the sandbox is lost and dispatch is
-// refused, the stale condition must not linger.
+// Refused, the stale condition must not linger.
 func TestDispatchReuseClearsEnvironmentNotReadyBeforeLivenessGate(t *testing.T) {
 	r, c, _ := dispatchFixture(t, "clro", nil) // sandbox object absent
 	var task agentv1alpha1.AgentTask
@@ -472,13 +472,13 @@ func TestDispatchReuseClearsEnvironmentNotReadyBeforeLivenessGate(t *testing.T) 
 		"the reuse branch must clear EnvironmentNotReady before the liveness gate")
 }
 
-// ctrlRequest builds a default-namespace reconcile request.
+// CtrlRequest builds a default-namespace reconcile request.
 func ctrlRequest(name string) ctrl.Request {
 	return ctrl.Request{NamespacedName: types.NamespacedName{Name: name, Namespace: "default"}}
 }
 
-// G4 item 9: <task>-sess names are capped at 63 chars — overlong task names
-// are deterministically truncated with an fnv hash suffix of the full name.
+// <task>-sess names are capped at 63 chars — overlong task names
+// Are deterministically truncated with an fnv hash suffix of the full name.
 func TestTaskSessionNameTruncation(t *testing.T) {
 	long := strings.Repeat("a", 63)
 	n1 := taskSessionName(long)
@@ -496,8 +496,8 @@ func TestTaskSessionNameTruncation(t *testing.T) {
 	require.Regexp(t, `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`, taskSessionName(dashy))
 }
 
-// G4 item 9: ensureTaskSession creates the truncated name for a 63-char task
-// and keeps the full task name on the label.
+// EnsureTaskSession creates the truncated name for a 63-char task
+// And keeps the full task name on the label.
 func TestEnsureTaskSessionLongName(t *testing.T) {
 	long := strings.Repeat("a", 63)
 	task := newTask(long, "ln-agent")
@@ -518,8 +518,8 @@ func TestEnsureTaskSessionLongName(t *testing.T) {
 	require.Equal(t, s.UID, again.UID)
 }
 
-// G4 item 13: the agent watch maps to event-mode sessions referencing the
-// agent (legacy sessions are excluded).
+// The agent watch maps to event-mode sessions referencing the
+// Agent (legacy sessions are excluded).
 func TestMapAgentToSessions(t *testing.T) {
 	agentA := hardeningAgent("wa-agent")
 	agentA.Spec.EnvironmentRef = &corev1.LocalObjectReference{Name: "wa-env1"}
@@ -549,8 +549,8 @@ func TestMapAgentToSessions(t *testing.T) {
 	require.ElementsMatch(t, []string{"wa-s1", "wa-s2"}, names)
 }
 
-// G4 item 13: the environment watch maps to sessions with an explicit
-// environmentRef AND to sessions relying on their agent's default envRef.
+// The environment watch maps to sessions with an explicit
+// EnvironmentRef AND to sessions relying on their agent's default envRef.
 func TestMapEnvironmentToSessions(t *testing.T) {
 	agentA := hardeningAgent("wa-agent")
 	agentA.Spec.EnvironmentRef = &corev1.LocalObjectReference{Name: "wa-env1"}
@@ -588,10 +588,10 @@ func TestMapEnvironmentToSessions(t *testing.T) {
 	require.ElementsMatch(t, []string{"wa-s5", "wa-s6"}, names(r.mapEnvironmentToSessions(context.Background(), env2)))
 }
 
-// G4 round 1: the terminal short-circuit must retry a failed lifecycle append
-// once the store recovers — otherwise the publish's 30s requeue is dead code
-// and the terminal event is lost forever. The idempotency key is unchanged
-// from the failed pass (pointers only advance on success), so retries dedupe.
+// The terminal short-circuit must retry a failed lifecycle append
+// Once the store recovers — otherwise the publish's 30s requeue is dead code
+// And the terminal event is lost forever. The idempotency key is unchanged
+// From the failed pass (pointers only advance on success), so retries dedupe.
 func TestTerminalAppendRetriedAfterRecovery(t *testing.T) {
 	s := hardeningSession("tar-sess", agentv1alpha1.SessionPhaseCancelled)
 	s.Status.EventSequence = 3
@@ -646,8 +646,8 @@ func TestTerminalAppendRetriedAfterRecovery(t *testing.T) {
 	require.Len(t, evs, 4)
 }
 
-// G4 round 1: a terminal session whose pointers are still empty (the created
-// bootstrap failed too) retries both created and the terminal event.
+// A terminal session whose pointers are still empty (the created
+// Bootstrap failed too) retries both created and the terminal event.
 func TestTerminalAppendRetryBootstrapsEmptyPointers(t *testing.T) {
 	s := hardeningSession("tarb-sess", agentv1alpha1.SessionPhaseExpired)
 	s.Status.EventSequence = 0
@@ -676,8 +676,8 @@ func TestTerminalAppendRetryBootstrapsEmptyPointers(t *testing.T) {
 	require.Equal(t, 1, countType(types, events.TypeSessionExpired), "types: %v", types)
 }
 
-// G4 round 1: Events==nil (legacy behavior) and a True/absent condition keep
-// the plain terminal short-circuit — no append, no requeue, no condition edit.
+// Events==nil (legacy behavior) and a True/absent condition keep
+// The plain terminal short-circuit — no append, no requeue, no condition edit.
 func TestTerminalShortCircuitUnchangedWithoutFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -721,7 +721,7 @@ func TestTerminalShortCircuitUnchangedWithoutFailure(t *testing.T) {
 	}
 }
 
-// G4 item 13: reference loss must be observed immediately via the
+// Reference loss must be observed immediately via the
 // ManagedAgent/AgentEnvironment watches — no spec touch, no 30s wait.
 func TestEventSessionReferenceLossWatched(t *testing.T) {
 	skipWithoutEnvtest(t)

@@ -29,7 +29,7 @@ import (
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 )
 
-// followup #10: best-effort deletion of created objects at test end so
+// Best-effort deletion of created objects at test end so
 // envtest runs do not accumulate objects across tests. Deletions ignore
 // NotFound (objects already removed by the test itself).
 func cleanupObject(t *testing.T, obj client.Object) {

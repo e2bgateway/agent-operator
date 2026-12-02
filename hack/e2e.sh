@@ -41,7 +41,7 @@ kubectl apply -f example/agenttool.yaml
 kubectl apply -f example/managedagent.yaml
 kubectl apply -f example/builtin-tools/
 
-# M3: sandboxed-task tests need the agent-sandbox CRDs + controller.
+# Sandboxed-task tests need the agent-sandbox CRDs + controller.
 # Policy/quota examples stay unapplied: tests create their own so the demo
 # agent is not restricted by default.
 AGENT_SANDBOX_CLUSTER="$CLUSTER" hack/install-agent-sandbox.sh

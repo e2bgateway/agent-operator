@@ -93,7 +93,7 @@ func TestPostgresFactorySelection(t *testing.T) {
 }
 
 // TestPostgresUniqueIndexes verifies the structural TOCTOU guarantee from the
-// P2-2 review: UNIQUE (session_id, event_id) makes a rejected duplicate append
+// UNIQUE (session_id, event_id) makes a rejected duplicate append
 // unable to leave a committed event, and the partial idempotency index backs
 // AppendIfAbsent's ON CONFLICT.
 func TestPostgresUniqueIndexes(t *testing.T) {

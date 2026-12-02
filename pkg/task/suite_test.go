@@ -50,7 +50,7 @@ var (
 
 	// suiteEvents is the shared in-memory event store for the suite; the
 	// session reconciler reaches it through suiteEventStore so acceptance
-	// tests can inject append failures (P2-5 acceptance 3/5).
+	// tests can inject append failures.
 	suiteEvents     = events.NewMemoryStore()
 	suiteEventStore = &toggleEventStore{inner: suiteEvents}
 )

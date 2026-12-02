@@ -25,7 +25,7 @@ import (
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 )
 
-// followup #10: out-of-enum rejection for the branch-new enum fields.
+// Out-of-enum rejection for the branch-new enum fields.
 // (AgentSession desiredState already has TestAgentSessionDesiredStateEnum.)
 
 func TestTaskExecutionModeEnum(t *testing.T) {
@@ -56,7 +56,7 @@ func TestEnvironmentCleanupPolicyEnum(t *testing.T) {
 	}
 }
 
-// followup #9/#10: Temperature is a decimal string; bad formats must be
+// Temperature is a decimal string; bad formats must be
 // rejected by the Pattern marker while valid decimals stay accepted.
 func TestModelTemperaturePattern(t *testing.T) {
 	skipWithoutEnvtest(t)
@@ -95,7 +95,7 @@ func TestModelTemperaturePattern(t *testing.T) {
 	}
 }
 
-// followup #9/#10: interrupt=true requires sessionRef and a non-legacy
+// interrupt=true requires sessionRef and a non-legacy
 // execution mode (mode defaults to legacy, so CEL sees the defaulted value).
 func TestTaskInterruptRequiresSessionRef(t *testing.T) {
 	skipWithoutEnvtest(t)
@@ -139,7 +139,7 @@ func TestTaskInterruptRequiresSessionRef(t *testing.T) {
 	cleanupObject(t, off)
 }
 
-// G4 item 7: execution.mode=create-session provisions <task>-sess itself, so
+// execution.mode=create-session provisions <task>-sess itself, so
 // sessionRef is forbidden (the old code silently appended to the referenced
 // session instead — an ambiguous branch now rejected at admission).
 func TestTaskCreateSessionForbidsSessionRef(t *testing.T) {
@@ -165,7 +165,7 @@ func TestTaskCreateSessionForbidsSessionRef(t *testing.T) {
 	cleanupObject(t, withoutRef)
 }
 
-// followup #9/#10: Minimum=1 on the branch-new harness bounds.
+// Minimum=1 on the branch-new harness bounds.
 func TestHarnessMaxTurnsMinimum(t *testing.T) {
 	skipWithoutEnvtest(t)
 	a := &agentv1alpha1.ManagedAgent{

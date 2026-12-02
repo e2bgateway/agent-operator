@@ -33,13 +33,13 @@ import (
 	"github.com/e2bgateway/agent-operator/test/framework"
 )
 
-// Phase 2 (P2-7): event-mode session lifecycle on a real kind cluster with the
+// Event-mode session lifecycle on a real kind cluster with the
 // real agent-sandbox controller and the operator-managed agent-event-api data
 // plane. Subtests share one environment/session and run in order:
 //
 //	a. AgentEnvironment + event-mode AgentSession → Running
 //	b. sandbox Pod carries agent.managed.io/environment and the <env>-egress
-//	   NetworkPolicy podSelector matches it (C1 kind-level assertion)
+//	   NetworkPolicy podSelector matches it (kind-level assertion)
 //	c. Event API: POST user.message → GET events; SSE delivers a live event
 //	d. append-to-session AgentTask → Succeeded with the event in the store
 //	e. desiredState=Paused → Paused; Running → Running (resume)

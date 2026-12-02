@@ -330,7 +330,7 @@ spec:
                 type: object
                 x-kubernetes-map-type: atomic
               sandbox:
-                description: sandbox optionally configures sandboxed execution (M3).
+                description: sandbox optionally configures sandboxed execution.
                 properties:
                   templateRef:
                     description: |-
@@ -380,7 +380,7 @@ spec:
                 properties:
                   retainOnDelete:
                     description: |-
-                      retainOnDelete is inert until M3: the session PVC currently always carries
+                      retainOnDelete is inert: the session PVC currently always carries
                       a controller ownerReference and is garbage-collected with the agent.
                     type: boolean
                   sessionSize:

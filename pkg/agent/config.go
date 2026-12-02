@@ -98,7 +98,7 @@ func BuildConfigMap(a *agentv1alpha1.ManagedAgent, tools []*agentv1alpha1.AgentT
 			e.InputSchema = t.Spec.InputSchema.Raw
 		} else if t.Spec.Builtin != nil {
 			// Fall back to the builtin catalog so the runtime always gets an
-			// inputSchema (spec §3.3/§4); endpoint keys use hyphens.
+			// inputSchema; endpoint keys use hyphens.
 			e.InputSchema = toolserver.BuiltinSchemas[strings.ReplaceAll(t.Spec.Builtin.Name, "_", "-")]
 		}
 		cfg.Tools = append(cfg.Tools, e)

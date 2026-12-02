@@ -28,7 +28,7 @@ import (
 )
 
 // A terminal failure must surface immediately with its conditions, not as a
-// poll timeout (the M2.5 e2e debugging trap).
+// poll timeout (an e2e debugging trap).
 func TestWaitForTaskPhaseFailsFastOnTerminalFailure(t *testing.T) {
 	s := runtime.NewScheme()
 	require.NoError(t, agentv1alpha1.AddToScheme(s))

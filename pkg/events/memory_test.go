@@ -31,7 +31,7 @@ func TestMemoryStoreContract(t *testing.T) {
 	testStoreContract(t, NewMemoryStore())
 }
 
-// Regression (G1): Read slices the dense sequence directly, so boundary
+// Regression: Read slices the dense sequence directly, so boundary
 // inputs (after == len, after > len, negative after) must stay correct.
 func TestMemoryStoreReadSequenceBoundaries(t *testing.T) {
 	s := NewMemoryStore()
@@ -69,7 +69,7 @@ func TestMemoryStoreReadSequenceBoundaries(t *testing.T) {
 	assert.Empty(t, got)
 }
 
-// Regression (G1): Get resolves through the eventID index maintained on
+// Regression: Get resolves through the eventID index maintained on
 // append; results stay correct and cloned with many events stored.
 func TestMemoryStoreGetByIDIndex(t *testing.T) {
 	s := NewMemoryStore()

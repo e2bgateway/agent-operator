@@ -43,7 +43,7 @@ type AgentSessionReconciler struct {
 	RESTMapper meta.RESTMapper
 	// Events is the session event store (production: events.HTTPStore against
 	// the operator-managed event-api data plane; tests: memory store). nil
-	// skips all event paths, preserving legacy behavior (enabled in P2-5).
+	// skips all event paths, preserving legacy behavior.
 	Events events.EventStore
 }
 
@@ -110,7 +110,7 @@ func (r *AgentSessionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 func (r *AgentSessionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&agentv1alpha1.AgentSession{}).
-		// Reference loss/change must be observed immediately (G4): map
+		// Reference loss/change must be observed immediately: map
 		// agent/env events to the event-mode sessions referencing them,
 		// instead of waiting for a spec touch or the 30s failure requeue.
 		Watches(&agentv1alpha1.ManagedAgent{}, handler.EnqueueRequestsFromMapFunc(r.mapAgentToSessions)).

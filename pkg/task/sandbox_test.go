@@ -181,7 +181,7 @@ func TestEnsureSandboxFromTemplateExtraLabels(t *testing.T) {
 	require.False(t, found, "nil extraLabels must not add a labels key")
 }
 
-// C1: upstream agent-sandbox builds Pod labels exclusively from
+// Upstream agent-sandbox builds Pod labels exclusively from
 // spec.podTemplate.metadata.labels, so extraLabels must be merged there too
 // (the egress NetworkPolicy selects Pods, not the Sandbox CR). Existing
 // template labels must not be overwritten; nil extraLabels must leave the
