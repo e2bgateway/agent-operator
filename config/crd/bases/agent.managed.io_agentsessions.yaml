@@ -62,11 +62,145 @@ spec:
                     type: string
                 type: object
                 x-kubernetes-map-type: atomic
+              callback:
+                description: callback posts terminal session events to an external
+                  URL.
+                properties:
+                  events:
+                    description: events lists the event types to deliver (e.g. session.completed).
+                    items:
+                      type: string
+                    type: array
+                  secretRef:
+                    description: secretRef references a Secret key holding the callback
+                      bearer token.
+                    properties:
+                      key:
+                        description: The key of the secret to select from.  Must be
+                          a valid secret key.
+                        type: string
+                      name:
+                        default: ""
+                        description: |-
+                          Name of the referent.
+                          This field is effectively required, but due to backwards compatibility is
+                          allowed to be empty. Instances of this type with an empty value here are
+                          almost certainly wrong.
+                          More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                        type: string
+                      optional:
+                        description: Specify whether the Secret or its key must be
+                          defined
+                        type: boolean
+                    required:
+                    - key
+                    type: object
+                    x-kubernetes-map-type: atomic
+                  url:
+                    description: url receives session lifecycle events via HTTP POST.
+                    type: string
+                type: object
+              desiredState:
+                default: Running
+                description: |-
+                  desiredState is the declarative lifecycle control: Running (default),
+                  Paused, or Cancelled.
+                enum:
+                - Running
+                - Paused
+                - Cancelled
+                type: string
+              environmentRef:
+                description: |-
+                  environmentRef references the AgentEnvironment this session runs in.
+                  Setting it (or execution) opts the session into the event-mode lifecycle.
+                properties:
+                  name:
+                    default: ""
+                    description: |-
+                      Name of the referent.
+                      This field is effectively required, but due to backwards compatibility is
+                      allowed to be empty. Instances of this type with an empty value here are
+                      almost certainly wrong.
+                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                    type: string
+                type: object
+                x-kubernetes-map-type: atomic
+              execution:
+                description: execution configures event-mode execution behavior.
+                properties:
+                  autoStart:
+                    default: true
+                    description: autoStart starts processing as soon as the session
+                      is Running.
+                    type: boolean
+                  interruptible:
+                    default: true
+                    description: interruptible allows the session to be interrupted
+                      mid-run.
+                    type: boolean
+                  mode:
+                    default: asynchronous
+                    description: mode selects the execution mode.
+                    enum:
+                    - asynchronous
+                    - sync
+                    type: string
+                  resumable:
+                    default: true
+                    description: resumable allows the session to resume from checkpoint.
+                    type: boolean
+                  streamProtocol:
+                    default: sse
+                    description: streamProtocol selects the event stream protocol.
+                    enum:
+                    - sse
+                    type: string
+                type: object
               idleTimeoutSeconds:
                 description: idleTimeoutSeconds is the inactivity window after which
                   the session idles.
                 format: int64
                 type: integer
+              input:
+                description: input carries the initial user message.
+                properties:
+                  initialMessage:
+                    description: initialMessage is the first user message enqueued
+                      at session start.
+                    type: string
+                type: object
+              retention:
+                description: retention configures event and artifact retention windows.
+                properties:
+                  artifactRetentionSeconds:
+                    description: artifactRetentionSeconds bounds how long artifacts
+                      are kept.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  eventRetentionSeconds:
+                    description: eventRetentionSeconds bounds how long events are
+                      kept.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                type: object
+              runtimeRef:
+                description: runtimeRef references an AgentRuntime (reserved for phase
+                  2.5).
+                properties:
+                  name:
+                    default: ""
+                    description: |-
+                      Name of the referent.
+                      This field is effectively required, but due to backwards compatibility is
+                      allowed to be empty. Instances of this type with an empty value here are
+                      almost certainly wrong.
+                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                    type: string
+                type: object
+                x-kubernetes-map-type: atomic
             required:
             - agentRef
             type: object
@@ -135,13 +269,35 @@ spec:
                   - type
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
               contextPath:
                 description: contextPath is the session directory on the shared PVC.
+                type: string
+              eventSequence:
+                description: eventSequence is the last appended event sequence number.
+                format: int64
+                type: integer
+              expiryTime:
+                description: |-
+                  expiryTime is the snapshot of creationTimestamp plus the environment's
+                  lifecycle.maxLifetimeSeconds, taken when the environment resolves. It
+                  outlives the environment so lifetime expiry still fires after the
+                  referenced AgentEnvironment is deleted.
+                format: date-time
                 type: string
               lastActiveTime:
                 description: lastActiveTime is the last observed task activity in
                   this session.
                 format: date-time
+                type: string
+              lastCheckpointID:
+                description: lastCheckpointID points at the most recent harness checkpoint.
+                type: string
+              lastEventID:
+                description: lastEventID points at the most recent event in the event
+                  store.
                 type: string
               observedGeneration:
                 description: observedGeneration is the spec generation last reconciled.
@@ -151,6 +307,44 @@ spec:
                 description: phase is the coarse session lifecycle state (Active or
                   Idle).
                 type: string
+              sandbox:
+                description: sandbox reports the session-owned sandbox state.
+                properties:
+                  endpoint:
+                    description: endpoint is the sandbox address once Ready.
+                    type: string
+                  name:
+                    description: name is the Sandbox object name.
+                    type: string
+                  phase:
+                    description: phase is the sandbox lifecycle state (Provisioning,
+                      Ready, Failed).
+                    type: string
+                type: object
+              sessionID:
+                description: sessionID is the platform session identifier (event-mode
+                  sessions).
+                type: string
+              usage:
+                description: usage aggregates session consumption.
+                properties:
+                  estimatedCost:
+                    description: estimatedCost is the cumulative cost as a decimal
+                      string.
+                    type: string
+                  inputTokens:
+                    description: inputTokens is the cumulative prompt token count.
+                    format: int64
+                    type: integer
+                  outputTokens:
+                    description: outputTokens is the cumulative completion token count.
+                    format: int64
+                    type: integer
+                  toolCalls:
+                    description: toolCalls is the cumulative tool invocation count.
+                    format: int64
+                    type: integer
+                type: object
             type: object
         type: object
     served: true

@@ -22,6 +22,28 @@ import (
 const (
 	SessionPhaseActive = "Active"
 	SessionPhaseIdle   = "Idle"
+
+	SessionPhasePending   = "Pending"
+	SessionPhaseStarting  = "Starting"
+	SessionPhaseRunning   = "Running"
+	SessionPhasePausing   = "Pausing"
+	SessionPhasePaused    = "Paused"
+	SessionPhaseResuming  = "Resuming"
+	SessionPhaseCompleted = "Completed"
+	SessionPhaseFailed    = "Failed"
+	SessionPhaseCancelled = "Cancelled"
+	SessionPhaseExpired   = "Expired"
+
+	DesiredStateRunning   = "Running"
+	DesiredStatePaused    = "Paused"
+	DesiredStateCancelled = "Cancelled"
+
+	ConditionEnvironmentNotReady = "EnvironmentNotReady"
+	ConditionSessionNotRunning   = "SessionNotRunning"
+	// ConditionEventStoreReady reports whether lifecycle events reach the
+	// event store. False means an append failed; the session is demoted to a
+	// recoverable Failed phase and retried until the store recovers.
+	ConditionEventStoreReady = "EventStoreReady"
 )
 
 type AgentSessionSpec struct {
@@ -31,6 +53,118 @@ type AgentSessionSpec struct {
 	// idleTimeoutSeconds is the inactivity window after which the session idles.
 	// +optional
 	IdleTimeoutSeconds *int64 `json:"idleTimeoutSeconds,omitempty"`
+	// environmentRef references the AgentEnvironment this session runs in.
+	// Setting it (or execution) opts the session into the event-mode lifecycle.
+	// +optional
+	EnvironmentRef *corev1.LocalObjectReference `json:"environmentRef,omitempty"`
+	// runtimeRef references an AgentRuntime (reserved for phase 2.5).
+	// +optional
+	RuntimeRef *corev1.LocalObjectReference `json:"runtimeRef,omitempty"`
+	// input carries the initial user message.
+	// +optional
+	Input *SessionInput `json:"input,omitempty"`
+	// execution configures event-mode execution behavior.
+	// +optional
+	Execution *SessionExecution `json:"execution,omitempty"`
+	// desiredState is the declarative lifecycle control: Running (default),
+	// Paused, or Cancelled.
+	// +kubebuilder:validation:Enum=Running;Paused;Cancelled
+	// +kubebuilder:default=Running
+	// +optional
+	DesiredState string `json:"desiredState,omitempty"`
+	// retention configures event and artifact retention windows.
+	// +optional
+	Retention *SessionRetention `json:"retention,omitempty"`
+	// callback posts terminal session events to an external URL.
+	// +optional
+	Callback *SessionCallback `json:"callback,omitempty"`
+}
+
+// SessionInput carries the initial user message for a session.
+type SessionInput struct {
+	// initialMessage is the first user message enqueued at session start.
+	// +optional
+	InitialMessage string `json:"initialMessage,omitempty"`
+}
+
+// SessionExecution configures event-mode execution behavior.
+type SessionExecution struct {
+	// mode selects the execution mode.
+	// +kubebuilder:validation:Enum=asynchronous;sync
+	// +kubebuilder:default=asynchronous
+	// +optional
+	Mode string `json:"mode,omitempty"`
+	// streamProtocol selects the event stream protocol.
+	// +kubebuilder:validation:Enum=sse
+	// +kubebuilder:default=sse
+	// +optional
+	StreamProtocol string `json:"streamProtocol,omitempty"`
+	// interruptible allows the session to be interrupted mid-run.
+	// +kubebuilder:default=true
+	// +optional
+	Interruptible *bool `json:"interruptible,omitempty"`
+	// resumable allows the session to resume from checkpoint.
+	// +kubebuilder:default=true
+	// +optional
+	Resumable *bool `json:"resumable,omitempty"`
+	// autoStart starts processing as soon as the session is Running.
+	// +kubebuilder:default=true
+	// +optional
+	AutoStart *bool `json:"autoStart,omitempty"`
+}
+
+// SessionRetention configures retention windows (seconds).
+type SessionRetention struct {
+	// eventRetentionSeconds bounds how long events are kept.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	EventRetentionSeconds *int64 `json:"eventRetentionSeconds,omitempty"`
+	// artifactRetentionSeconds bounds how long artifacts are kept.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	ArtifactRetentionSeconds *int64 `json:"artifactRetentionSeconds,omitempty"`
+}
+
+// SessionCallback posts terminal session events to an external URL.
+type SessionCallback struct {
+	// url receives session lifecycle events via HTTP POST.
+	// +optional
+	URL string `json:"url,omitempty"`
+	// events lists the event types to deliver (e.g. session.completed).
+	// +optional
+	Events []string `json:"events,omitempty"`
+	// secretRef references a Secret key holding the callback bearer token.
+	// +optional
+	SecretRef *corev1.SecretKeySelector `json:"secretRef,omitempty"`
+}
+
+// SessionSandboxStatus reports the session-owned sandbox.
+type SessionSandboxStatus struct {
+	// phase is the sandbox lifecycle state (Provisioning, Ready, Failed).
+	// +optional
+	Phase string `json:"phase,omitempty"`
+	// name is the Sandbox object name.
+	// +optional
+	Name string `json:"name,omitempty"`
+	// endpoint is the sandbox address once Ready.
+	// +optional
+	Endpoint string `json:"endpoint,omitempty"`
+}
+
+// SessionUsage aggregates session consumption (populated from phase 2 on).
+type SessionUsage struct {
+	// inputTokens is the cumulative prompt token count.
+	// +optional
+	InputTokens int64 `json:"inputTokens,omitempty"`
+	// outputTokens is the cumulative completion token count.
+	// +optional
+	OutputTokens int64 `json:"outputTokens,omitempty"`
+	// toolCalls is the cumulative tool invocation count.
+	// +optional
+	ToolCalls int64 `json:"toolCalls,omitempty"`
+	// estimatedCost is the cumulative cost as a decimal string.
+	// +optional
+	EstimatedCost string `json:"estimatedCost,omitempty"`
 }
 
 type AgentSessionStatus struct {
@@ -50,8 +184,34 @@ type AgentSessionStatus struct {
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 	// conditions represent the latest available observations of the session's state.
+	// +listType=map
+	// +listMapKey=type
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+	// sessionID is the platform session identifier (event-mode sessions).
+	// +optional
+	SessionID string `json:"sessionID,omitempty"`
+	// eventSequence is the last appended event sequence number.
+	// +optional
+	EventSequence int64 `json:"eventSequence,omitempty"`
+	// lastEventID points at the most recent event in the event store.
+	// +optional
+	LastEventID string `json:"lastEventID,omitempty"`
+	// lastCheckpointID points at the most recent harness checkpoint.
+	// +optional
+	LastCheckpointID string `json:"lastCheckpointID,omitempty"`
+	// sandbox reports the session-owned sandbox state.
+	// +optional
+	Sandbox *SessionSandboxStatus `json:"sandbox,omitempty"`
+	// usage aggregates session consumption.
+	// +optional
+	Usage *SessionUsage `json:"usage,omitempty"`
+	// expiryTime is the snapshot of creationTimestamp plus the environment's
+	// lifecycle.maxLifetimeSeconds, taken when the environment resolves. It
+	// outlives the environment so lifetime expiry still fires after the
+	// referenced AgentEnvironment is deleted.
+	// +optional
+	ExpiryTime *metav1.Time `json:"expiryTime,omitempty"`
 }
 
 // +genclient
@@ -83,4 +243,11 @@ type AgentSessionList struct {
 
 func init() {
 	SchemeBuilder.Register(&AgentSession{}, &AgentSessionList{})
+}
+
+// IsEventMode reports whether the session opted into the event-driven
+// lifecycle (environmentRef or execution set). Legacy sessions keep the
+// Active/Idle PVC-continuity semantics.
+func (s *AgentSession) IsEventMode() bool {
+	return s.Spec.EnvironmentRef != nil || s.Spec.Execution != nil
 }

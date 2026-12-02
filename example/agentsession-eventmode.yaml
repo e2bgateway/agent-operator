@@ -1,0 +1,14 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentSession
+metadata:
+  name: coding-session-001
+spec:
+  agentRef:
+    name: coding-agent
+  environmentRef:
+    name: coding-environment
+  input:
+    initialMessage: "Inspect the repository and propose a migration plan."
+  execution:
+    mode: asynchronous
+  desiredState: Running

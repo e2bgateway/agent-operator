@@ -6,3 +6,4 @@ resources:
   - agent.managed.io_agentrevisions.yaml
   - agent.managed.io_agentpolicies.yaml
   - agent.managed.io_agentquotas.yaml
+  - agent.managed.io_agentenvironments.yaml

@@ -72,7 +72,7 @@ func (r *AgentPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			np.Spec = networkingv1.NetworkPolicySpec{
 				PodSelector: metav1.LabelSelector{MatchLabels: lbls},
 				PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
-				Egress:      buildEgress(p.Spec.Egress),
+				Egress:      BuildEgress(p.Spec.Egress),
 			}
 			return controllerutil.SetControllerReference(a, np, r.Scheme)
 		})
@@ -83,7 +83,7 @@ func (r *AgentPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// Delete NPs this policy created for now-unmatched agents. M3 limitation:
 	// this removes ANY *-egress NP in the namespace not matched by this
 	// policy, including ones owned by other policies (single-policy-per-agent
-	// demo scope).
+	// demo scope). Environment-labeled NPs are exempt (see below).
 	var nps networkingv1.NetworkPolicyList
 	if err := r.Client.List(ctx, &nps, client.InNamespace(p.Namespace)); err != nil {
 		return ctrl.Result{}, err
@@ -91,6 +91,14 @@ func (r *AgentPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	for i := range nps.Items {
 		np := &nps.Items[i]
 		if !strings.HasSuffix(np.Name, "-egress") || matched[strings.TrimSuffix(np.Name, "-egress")] {
+			continue
+		}
+		// Skip environment-owned egress NPs: deleting them (even briefly,
+		// until the environment controller recreates them) opens a
+		// default-allow egress window. Mirror environment.EnvironmentLabel
+		// inline: pkg/environment imports governance (BuildEgress), so
+		// governance must not import pkg/environment.
+		if _, ok := np.Labels["agent.managed.io/environment"]; ok {
 			continue
 		}
 		if err := r.Client.Delete(ctx, np); err != nil {
@@ -104,7 +112,8 @@ func (r *AgentPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	return ctrl.Result{}, nil
 }
 
-func buildEgress(rules []agentv1alpha1.EgressRule) []networkingv1.NetworkPolicyEgressRule {
+// BuildEgress renders CIDR egress rules into NetworkPolicy egress rules.
+func BuildEgress(rules []agentv1alpha1.EgressRule) []networkingv1.NetworkPolicyEgressRule {
 	out := make([]networkingv1.NetworkPolicyEgressRule, 0, len(rules))
 	for _, r := range rules {
 		rule := networkingv1.NetworkPolicyEgressRule{

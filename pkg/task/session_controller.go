@@ -28,6 +28,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
+	"github.com/e2bgateway/agent-operator/pkg/events"
 )
 
 const SessionDirRoot = "/data/sessions"
@@ -35,11 +36,20 @@ const SessionDirRoot = "/data/sessions"
 type AgentSessionReconciler struct {
 	Client client.Client
 	Scheme *runtime.Scheme
+	// RESTMapper gates sandbox provisioning for event-mode sessions; nil
+	// skips the sandbox gate (registrations that do not exercise sandboxes).
+	RESTMapper meta.RESTMapper
+	// Events is the session event store (production: events.HTTPStore against
+	// the operator-managed event-api data plane; tests: memory store). nil
+	// skips all event paths, preserving legacy behavior (enabled in P2-5).
+	Events events.EventStore
 }
 
 // +kubebuilder:rbac:groups=agent.managed.io,resources=agentsessions,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=agent.managed.io,resources=agentsessions/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=agent.managed.io,resources=managedagents,verbs=get;list;watch
+// +kubebuilder:rbac:groups=agent.managed.io,resources=agentenvironments,verbs=get;list;watch
+// +kubebuilder:rbac:groups=agents.x-k8s.io,resources=sandboxes,verbs=get;list;watch;create;update;patch;delete
 
 func (r *AgentSessionReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var s agentv1alpha1.AgentSession
@@ -47,7 +57,13 @@ func (r *AgentSessionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if !s.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, nil
+		// Always finalize: a session may have switched event-mode → legacy
+		// before deletion while still carrying the cleanup finalizer.
+		// finalizeSession no-ops (releases nothing) without the finalizer.
+		return r.finalizeSession(ctx, &s)
+	}
+	if s.IsEventMode() {
+		return r.reconcileEventMode(ctx, &s)
 	}
 
 	var a agentv1alpha1.ManagedAgent

@@ -30,6 +30,7 @@ rules:
 - apiGroups:
   - agent.managed.io
   resources:
+  - agentenvironments
   - agentpolicies
   - agentquotas
   - agentrevisions
@@ -48,6 +49,7 @@ rules:
 - apiGroups:
   - agent.managed.io
   resources:
+  - agentenvironments/status
   - agentpolicies/status
   - agentquotas/status
   - agentrevisions/status
@@ -63,6 +65,18 @@ rules:
   - agents.x-k8s.io
   resources:
   - sandboxes
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - apps
+  resources:
+  - deployments
   verbs:
   - create
   - get

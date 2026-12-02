@@ -125,6 +125,7 @@ func (r *ManagedAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		if err := r.Client.Get(ctx, types.NamespacedName{Name: a.Spec.PolicyRef.Name, Namespace: a.Namespace}, &pol); err == nil {
 			opts.AllowedTools = pol.Spec.AllowedTools
 			opts.OutputFilter = pol.Spec.OutputFilter
+			opts.DeniedTools = pol.Spec.DeniedTools
 			caps = pol.Spec.ResourceCaps
 		} else if !apierrors.IsNotFound(err) {
 			return ctrl.Result{}, err

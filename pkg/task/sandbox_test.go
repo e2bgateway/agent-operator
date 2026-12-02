@@ -142,6 +142,102 @@ func TestEnsureSandboxLifecycle(t *testing.T) {
 	require.Equal(t, "10.9.8.7:8080", endpoint)
 }
 
+// A session-owned sandbox must carry the environment/session labels the
+// NetworkPolicy selectors depend on, with the AgentSession as controller
+// owner. nil extraLabels must keep the legacy metadata shape (no labels key).
+func TestEnsureSandboxFromTemplateExtraLabels(t *testing.T) {
+	skipWithoutEnvtest(t)
+	createSandboxTemplate(t, "lbl-tmpl", "default")
+	// owner must be a real object: ownerRef needs a live UID.
+	s := &agentv1alpha1.AgentSession{
+		ObjectMeta: metav1.ObjectMeta{Name: "lbl-sess", Namespace: "default"},
+		Spec:       agentv1alpha1.AgentSessionSpec{AgentRef: corev1.LocalObjectReference{Name: "a"}},
+	}
+	require.NoError(t, k8sClient.Create(ctx, s))
+	endpoint, ready, err := EnsureSandboxFromTemplate(ctx, k8sClient, mgrRef.GetRESTMapper(), s,
+		"lbl-sess-sbx", "default", "lbl-tmpl",
+		map[string]string{"agent.managed.io/environment": "env-x", "agent.managed.io/session": "lbl-sess"})
+	require.NoError(t, err)
+	require.False(t, ready)
+	require.Empty(t, endpoint)
+
+	sb := &unstructured.Unstructured{}
+	sb.SetGroupVersionKind(SandboxGVK)
+	require.NoError(t, k8sClient.Get(ctx, types.NamespacedName{Name: "lbl-sess-sbx", Namespace: "default"}, sb))
+	require.Equal(t, "env-x", sb.GetLabels()["agent.managed.io/environment"], "sandbox must carry the environment label")
+	require.Equal(t, "lbl-sess", sb.GetLabels()["agent.managed.io/session"])
+	owners := sb.GetOwnerReferences()
+	require.Len(t, owners, 1)
+	require.Equal(t, "AgentSession", owners[0].Kind)
+
+	// nil extraLabels: no labels key added (legacy behavior byte-identical).
+	_, _, err = EnsureSandboxFromTemplate(ctx, k8sClient, mgrRef.GetRESTMapper(), s,
+		"lbl-sess-plain", "default", "lbl-tmpl", nil)
+	require.NoError(t, err)
+	plain := &unstructured.Unstructured{}
+	plain.SetGroupVersionKind(SandboxGVK)
+	require.NoError(t, k8sClient.Get(ctx, types.NamespacedName{Name: "lbl-sess-plain", Namespace: "default"}, plain))
+	_, found, _ := unstructured.NestedMap(plain.Object, "metadata", "labels")
+	require.False(t, found, "nil extraLabels must not add a labels key")
+}
+
+// C1: upstream agent-sandbox builds Pod labels exclusively from
+// spec.podTemplate.metadata.labels, so extraLabels must be merged there too
+// (the egress NetworkPolicy selects Pods, not the Sandbox CR). Existing
+// template labels must not be overwritten; nil extraLabels must leave the
+// copied podTemplate untouched.
+func TestEnsureSandboxFromTemplatePodTemplateLabels(t *testing.T) {
+	skipWithoutEnvtest(t)
+	tmpl := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "extensions.agents.x-k8s.io/v1beta1",
+		"kind":       "SandboxTemplate",
+		"metadata":   map[string]any{"name": "ptlbl-tmpl", "namespace": "default"},
+		"spec": map[string]any{
+			"podTemplate": map[string]any{
+				"metadata": map[string]any{
+					"labels": map[string]any{"team": "platform"},
+				},
+				"spec": map[string]any{
+					"containers": []any{map[string]any{
+						"name":  "runtime",
+						"image": "mock-runtime:dev",
+					}},
+				},
+			},
+		},
+	}}
+	require.NoError(t, k8sClient.Create(ctx, tmpl))
+	s := &agentv1alpha1.AgentSession{
+		ObjectMeta: metav1.ObjectMeta{Name: "ptlbl-sess", Namespace: "default"},
+		Spec:       agentv1alpha1.AgentSessionSpec{AgentRef: corev1.LocalObjectReference{Name: "a"}},
+	}
+	require.NoError(t, k8sClient.Create(ctx, s))
+	_, _, err := EnsureSandboxFromTemplate(ctx, k8sClient, mgrRef.GetRESTMapper(), s,
+		"ptlbl-sess-sbx", "default", "ptlbl-tmpl",
+		map[string]string{"agent.managed.io/environment": "env-y", "agent.managed.io/session": "ptlbl-sess", "team": "must-not-win"})
+	require.NoError(t, err)
+
+	sb := &unstructured.Unstructured{}
+	sb.SetGroupVersionKind(SandboxGVK)
+	require.NoError(t, k8sClient.Get(ctx, types.NamespacedName{Name: "ptlbl-sess-sbx", Namespace: "default"}, sb))
+	podLabels, found, err := unstructured.NestedStringMap(sb.Object, "spec", "podTemplate", "metadata", "labels")
+	require.NoError(t, err)
+	require.True(t, found, "podTemplate metadata.labels must exist so Pods carry the NP selector labels")
+	require.Equal(t, "env-y", podLabels["agent.managed.io/environment"])
+	require.Equal(t, "ptlbl-sess", podLabels["agent.managed.io/session"])
+	require.Equal(t, "platform", podLabels["team"], "existing template labels must not be overwritten")
+
+	// nil extraLabels: the copied podTemplate keeps exactly its own labels.
+	_, _, err = EnsureSandboxFromTemplate(ctx, k8sClient, mgrRef.GetRESTMapper(), s,
+		"ptlbl-plain", "default", "ptlbl-tmpl", nil)
+	require.NoError(t, err)
+	plain := &unstructured.Unstructured{}
+	plain.SetGroupVersionKind(SandboxGVK)
+	require.NoError(t, k8sClient.Get(ctx, types.NamespacedName{Name: "ptlbl-plain", Namespace: "default"}, plain))
+	plainLabels, _, _ := unstructured.NestedStringMap(plain.Object, "spec", "podTemplate", "metadata", "labels")
+	require.Equal(t, map[string]string{"team": "platform"}, plainLabels)
+}
+
 func TestSandboxCRDAvailable(t *testing.T) {
 	skipWithoutEnvtest(t)
 	ok, err := SandboxCRDAvailable(mgrRef.GetRESTMapper())

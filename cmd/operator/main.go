@@ -16,6 +16,7 @@ package main
 
 import (
 	"flag"
+	"fmt"
 	"os"
 	"time"
 
@@ -32,6 +33,9 @@ import (
 	"github.com/e2bgateway/agent-operator/internal/metrics"
 	agentctrl "github.com/e2bgateway/agent-operator/pkg/agent"
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
+	envctrl "github.com/e2bgateway/agent-operator/pkg/environment"
+	"github.com/e2bgateway/agent-operator/pkg/eventapi"
+	"github.com/e2bgateway/agent-operator/pkg/events"
 	govctrl "github.com/e2bgateway/agent-operator/pkg/governance"
 	pkgruntime "github.com/e2bgateway/agent-operator/pkg/runtime"
 	taskctrl "github.com/e2bgateway/agent-operator/pkg/task"
@@ -53,6 +57,20 @@ func main() {
 	flag.Float64Var(&memlimitRatio, "auto-gomemlimit-ratio", 0.0, "The ratio of reserved GOMEMLIMIT memory to the detected maximum container or system memory. The value should be greater than 0.0 and less than 1.0. Default: 0.0 (disabled).")
 	var leaderElect bool
 	flag.BoolVar(&leaderElect, "leader-elect", false, "Enable leader election for controller manager. Enabling this will ensure there is only one active controller manager.")
+	// Event API data plane (Phase 2): the operator renders a singleton
+	// agent-event-api Deployment/Service and controllers reach it via
+	// events.HTTPStore. --event-api-disabled keeps the legacy behavior
+	// (no data plane, Reconciler.Events=nil).
+	eventAPIImage := flag.String("event-api-image", eventapi.DefaultImage, "event-api data-plane image rendered by the operator")
+	defaultNS := os.Getenv("POD_NAMESPACE")
+	if defaultNS == "" {
+		defaultNS = eventapi.DefaultNamespace
+	}
+	eventAPINamespace := flag.String("event-api-namespace", defaultNS, "namespace for the operator-managed event-api Deployment/Service (defaults to POD_NAMESPACE)")
+	eventAPIPort := flag.Int("event-api-port", eventapi.DefaultPort, "event-api HTTP/SSE listen port")
+	eventStoreBackend := flag.String("event-store-backend", "memory", "event store backend for the event-api data plane (memory|postgres)")
+	eventStoreDSNSecret := flag.String("event-store-dsn-secret", "", "Secret (key \"dsn\") holding the event store DSN, mounted into event-api (required for postgres)")
+	eventAPIDisabled := flag.Bool("event-api-disabled", false, "disable the operator-managed event-api data plane (legacy behavior: controllers run without an event store)")
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -73,6 +91,36 @@ func main() {
 		ctrl.Log.Error(err, "unable to start manager")
 		os.Exit(1)
 	}
+
+	// Event API data plane: render the singleton (leader-elected) and build
+	// the HTTPStore the session/task controllers use. Disabled → Events=nil,
+	// which keeps every legacy code path unchanged.
+	var eventStore events.EventStore
+	if !*eventAPIDisabled {
+		if *eventStoreBackend != "memory" && *eventStoreBackend != "postgres" {
+			ctrl.Log.Error(fmt.Errorf("unknown event store backend %q (want memory or postgres)", *eventStoreBackend), "invalid --event-store-backend")
+			os.Exit(1)
+		}
+		if *eventStoreBackend == "postgres" && *eventStoreDSNSecret == "" {
+			ctrl.Log.Error(fmt.Errorf("postgres backend requires --event-store-dsn-secret"), "invalid event store configuration")
+			os.Exit(1)
+		}
+		if err := mgr.Add(&eventapi.Renderer{
+			Client: mgr.GetClient(),
+			Options: eventapi.Options{
+				Image:         *eventAPIImage,
+				Namespace:     *eventAPINamespace,
+				Backend:       *eventStoreBackend,
+				DSNSecretName: *eventStoreDSNSecret,
+				Port:          *eventAPIPort,
+			},
+		}); err != nil {
+			ctrl.Log.Error(err, "unable to register event-api renderer")
+			os.Exit(1)
+		}
+		eventStore = events.NewHTTPStore(fmt.Sprintf("http://%s.%s.svc:%d", eventapi.Name, *eventAPINamespace, *eventAPIPort))
+	}
+
 	if err := (&agentctrl.ManagedAgentReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme(), RESTMapper: mgr.GetRESTMapper()}).SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to create controller", "controller", "ManagedAgent")
 		os.Exit(1)
@@ -81,7 +129,7 @@ func main() {
 		ctrl.Log.Error(err, "unable to create controller", "controller", "AgentTool")
 		os.Exit(1)
 	}
-	if err := (&taskctrl.AgentSessionReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme()}).SetupWithManager(mgr); err != nil {
+	if err := (&taskctrl.AgentSessionReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme(), RESTMapper: mgr.GetRESTMapper(), Events: eventStore}).SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to create controller", "controller", "AgentSession")
 		os.Exit(1)
 	}
@@ -93,6 +141,7 @@ func main() {
 			Runtime: pkgruntime.NewClient(10 * time.Second),
 			URLFor:  taskctrl.DefaultURL,
 		},
+		Events: eventStore,
 	}).SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to create controller", "controller", "AgentTask")
 		os.Exit(1)
@@ -103,6 +152,10 @@ func main() {
 	}
 	if err := (&govctrl.AgentQuotaReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme()}).SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to create controller", "controller", "AgentQuota")
+		os.Exit(1)
+	}
+	if err := (&envctrl.AgentEnvironmentReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme(), RESTMapper: mgr.GetRESTMapper()}).SetupWithManager(mgr); err != nil {
+		ctrl.Log.Error(err, "unable to create controller", "controller", "AgentEnvironment")
 		os.Exit(1)
 	}
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {

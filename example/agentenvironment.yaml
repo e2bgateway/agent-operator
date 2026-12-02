@@ -1,0 +1,24 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentEnvironment
+metadata:
+  name: coding-environment
+spec:
+  mode: self-hosted
+  sandbox:
+    templateRef:
+      name: coding-sandbox
+  network:
+    # allowedDomains is recorded but NOT enforced yet: domain-level egress
+    # filtering lands with the egress gateway in a later phase.
+    allowedDomains:
+      - api.anthropic.com
+      - github.com
+    # allowedCIDRs is enforced today: it renders the <env>-egress
+    # NetworkPolicy selecting sandbox Pods labeled
+    # agent.managed.io/environment=<environment name>.
+    # allowedCIDRs:
+    #   - 10.0.0.0/8
+  lifecycle:
+    idleTimeoutSeconds: 1800
+    maxLifetimeSeconds: 86400
+    cleanupPolicy: delete

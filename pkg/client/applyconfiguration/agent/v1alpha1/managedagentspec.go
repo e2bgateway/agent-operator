@@ -45,6 +45,21 @@ type ManagedAgentSpecApplyConfiguration struct {
 	Resources *v1.ResourceRequirements `json:"resources,omitempty"`
 	// revisionHistoryLimit bounds retained controller revisions.
 	RevisionHistoryLimit *int32 `json:"revisionHistoryLimit,omitempty"`
+	// systemPromptRef references a ConfigMap holding the system prompt under
+	// key "system-prompt"; used when systemPrompt is empty.
+	SystemPromptRef *v1.LocalObjectReference `json:"systemPromptRef,omitempty"`
+	// harness opts the agent into platform-harness Session/Event mode.
+	Harness *HarnessSpecApplyConfiguration `json:"harness,omitempty"`
+	// runtimeRef references an AgentRuntime describing the agent implementation
+	// (reserved; the AgentRuntime CRD arrives in phase 2.5).
+	RuntimeRef *v1.LocalObjectReference `json:"runtimeRef,omitempty"`
+	// environmentRef references the default AgentEnvironment for sessions.
+	EnvironmentRef *v1.LocalObjectReference `json:"environmentRef,omitempty"`
+	// sessionDefaults sets default session behavior.
+	SessionDefaults *SessionDefaultsApplyConfiguration `json:"sessionDefaults,omitempty"`
+	// quotaRef references the AgentQuota governing this agent (admission still
+	// reads the namespace "default" quota; the ref is recorded for governance).
+	QuotaRef *v1.LocalObjectReference `json:"quotaRef,omitempty"`
 }
 
 // ManagedAgentSpecApplyConfiguration constructs a declarative configuration of the ManagedAgentSpec type for use with
@@ -135,5 +150,53 @@ func (b *ManagedAgentSpecApplyConfiguration) WithResources(value v1.ResourceRequ
 // If called multiple times, the RevisionHistoryLimit field is set to the value of the last call.
 func (b *ManagedAgentSpecApplyConfiguration) WithRevisionHistoryLimit(value int32) *ManagedAgentSpecApplyConfiguration {
 	b.RevisionHistoryLimit = &value
+	return b
+}
+
+// WithSystemPromptRef sets the SystemPromptRef field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the SystemPromptRef field is set to the value of the last call.
+func (b *ManagedAgentSpecApplyConfiguration) WithSystemPromptRef(value v1.LocalObjectReference) *ManagedAgentSpecApplyConfiguration {
+	b.SystemPromptRef = &value
+	return b
+}
+
+// WithHarness sets the Harness field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Harness field is set to the value of the last call.
+func (b *ManagedAgentSpecApplyConfiguration) WithHarness(value *HarnessSpecApplyConfiguration) *ManagedAgentSpecApplyConfiguration {
+	b.Harness = value
+	return b
+}
+
+// WithRuntimeRef sets the RuntimeRef field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the RuntimeRef field is set to the value of the last call.
+func (b *ManagedAgentSpecApplyConfiguration) WithRuntimeRef(value v1.LocalObjectReference) *ManagedAgentSpecApplyConfiguration {
+	b.RuntimeRef = &value
+	return b
+}
+
+// WithEnvironmentRef sets the EnvironmentRef field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the EnvironmentRef field is set to the value of the last call.
+func (b *ManagedAgentSpecApplyConfiguration) WithEnvironmentRef(value v1.LocalObjectReference) *ManagedAgentSpecApplyConfiguration {
+	b.EnvironmentRef = &value
+	return b
+}
+
+// WithSessionDefaults sets the SessionDefaults field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the SessionDefaults field is set to the value of the last call.
+func (b *ManagedAgentSpecApplyConfiguration) WithSessionDefaults(value *SessionDefaultsApplyConfiguration) *ManagedAgentSpecApplyConfiguration {
+	b.SessionDefaults = value
+	return b
+}
+
+// WithQuotaRef sets the QuotaRef field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the QuotaRef field is set to the value of the last call.
+func (b *ManagedAgentSpecApplyConfiguration) WithQuotaRef(value v1.LocalObjectReference) *ManagedAgentSpecApplyConfiguration {
+	b.QuotaRef = &value
 	return b
 }

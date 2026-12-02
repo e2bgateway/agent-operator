@@ -29,6 +29,22 @@ type AgentSessionSpecApplyConfiguration struct {
 	AgentRef *v1.LocalObjectReference `json:"agentRef,omitempty"`
 	// idleTimeoutSeconds is the inactivity window after which the session idles.
 	IdleTimeoutSeconds *int64 `json:"idleTimeoutSeconds,omitempty"`
+	// environmentRef references the AgentEnvironment this session runs in.
+	// Setting it (or execution) opts the session into the event-mode lifecycle.
+	EnvironmentRef *v1.LocalObjectReference `json:"environmentRef,omitempty"`
+	// runtimeRef references an AgentRuntime (reserved for phase 2.5).
+	RuntimeRef *v1.LocalObjectReference `json:"runtimeRef,omitempty"`
+	// input carries the initial user message.
+	Input *SessionInputApplyConfiguration `json:"input,omitempty"`
+	// execution configures event-mode execution behavior.
+	Execution *SessionExecutionApplyConfiguration `json:"execution,omitempty"`
+	// desiredState is the declarative lifecycle control: Running (default),
+	// Paused, or Cancelled.
+	DesiredState *string `json:"desiredState,omitempty"`
+	// retention configures event and artifact retention windows.
+	Retention *SessionRetentionApplyConfiguration `json:"retention,omitempty"`
+	// callback posts terminal session events to an external URL.
+	Callback *SessionCallbackApplyConfiguration `json:"callback,omitempty"`
 }
 
 // AgentSessionSpecApplyConfiguration constructs a declarative configuration of the AgentSessionSpec type for use with
@@ -50,5 +66,61 @@ func (b *AgentSessionSpecApplyConfiguration) WithAgentRef(value v1.LocalObjectRe
 // If called multiple times, the IdleTimeoutSeconds field is set to the value of the last call.
 func (b *AgentSessionSpecApplyConfiguration) WithIdleTimeoutSeconds(value int64) *AgentSessionSpecApplyConfiguration {
 	b.IdleTimeoutSeconds = &value
+	return b
+}
+
+// WithEnvironmentRef sets the EnvironmentRef field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the EnvironmentRef field is set to the value of the last call.
+func (b *AgentSessionSpecApplyConfiguration) WithEnvironmentRef(value v1.LocalObjectReference) *AgentSessionSpecApplyConfiguration {
+	b.EnvironmentRef = &value
+	return b
+}
+
+// WithRuntimeRef sets the RuntimeRef field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the RuntimeRef field is set to the value of the last call.
+func (b *AgentSessionSpecApplyConfiguration) WithRuntimeRef(value v1.LocalObjectReference) *AgentSessionSpecApplyConfiguration {
+	b.RuntimeRef = &value
+	return b
+}
+
+// WithInput sets the Input field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Input field is set to the value of the last call.
+func (b *AgentSessionSpecApplyConfiguration) WithInput(value *SessionInputApplyConfiguration) *AgentSessionSpecApplyConfiguration {
+	b.Input = value
+	return b
+}
+
+// WithExecution sets the Execution field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Execution field is set to the value of the last call.
+func (b *AgentSessionSpecApplyConfiguration) WithExecution(value *SessionExecutionApplyConfiguration) *AgentSessionSpecApplyConfiguration {
+	b.Execution = value
+	return b
+}
+
+// WithDesiredState sets the DesiredState field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the DesiredState field is set to the value of the last call.
+func (b *AgentSessionSpecApplyConfiguration) WithDesiredState(value string) *AgentSessionSpecApplyConfiguration {
+	b.DesiredState = &value
+	return b
+}
+
+// WithRetention sets the Retention field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Retention field is set to the value of the last call.
+func (b *AgentSessionSpecApplyConfiguration) WithRetention(value *SessionRetentionApplyConfiguration) *AgentSessionSpecApplyConfiguration {
+	b.Retention = value
+	return b
+}
+
+// WithCallback sets the Callback field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Callback field is set to the value of the last call.
+func (b *AgentSessionSpecApplyConfiguration) WithCallback(value *SessionCallbackApplyConfiguration) *AgentSessionSpecApplyConfiguration {
+	b.Callback = value
 	return b
 }

@@ -38,6 +38,20 @@ type AgentPolicySpecApplyConfiguration struct {
 	ResourceCaps *corev1.ResourceList `json:"resourceCaps,omitempty"`
 	// outputFilter is passed to the runtime for output filtering.
 	OutputFilter *string `json:"outputFilter,omitempty"`
+	// deniedTools blacklists tool names; denied tools are never rendered into
+	// runtime config, even when allowedTools is empty.
+	DeniedTools []string `json:"deniedTools,omitempty"`
+	// allowedEgressDomains lists permitted outbound domains (additive to the
+	// CIDR-based egress rules; enforcement arrives with the egress gateway).
+	AllowedEgressDomains []string `json:"allowedEgressDomains,omitempty"`
+	// session bounds session lifecycle behavior.
+	Session *SessionPolicyApplyConfiguration `json:"session,omitempty"`
+	// harness bounds platform-harness behavior.
+	Harness *HarnessPolicyApplyConfiguration `json:"harness,omitempty"`
+	// credentials bounds credential providers and projection.
+	Credentials *CredentialPolicyApplyConfiguration `json:"credentials,omitempty"`
+	// approvals declares operations requiring human approval.
+	Approvals *ApprovalPolicyApplyConfiguration `json:"approvals,omitempty"`
 }
 
 // AgentPolicySpecApplyConfiguration constructs a declarative configuration of the AgentPolicySpec type for use with
@@ -90,5 +104,57 @@ func (b *AgentPolicySpecApplyConfiguration) WithResourceCaps(value corev1.Resour
 // If called multiple times, the OutputFilter field is set to the value of the last call.
 func (b *AgentPolicySpecApplyConfiguration) WithOutputFilter(value string) *AgentPolicySpecApplyConfiguration {
 	b.OutputFilter = &value
+	return b
+}
+
+// WithDeniedTools adds the given value to the DeniedTools field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the DeniedTools field.
+func (b *AgentPolicySpecApplyConfiguration) WithDeniedTools(values ...string) *AgentPolicySpecApplyConfiguration {
+	for i := range values {
+		b.DeniedTools = append(b.DeniedTools, values[i])
+	}
+	return b
+}
+
+// WithAllowedEgressDomains adds the given value to the AllowedEgressDomains field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the AllowedEgressDomains field.
+func (b *AgentPolicySpecApplyConfiguration) WithAllowedEgressDomains(values ...string) *AgentPolicySpecApplyConfiguration {
+	for i := range values {
+		b.AllowedEgressDomains = append(b.AllowedEgressDomains, values[i])
+	}
+	return b
+}
+
+// WithSession sets the Session field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Session field is set to the value of the last call.
+func (b *AgentPolicySpecApplyConfiguration) WithSession(value *SessionPolicyApplyConfiguration) *AgentPolicySpecApplyConfiguration {
+	b.Session = value
+	return b
+}
+
+// WithHarness sets the Harness field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Harness field is set to the value of the last call.
+func (b *AgentPolicySpecApplyConfiguration) WithHarness(value *HarnessPolicyApplyConfiguration) *AgentPolicySpecApplyConfiguration {
+	b.Harness = value
+	return b
+}
+
+// WithCredentials sets the Credentials field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Credentials field is set to the value of the last call.
+func (b *AgentPolicySpecApplyConfiguration) WithCredentials(value *CredentialPolicyApplyConfiguration) *AgentPolicySpecApplyConfiguration {
+	b.Credentials = value
+	return b
+}
+
+// WithApprovals sets the Approvals field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Approvals field is set to the value of the last call.
+func (b *AgentPolicySpecApplyConfiguration) WithApprovals(value *ApprovalPolicyApplyConfiguration) *AgentPolicySpecApplyConfiguration {
+	b.Approvals = value
 	return b
 }

@@ -48,6 +48,112 @@ spec:
           spec:
             description: spec defines the desired agent configuration.
             properties:
+              environmentRef:
+                description: environmentRef references the default AgentEnvironment
+                  for sessions.
+                properties:
+                  name:
+                    default: ""
+                    description: |-
+                      Name of the referent.
+                      This field is effectively required, but due to backwards compatibility is
+                      allowed to be empty. Instances of this type with an empty value here are
+                      almost certainly wrong.
+                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                    type: string
+                type: object
+                x-kubernetes-map-type: atomic
+              harness:
+                description: harness opts the agent into platform-harness Session/Event
+                  mode.
+                properties:
+                  context:
+                    description: context configures context-window management.
+                    properties:
+                      checkpointEveryTurns:
+                        description: checkpointEveryTurns sets the checkpoint cadence
+                          in model turns.
+                        format: int32
+                        minimum: 1
+                        type: integer
+                      compaction:
+                        default: automatic
+                        description: compaction selects the context compaction strategy.
+                        enum:
+                        - automatic
+                        - manual
+                        - "off"
+                        type: string
+                    type: object
+                  image:
+                    description: image is the harness container image.
+                    type: string
+                  maxDurationSeconds:
+                    description: maxDurationSeconds bounds a single harness wake window.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  maxTurns:
+                    description: maxTurns bounds model turns per session wake.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  recovery:
+                    description: recovery configures restart-from-checkpoint behavior.
+                    properties:
+                      backoff:
+                        default: exponential
+                        description: backoff selects the retry backoff curve.
+                        enum:
+                        - exponential
+                        - linear
+                        type: string
+                      enabled:
+                        default: true
+                        description: enabled gates checkpoint-based recovery after
+                          harness failure.
+                        type: boolean
+                      maxAttempts:
+                        default: 5
+                        description: maxAttempts bounds recovery retries.
+                        format: int32
+                        minimum: 1
+                        type: integer
+                    type: object
+                  ref:
+                    description: |-
+                      ref references a reusable AgentHarness (reserved; the AgentHarness CRD
+                      arrives in a later phase). Inline fields below are the phase-1 path.
+                    properties:
+                      name:
+                        default: ""
+                        description: |-
+                          Name of the referent.
+                          This field is effectively required, but due to backwards compatibility is
+                          allowed to be empty. Instances of this type with an empty value here are
+                          almost certainly wrong.
+                          More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                        type: string
+                    type: object
+                    x-kubernetes-map-type: atomic
+                  streaming:
+                    description: streaming configures event streaming.
+                    properties:
+                      enabled:
+                        default: true
+                        description: enabled gates streaming output.
+                        type: boolean
+                      protocol:
+                        default: sse
+                        description: protocol selects the stream protocol.
+                        enum:
+                        - sse
+                        type: string
+                    type: object
+                  version:
+                    description: version labels the harness configuration version.
+                    type: string
+                type: object
               image:
                 description: image is the agent runtime container image.
                 type: string
@@ -86,12 +192,46 @@ spec:
                   name:
                     description: name is the model identifier passed to the runtime.
                     type: string
+                  parameters:
+                    description: parameters carries optional model request parameters.
+                    properties:
+                      maxOutputTokens:
+                        description: maxOutputTokens bounds the model response length.
+                        format: int32
+                        type: integer
+                      temperature:
+                        description: temperature is the sampling temperature as a
+                          decimal string, e.g. "0.2".
+                        pattern: ^\d+(\.\d+)?$
+                        type: string
+                    type: object
+                  provider:
+                    description: |-
+                      provider selects the model API family (e.g. anthropic, openai). Empty
+                      means the legacy OpenAI-compatible endpoint contract.
+                    type: string
                 required:
                 - endpoint
                 - name
                 type: object
               policyRef:
                 description: policyRef references an execution policy for tool invocations.
+                properties:
+                  name:
+                    default: ""
+                    description: |-
+                      Name of the referent.
+                      This field is effectively required, but due to backwards compatibility is
+                      allowed to be empty. Instances of this type with an empty value here are
+                      almost certainly wrong.
+                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                    type: string
+                type: object
+                x-kubernetes-map-type: atomic
+              quotaRef:
+                description: |-
+                  quotaRef references the AgentQuota governing this agent (admission still
+                  reads the namespace "default" quota; the ref is recorded for governance).
                 properties:
                   name:
                     default: ""
@@ -173,6 +313,22 @@ spec:
                 description: revisionHistoryLimit bounds retained controller revisions.
                 format: int32
                 type: integer
+              runtimeRef:
+                description: |-
+                  runtimeRef references an AgentRuntime describing the agent implementation
+                  (reserved; the AgentRuntime CRD arrives in phase 2.5).
+                properties:
+                  name:
+                    default: ""
+                    description: |-
+                      Name of the referent.
+                      This field is effectively required, but due to backwards compatibility is
+                      allowed to be empty. Instances of this type with an empty value here are
+                      almost certainly wrong.
+                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                    type: string
+                type: object
+                x-kubernetes-map-type: atomic
               sandbox:
                 description: sandbox optionally configures sandboxed execution (M3).
                 properties:
@@ -194,6 +350,30 @@ spec:
                     x-kubernetes-map-type: atomic
                 required:
                 - templateRef
+                type: object
+              sessionDefaults:
+                description: sessionDefaults sets default session behavior.
+                properties:
+                  idleTimeoutSeconds:
+                    description: idleTimeoutSeconds is the default inactivity window
+                      before auto-pause.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  interruptible:
+                    default: true
+                    description: interruptible allows sessions to be interrupted.
+                    type: boolean
+                  resumable:
+                    default: true
+                    description: resumable allows sessions to resume from checkpoint.
+                    type: boolean
+                  retentionSeconds:
+                    description: retentionSeconds is the default event/session retention
+                      window.
+                    format: int64
+                    minimum: 1
+                    type: integer
                 type: object
               storage:
                 description: storage configures the shared session PVC.
@@ -220,10 +400,30 @@ spec:
               systemPrompt:
                 description: systemPrompt is prepended to every task's runtime configuration.
                 type: string
+              systemPromptRef:
+                description: |-
+                  systemPromptRef references a ConfigMap holding the system prompt under
+                  key "system-prompt"; used when systemPrompt is empty.
+                properties:
+                  name:
+                    default: ""
+                    description: |-
+                      Name of the referent.
+                      This field is effectively required, but due to backwards compatibility is
+                      allowed to be empty. Instances of this type with an empty value here are
+                      almost certainly wrong.
+                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                    type: string
+                type: object
+                x-kubernetes-map-type: atomic
               tools:
                 description: tools lists the AgentTools exposed to this agent's runtime.
                 items:
                   properties:
+                    required:
+                      description: required marks the tool as mandatory for the agent
+                        to become Ready.
+                      type: boolean
                     toolRef:
                       description: toolRef references an AgentTool in the same namespace.
                       properties:
@@ -307,11 +507,46 @@ spec:
                   - type
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
               currentRevision:
                 description: currentRevision is the controller revision currently
                   rolled out.
                 format: int64
                 type: integer
+              endpoints:
+                description: endpoints exposes platform API entrypoints.
+                properties:
+                  sessionAPI:
+                    description: sessionAPI is the relative path of the session API
+                      for this agent.
+                    type: string
+                type: object
+              environment:
+                description: environment reports the resolved default environment
+                  state.
+                properties:
+                  name:
+                    description: name is the resolved AgentEnvironment name.
+                    type: string
+                  ready:
+                    description: ready reports whether the referenced environment
+                      is Ready.
+                    type: boolean
+                type: object
+              harness:
+                description: harness reports observed harness readiness (platform-harness
+                  mode).
+                properties:
+                  ready:
+                    description: ready reports whether the harness configuration is
+                      usable.
+                    type: boolean
+                  version:
+                    description: version is the observed harness configuration version.
+                    type: string
+                type: object
               observedGeneration:
                 description: observedGeneration is the spec generation last reconciled.
                 format: int64

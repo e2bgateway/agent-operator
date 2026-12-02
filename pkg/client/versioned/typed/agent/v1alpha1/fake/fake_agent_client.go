@@ -28,6 +28,10 @@ type FakeAgentV1alpha1 struct {
 	*testing.Fake
 }
 
+func (c *FakeAgentV1alpha1) AgentEnvironments(namespace string) v1alpha1.AgentEnvironmentInterface {
+	return newFakeAgentEnvironments(c, namespace)
+}
+
 func (c *FakeAgentV1alpha1) AgentPolicies(namespace string) v1alpha1.AgentPolicyInterface {
 	return newFakeAgentPolicies(c, namespace)
 }

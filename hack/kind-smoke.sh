@@ -10,6 +10,7 @@ kind create cluster --name "$CLUSTER" --wait 120s
 
 kind load docker-image agent-operator:dev --name "$CLUSTER"
 kind load docker-image mock-runtime:dev --name "$CLUSTER"
+kind load docker-image agent-event-api:dev --name "$CLUSTER"
 
 kubectl apply -k config/default
 kubectl -n agent-system rollout status deployment/agent-operator --timeout=180s

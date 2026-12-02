@@ -42,6 +42,15 @@ type AgentToolSpecApplyConfiguration struct {
 	Enabled *bool `json:"enabled,omitempty"`
 	// approvalPolicy controls whether invocations require human approval.
 	ApprovalPolicy *string `json:"approvalPolicy,omitempty"`
+	// version labels the tool implementation version (snapshotted into
+	// AgentRevision via the agent spec).
+	Version *string `json:"version,omitempty"`
+	// capability describes the tool's permission and network boundary.
+	Capability *ToolCapabilityApplyConfiguration `json:"capability,omitempty"`
+	// execution bounds tool invocation resources.
+	Execution *ToolExecutionApplyConfiguration `json:"execution,omitempty"`
+	// audit configures tool call audit behavior.
+	Audit *ToolAuditApplyConfiguration `json:"audit,omitempty"`
 }
 
 // AgentToolSpecApplyConfiguration constructs a declarative configuration of the AgentToolSpec type for use with
@@ -111,5 +120,37 @@ func (b *AgentToolSpecApplyConfiguration) WithEnabled(value bool) *AgentToolSpec
 // If called multiple times, the ApprovalPolicy field is set to the value of the last call.
 func (b *AgentToolSpecApplyConfiguration) WithApprovalPolicy(value string) *AgentToolSpecApplyConfiguration {
 	b.ApprovalPolicy = &value
+	return b
+}
+
+// WithVersion sets the Version field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Version field is set to the value of the last call.
+func (b *AgentToolSpecApplyConfiguration) WithVersion(value string) *AgentToolSpecApplyConfiguration {
+	b.Version = &value
+	return b
+}
+
+// WithCapability sets the Capability field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Capability field is set to the value of the last call.
+func (b *AgentToolSpecApplyConfiguration) WithCapability(value *ToolCapabilityApplyConfiguration) *AgentToolSpecApplyConfiguration {
+	b.Capability = value
+	return b
+}
+
+// WithExecution sets the Execution field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Execution field is set to the value of the last call.
+func (b *AgentToolSpecApplyConfiguration) WithExecution(value *ToolExecutionApplyConfiguration) *AgentToolSpecApplyConfiguration {
+	b.Execution = value
+	return b
+}
+
+// WithAudit sets the Audit field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Audit field is set to the value of the last call.
+func (b *AgentToolSpecApplyConfiguration) WithAudit(value *ToolAuditApplyConfiguration) *AgentToolSpecApplyConfiguration {
+	b.Audit = value
 	return b
 }

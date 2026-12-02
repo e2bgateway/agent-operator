@@ -50,10 +50,11 @@ build: generate manifests ## Build all packages.
 	go build ./...
 
 .PHONY: image-build
-image-build: ## Build all container images (operator, mock-runtime, toolserver).
+image-build: ## Build all container images (operator, mock-runtime, toolserver, event-api).
 	$(CONTAINER_CLI) build --build-arg GOPROXY=$(GOPROXY) -t agent-operator:dev .
 	$(CONTAINER_CLI) build --build-arg GOPROXY=$(GOPROXY) -f Dockerfile.mock -t mock-runtime:dev .
 	$(CONTAINER_CLI) build --build-arg GOPROXY=$(GOPROXY) -f Dockerfile.toolserver -t agent-toolserver:dev .
+	$(CONTAINER_CLI) build --build-arg GOPROXY=$(GOPROXY) -f Dockerfile.eventapi -t agent-event-api:dev .
 
 .PHONY: docker-build
 docker-build: image-build ## Alias for image-build (kept for existing workflows).
@@ -117,8 +118,12 @@ bundle: manifests ## Generate the deployment bundle.
 ##########
 
 .PHONY: helm-sync
-helm-sync: ## Sync CRDs and RBAC rules from config/ into the helm chart.
+helm-sync: ## Sync CRDs/RBAC from config/ into the helm chart and regenerate bundle.yaml.
 	hack/helm-sync.sh
+	# Bundle drift guard: regenerating here lets the acceptance drift check
+	# (git diff --exit-code helm/ bundle.yaml) catch a stale kustomize bundle,
+	# e.g. a new CRD missing from config/crd/bases/kustomization.yaml.
+	scripts/generate-bundle.sh
 
 .PHONY: helm-lint
 helm-lint: helm-sync ## Lint and render the helm chart.
@@ -166,7 +171,7 @@ test-unit: generate manifests ## Run unit tests with coverage.
 .PHONY: test-envtest
 test-envtest: generate manifests $(SETUP_ENVTEST) ## Run envtest integration tests.
 	$(SETUP_ENVTEST) use $(ENVTEST_K8S_VERSION) || $(SETUP_ENVTEST) use -i $(ENVTEST_K8S_VERSION)
-	KUBEBUILDER_ASSETS=$$($(SETUP_ENVTEST) use -i $(ENVTEST_K8S_VERSION) -p path) go test ./pkg/agent/... ./pkg/tool/... ./pkg/task/... ./pkg/governance/... -count=1
+	KUBEBUILDER_ASSETS=$$($(SETUP_ENVTEST) use -i $(ENVTEST_K8S_VERSION) -p path) go test ./pkg/agent/... ./pkg/tool/... ./pkg/task/... ./pkg/governance/... ./pkg/apiscompat/... ./pkg/environment/... ./pkg/eventapi/... -count=1
 
 .PHONY: envtest
 envtest: test-envtest ## Alias for test-envtest (kept for existing workflows).

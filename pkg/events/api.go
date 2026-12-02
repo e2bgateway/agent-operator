@@ -1,0 +1,355 @@
+// Copyright e2bgateway
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package events
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"unicode"
+)
+
+const (
+	// defaultNamespace is used when the namespace query parameter is absent.
+	defaultNamespace = "default"
+	// maxRequestBodyBytes caps POST bodies; oversized payloads are offloaded
+	// by the LimitingStore, not by accepting unbounded request bodies.
+	maxRequestBodyBytes = 8 << 20
+	// sseReplayPageSize is the Read page size used to drain the backlog
+	// before subscribing to live events.
+	sseReplayPageSize = 100
+)
+
+// NewHandler returns the Event API HTTP handler over store. The API is a
+// stateless data plane: it never reads the Kubernetes API and does not check
+// session existence — unknown sessions simply create streams on demand.
+// Session streams are keyed by "<namespace>/<session>", where namespace comes
+// from the ?namespace= query parameter (default "default").
+//
+// Routes:
+//
+//	POST /v1/sessions/{session}/events            append (idempotent via idempotencyKey)
+//	GET  /v1/sessions/{session}/events            list (?afterSequence=&limit=)
+//	GET  /v1/sessions/{session}/events/{eventId}  fetch one event
+//	GET  /v1/sessions/{session}/stream            SSE (?afterSequence=)
+//	POST /v1/sessions/{session}/checkpoint        store latest checkpoint
+//	GET  /v1/sessions/{session}/checkpoint        fetch latest checkpoint
+//	GET  /healthz                                 liveness
+func NewHandler(store EventStore) http.Handler {
+	h := &apiHandler{store: store}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	mux.HandleFunc("POST /v1/sessions/{session}/events", h.appendEvent)
+	mux.HandleFunc("GET /v1/sessions/{session}/events", h.listEvents)
+	mux.HandleFunc("GET /v1/sessions/{session}/events/{eventId}", h.getEvent)
+	mux.HandleFunc("GET /v1/sessions/{session}/stream", h.stream)
+	mux.HandleFunc("POST /v1/sessions/{session}/checkpoint", h.createCheckpoint)
+	mux.HandleFunc("GET /v1/sessions/{session}/checkpoint", h.getCheckpoint)
+	return mux
+}
+
+type apiHandler struct {
+	store EventStore
+}
+
+// appendRequest is the POST events body. The server assigns sequence and
+// timestamp; visibility defaults to "user" when omitted. eventId is optional:
+// when set, the server honors the caller-set ID (rejecting reuse with 409,
+// per the EventStore contract); otherwise it generates one.
+type appendRequest struct {
+	EventID        string          `json:"eventId,omitempty"`
+	Type           string          `json:"type"`
+	Payload        json.RawMessage `json:"payload,omitempty"`
+	IdempotencyKey string          `json:"idempotencyKey,omitempty"`
+	Producer       string          `json:"producer,omitempty"`
+	CorrelationID  string          `json:"correlationId,omitempty"`
+	Visibility     string          `json:"visibility,omitempty"`
+}
+
+func (h *apiHandler) appendEvent(w http.ResponseWriter, r *http.Request) {
+	sessionID, ok := sessionKey(w, r)
+	if !ok {
+		return
+	}
+	var req appendRequest
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	if !validEventType(req.Type) {
+		writeError(w, http.StatusBadRequest, "type must be non-empty and contain no whitespace")
+		return
+	}
+	if req.Visibility != "" && req.Visibility != VisibilityUser && req.Visibility != VisibilityInternal {
+		writeError(w, http.StatusBadRequest, "visibility must be user or internal")
+		return
+	}
+	event := Event{
+		EventID:        req.EventID,
+		Type:           req.Type,
+		Payload:        req.Payload,
+		IdempotencyKey: req.IdempotencyKey,
+		Producer:       req.Producer,
+		CorrelationID:  req.CorrelationID,
+		Visibility:     req.Visibility,
+	}
+	// Append is idempotent for non-empty IdempotencyKey (same semantics as
+	// AppendIfAbsent), so a retried POST returns the original event.
+	id, err := h.store.Append(r.Context(), sessionID, event)
+	if err != nil {
+		if errors.Is(err, ErrDuplicateEventID) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	stored, err := h.store.Get(r.Context(), sessionID, id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"eventId": id, "sequence": stored.Sequence})
+}
+
+func (h *apiHandler) listEvents(w http.ResponseWriter, r *http.Request) {
+	sessionID, ok := sessionKey(w, r)
+	if !ok {
+		return
+	}
+	after, ok := int64Query(w, r, "afterSequence")
+	if !ok {
+		return
+	}
+	limit, ok := int64Query(w, r, "limit")
+	if !ok {
+		return
+	}
+	evs, err := h.store.Read(r.Context(), sessionID, after, int(limit))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if evs == nil {
+		evs = []Event{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"events": evs})
+}
+
+func (h *apiHandler) getEvent(w http.ResponseWriter, r *http.Request) {
+	sessionID, ok := sessionKey(w, r)
+	if !ok {
+		return
+	}
+	ev, err := h.store.Get(r.Context(), sessionID, r.PathValue("eventId"))
+	if err != nil {
+		if errors.Is(err, ErrEventNotFound) {
+			writeError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, ev)
+}
+
+// stream serves SSE: the backlog is drained via paged Read first (reliable
+// delivery), then Subscribe delivers live events. Subscribe's own replay is
+// still subject to the 64-buffer skip rule; clients resume with afterSequence
+// (the SSE id line carries the event sequence) and backfill via GET events.
+func (h *apiHandler) stream(w http.ResponseWriter, r *http.Request) {
+	sessionID, ok := sessionKey(w, r)
+	if !ok {
+		return
+	}
+	after, ok := int64Query(w, r, "afterSequence")
+	if !ok {
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "streaming unsupported by response writer")
+		return
+	}
+	ctx := r.Context()
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	last := after
+	for ctx.Err() == nil {
+		evs, err := h.store.Read(ctx, sessionID, last, sseReplayPageSize)
+		if err != nil {
+			return // headers already sent; the client reconnects with afterSequence
+		}
+		for _, ev := range evs {
+			if !writeSSEEvent(w, flusher, ev) {
+				return
+			}
+			last = ev.Sequence
+		}
+		if len(evs) < sseReplayPageSize {
+			break
+		}
+	}
+	// Subscribe replays anything appended after the last Read page, closing
+	// the read/subscribe gap, then delivers live events until ctx is done.
+	ch, err := h.store.Subscribe(ctx, sessionID, last)
+	if err != nil {
+		return
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			if ev.Sequence <= last {
+				continue // already delivered (replay overlap or redelivery)
+			}
+			if !writeSSEEvent(w, flusher, ev) {
+				return
+			}
+			last = ev.Sequence
+		}
+	}
+}
+
+func (h *apiHandler) createCheckpoint(w http.ResponseWriter, r *http.Request) {
+	sessionID, ok := sessionKey(w, r)
+	if !ok {
+		return
+	}
+	var cp Checkpoint
+	if !decodeBody(w, r, &cp) {
+		return
+	}
+	if err := h.store.CreateCheckpoint(r.Context(), sessionID, cp); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	stored, err := h.store.GetCheckpoint(r.Context(), sessionID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, stored)
+}
+
+func (h *apiHandler) getCheckpoint(w http.ResponseWriter, r *http.Request) {
+	sessionID, ok := sessionKey(w, r)
+	if !ok {
+		return
+	}
+	cp, err := h.store.GetCheckpoint(r.Context(), sessionID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if cp == nil {
+		writeError(w, http.StatusNotFound, "no checkpoint for session")
+		return
+	}
+	writeJSON(w, http.StatusOK, cp)
+}
+
+// sessionKey composes the store key "<namespace>/<session>" from the request.
+// It writes a 400 and returns false for an invalid namespace.
+func sessionKey(w http.ResponseWriter, r *http.Request) (string, bool) {
+	namespace := r.URL.Query().Get("namespace")
+	if namespace == "" {
+		namespace = defaultNamespace
+	}
+	if strings.Contains(namespace, "/") {
+		writeError(w, http.StatusBadRequest, "namespace must not contain '/'")
+		return "", false
+	}
+	return namespace + "/" + r.PathValue("session"), true
+}
+
+// validEventType accepts non-empty types without whitespace or control
+// characters. The type set is extensible (spec §7.2 defines a minimal set),
+// so unknown-but-well-formed types are allowed.
+func validEventType(t string) bool {
+	return t != "" && !strings.ContainsFunc(t, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	})
+}
+
+// int64Query parses an optional integer query parameter ("" → 0). It writes a
+// 400 and returns false when the value is not an integer.
+func int64Query(w http.ResponseWriter, r *http.Request, name string) (int64, bool) {
+	v := r.URL.Query().Get(name)
+	if v == "" {
+		return 0, true
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, name+" must be an integer")
+		return 0, false
+	}
+	return n, true
+}
+
+// decodeBody reads a capped request body and unmarshals it into dst, writing
+// the appropriate error response and returning false on failure.
+func decodeBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBodyBytes))
+	if err != nil {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		} else {
+			writeError(w, http.StatusBadRequest, "read request body: "+err.Error())
+		}
+		return false
+	}
+	if err := json.Unmarshal(body, dst); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return false
+	}
+	return true
+}
+
+// writeSSEEvent writes one SSE frame (id: <sequence>, data: <event JSON>) and
+// flushes it. It returns false when the client is gone or the write failed.
+func writeSSEEvent(w http.ResponseWriter, flusher http.Flusher, ev Event) bool {
+	data, err := json.Marshal(ev)
+	if err != nil {
+		return false
+	}
+	if _, err := fmt.Fprintf(w, "id: %d\ndata: %s\n\n", ev.Sequence, data); err != nil {
+		return false
+	}
+	flusher.Flush()
+	return true
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]string{"error": msg})
+}

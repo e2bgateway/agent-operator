@@ -18,6 +18,14 @@ limitations under the License.
 
 package v1alpha1
 
+// AgentEnvironmentListerExpansion allows custom methods to be added to
+// AgentEnvironmentLister.
+type AgentEnvironmentListerExpansion interface{}
+
+// AgentEnvironmentNamespaceListerExpansion allows custom methods to be added to
+// AgentEnvironmentNamespaceLister.
+type AgentEnvironmentNamespaceListerExpansion interface{}
+
 // AgentPolicyListerExpansion allows custom methods to be added to
 // AgentPolicyLister.
 type AgentPolicyListerExpansion interface{}

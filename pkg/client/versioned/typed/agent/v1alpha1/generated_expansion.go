@@ -18,6 +18,8 @@ limitations under the License.
 
 package v1alpha1
 
+type AgentEnvironmentExpansion interface{}
+
 type AgentPolicyExpansion interface{}
 
 type AgentQuotaExpansion interface{}

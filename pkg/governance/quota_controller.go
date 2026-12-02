@@ -35,6 +35,7 @@ type AgentQuotaReconciler struct {
 // +kubebuilder:rbac:groups=agent.managed.io,resources=agentquotas,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=agent.managed.io,resources=agentquotas/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=agent.managed.io,resources=agenttasks,verbs=get;list;watch
+// +kubebuilder:rbac:groups=agent.managed.io,resources=agentsessions,verbs=get;list;watch
 
 func (r *AgentQuotaReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var q agentv1alpha1.AgentQuota
@@ -81,6 +82,21 @@ func aggregateUsage(ctx context.Context, c client.Client, ns string) (agentv1alp
 			used.TokensPerDay += t.Status.Usage.InputTokens + t.Status.Usage.OutputTokens
 		}
 	}
+	var sessions agentv1alpha1.AgentSessionList
+	if err := c.List(ctx, &sessions, client.InNamespace(ns)); err != nil {
+		return used, err
+	}
+	used.Sessions = int64(len(sessions.Items))
+	for _, s := range sessions.Items {
+		if !s.IsEventMode() {
+			continue
+		}
+		switch s.Status.Phase {
+		case agentv1alpha1.SessionPhaseStarting, agentv1alpha1.SessionPhaseRunning,
+			agentv1alpha1.SessionPhasePausing, agentv1alpha1.SessionPhaseResuming:
+			used.ConcurrentSessions++
+		}
+	}
 	return used, nil
 }
 
@@ -109,6 +125,33 @@ func CheckQuota(ctx context.Context, c client.Client, ns string, addAgents, addT
 	}
 	if q.Spec.Hard.GPU > 0 && used.GPU > q.Spec.Hard.GPU {
 		return false, "gpu quota exceeded", nil
+	}
+	return true, "", nil
+}
+
+// CheckSessionAdmission gates a session that is not yet admitted (phase "" or
+// Pending). Like CheckQuota it reads the "default" AgentQuota and aggregates
+// live usage. Such a caller is not counted by aggregateUsage's concurrent
+// tally (only Starting/Pausing/Running/Resuming count), so one concurrent slot
+// is added for it; hard.sessions already counts the caller object and keeps
+// the used > hard comparison. Admission is checked once: sessions that reached
+// Starting keep their admission (see the session controller), which prevents
+// two competing sessions from demoting each other forever.
+func CheckSessionAdmission(ctx context.Context, c client.Client, ns string) (bool, string, error) {
+	var q agentv1alpha1.AgentQuota
+	err := c.Get(ctx, types.NamespacedName{Name: "default", Namespace: ns}, &q)
+	if err != nil {
+		return true, "", client.IgnoreNotFound(err)
+	}
+	used, err := aggregateUsage(ctx, c, ns)
+	if err != nil {
+		return false, "", err
+	}
+	if q.Spec.Hard.Sessions > 0 && used.Sessions > q.Spec.Hard.Sessions {
+		return false, "sessions quota exceeded", nil
+	}
+	if q.Spec.Hard.ConcurrentSessions > 0 && used.ConcurrentSessions+1 > q.Spec.Hard.ConcurrentSessions {
+		return false, "concurrentSessions quota exceeded", nil
 	}
 	return true, "", nil
 }

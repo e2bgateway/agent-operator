@@ -54,3 +54,32 @@ func TestWaitForTaskPhaseFailsFastOnTerminalFailure(t *testing.T) {
 	require.Contains(t, err.Error(), "tool call: connection refused")
 	require.Less(t, time.Since(start), 5*time.Second, "must not wait out the poll timeout")
 }
+
+// Review finding 1: event helpers must target the SESSION's namespace. A
+// composed "<namespace>/<sessionID>" key pins ?namespace= to that namespace;
+// a bare sessionID keeps the legacy framework-namespace behavior.
+func TestEventURLComposedNamespace(t *testing.T) {
+	f := &Framework{Namespace: "default"}
+	u := f.eventURL("http://x", "team-a/sess_1", "/events", nil)
+	require.Contains(t, u, "/v1/sessions/sess_1/events?")
+	require.Contains(t, u, "namespace=team-a")
+	u = f.eventURL("http://x", "sess_1", "/events", nil)
+	require.Contains(t, u, "/v1/sessions/sess_1/events?")
+	require.Contains(t, u, "namespace=default")
+}
+
+// SessionStreamKey reads the live session and composes its namespace-scoped
+// stream key, regardless of the framework's own namespace.
+func TestSessionStreamKey(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, agentv1alpha1.AddToScheme(s))
+	sess := &agentv1alpha1.AgentSession{
+		ObjectMeta: metav1.ObjectMeta{Name: "s1", Namespace: "team-a"},
+		Status:     agentv1alpha1.AgentSessionStatus{SessionID: "sess_uid1"},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(sess).Build()
+	f := &Framework{Client: c, Namespace: "default"}
+	key, err := f.SessionStreamKey(context.Background(), "team-a", "s1")
+	require.NoError(t, err)
+	require.Equal(t, "team-a/sess_uid1", key)
+}

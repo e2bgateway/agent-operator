@@ -37,6 +37,19 @@ spec:
             - --health-probe-bind-address=:8081
             - --auto-gomemlimit-ratio={{ .Values.operator.autoGomemlimitRatio }}
             - --leader-elect={{ .Values.operator.leaderElect }}
+            - --event-api-disabled={{ not .Values.eventAPI.enabled }}
+            - --event-api-image={{ .Values.eventAPI.image.repository }}:{{ .Values.eventAPI.image.tag }}
+            - --event-api-port={{ .Values.eventAPI.port }}
+            - --event-store-backend={{ .Values.eventAPI.backend }}
+            {{- if .Values.eventAPI.dsnSecret }}
+            - --event-store-dsn-secret={{ .Values.eventAPI.dsnSecret }}
+            {{- end }}
+          env:
+            # Default target namespace for the operator-managed event-api.
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
           ports:
             - name: metrics
               containerPort: 8080

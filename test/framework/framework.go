@@ -17,9 +17,16 @@
 package framework
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -29,16 +36,29 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/client-go/tools/portforward"
+	"k8s.io/client-go/transport/spdy"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
+	"github.com/e2bgateway/agent-operator/pkg/events"
 )
 
 type Framework struct {
 	Client    client.Client
 	Namespace string
+
+	restConfig     *rest.Config
+	eventAPIOnce   sync.Once
+	eventAPIURL    string
+	eventAPIErr    error
+	eventAPIStop   chan struct{}
+	eventAPIClosed bool
 }
 
 func New(kubeconfig string) (*Framework, error) {
@@ -57,7 +77,17 @@ func New(kubeconfig string) (*Framework, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Framework{Client: c, Namespace: "default"}, nil
+	return &Framework{Client: c, Namespace: "default", restConfig: cfg}, nil
+}
+
+// Close releases framework-owned resources (the event-api port-forward).
+// The e2e TestMain exits via os.Exit, so calling Close is optional: the
+// in-process forwarder dies with the test binary either way.
+func (f *Framework) Close() {
+	if f.eventAPIStop != nil && !f.eventAPIClosed {
+		close(f.eventAPIStop)
+		f.eventAPIClosed = true
+	}
 }
 
 func (f *Framework) poll(ctx context.Context, timeout time.Duration, cond func() bool) error {
@@ -325,4 +355,474 @@ func (f *Framework) SandboxExists(ctx context.Context, name, taskName string) er
 		}
 	}
 	return fmt.Errorf("sandbox %s exists but is not Ready", name)
+}
+
+// --- Phase 2: event-mode session + Event API helpers ---
+
+// CreateEnvironment creates an AgentEnvironment referencing templateName with
+// an egress boundary (allowedCIDRs 0.0.0.0/0) so the <env>-egress NetworkPolicy
+// is rendered — the kind-level Pod-label/NP assertion needs the NP to exist.
+func (f *Framework) CreateEnvironment(ctx context.Context, name, templateName string) error {
+	env := &agentv1alpha1.AgentEnvironment{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: f.Namespace},
+		Spec: agentv1alpha1.AgentEnvironmentSpec{
+			Sandbox: &agentv1alpha1.EnvironmentSandbox{
+				TemplateRef: corev1.LocalObjectReference{Name: templateName},
+			},
+			Network: &agentv1alpha1.EnvironmentNetwork{AllowedCIDRs: []string{"0.0.0.0/0"}},
+		},
+	}
+	err := f.Client.Create(ctx, env)
+	if apierrors.IsAlreadyExists(err) {
+		return nil
+	}
+	return err
+}
+
+// CreateEventSession creates an event-mode AgentSession (environmentRef +
+// execution opt it into the event-driven lifecycle; legacy sessions use
+// CreateSession).
+func (f *Framework) CreateEventSession(ctx context.Context, name, agentName, envName string) error {
+	s := &agentv1alpha1.AgentSession{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: f.Namespace},
+		Spec: agentv1alpha1.AgentSessionSpec{
+			AgentRef:       corev1.LocalObjectReference{Name: agentName},
+			EnvironmentRef: &corev1.LocalObjectReference{Name: envName},
+			Execution:      &agentv1alpha1.SessionExecution{},
+		},
+	}
+	err := f.Client.Create(ctx, s)
+	if apierrors.IsAlreadyExists(err) {
+		return nil
+	}
+	return err
+}
+
+// WaitForSessionPhase polls until the session reaches phase. A terminal or
+// failed phase different from the wanted one can never become it (Failed is
+// recoverable but surfaces its conditions instead of masking as a timeout),
+// so the wait stops early with a diagnostic — same shape as WaitForTaskPhase.
+func (f *Framework) WaitForSessionPhase(ctx context.Context, name, phase string, timeout time.Duration) (*agentv1alpha1.AgentSession, error) {
+	var out agentv1alpha1.AgentSession
+	err := f.poll(ctx, timeout, func() bool {
+		if err := f.Client.Get(ctx, types.NamespacedName{Name: name, Namespace: f.Namespace}, &out); err != nil {
+			return false
+		}
+		if out.Status.Phase == phase {
+			return true
+		}
+		switch out.Status.Phase {
+		case agentv1alpha1.SessionPhaseFailed, agentv1alpha1.SessionPhaseCancelled,
+			agentv1alpha1.SessionPhaseCompleted, agentv1alpha1.SessionPhaseExpired:
+			return true
+		}
+		return false
+	})
+	if err != nil {
+		return &out, err
+	}
+	if out.Status.Phase != phase {
+		msgs := make([]string, 0, len(out.Status.Conditions))
+		for _, c := range out.Status.Conditions {
+			if c.Status == metav1.ConditionTrue {
+				msgs = append(msgs, c.Type+": "+c.Message)
+			}
+		}
+		return &out, fmt.Errorf("session %s reached phase %s (wanted %s); conditions: %s", name, out.Status.Phase, phase, strings.Join(msgs, "; "))
+	}
+	return &out, nil
+}
+
+// SetSessionDesiredState updates spec.desiredState (Running/Paused/Cancelled).
+func (f *Framework) SetSessionDesiredState(ctx context.Context, name, state string) error {
+	var s agentv1alpha1.AgentSession
+	if err := f.Client.Get(ctx, types.NamespacedName{Name: name, Namespace: f.Namespace}, &s); err != nil {
+		return err
+	}
+	s.Spec.DesiredState = state
+	return f.Client.Update(ctx, &s)
+}
+
+// CreateAppendTask creates an append-to-session AgentTask: the task succeeds
+// once its user.message event is durably stored in the session's stream.
+func (f *Framework) CreateAppendTask(ctx context.Context, name, agentName, sessionRef string, input []byte) error {
+	t := &agentv1alpha1.AgentTask{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: f.Namespace},
+		Spec: agentv1alpha1.AgentTaskSpec{
+			AgentRef:   corev1.LocalObjectReference{Name: agentName},
+			SessionRef: &corev1.LocalObjectReference{Name: sessionRef},
+			Input:      runtime.RawExtension{Raw: input},
+			Execution:  &agentv1alpha1.TaskExecution{Mode: "append-to-session"},
+		},
+	}
+	err := f.Client.Create(ctx, t)
+	if apierrors.IsAlreadyExists(err) {
+		return nil
+	}
+	return err
+}
+
+// Event API access. The operator-managed agent-event-api Service is ClusterIP
+// in agent-system; the framework forwards it in-process via client-go
+// tools/portforward. The API server only implements the portforward
+// subresource on pods, so — exactly like `kubectl port-forward svc/...` — the
+// Service selector is resolved client-side to a Ready pod and the SPDY dialer
+// targets that pod's portforward subresource. In-process was chosen over a
+// kubectl subprocess: no orphan process outliving the test binary, no kubectl
+// PATH dependency, and the forwarder dies with the process (Close is
+// optional). The local port is ephemeral to avoid collisions.
+const (
+	eventAPIName      = "agent-event-api"
+	eventAPINamespace = "agent-system"
+)
+
+// EventAPIBaseURL returns the base URL of a local port-forward to the
+// agent-event-api Service, establishing it once per Framework.
+func (f *Framework) EventAPIBaseURL(ctx context.Context) (string, error) {
+	f.eventAPIOnce.Do(func() {
+		f.eventAPIURL, f.eventAPIErr = f.startEventAPIForward(ctx)
+	})
+	return f.eventAPIURL, f.eventAPIErr
+}
+
+func (f *Framework) startEventAPIForward(ctx context.Context) (string, error) {
+	var svc corev1.Service
+	if err := f.Client.Get(ctx, types.NamespacedName{Name: eventAPIName, Namespace: eventAPINamespace}, &svc); err != nil {
+		return "", fmt.Errorf("get event-api service: %w", err)
+	}
+	// Services have no portforward subresource on the API server; resolve the
+	// selector to a Ready pod (the client-side half of `kubectl port-forward
+	// svc/...`) and forward to the pod instead.
+	pod, err := f.eventAPIPod(ctx, &svc)
+	if err != nil {
+		return "", err
+	}
+	remotePort, err := eventAPIRemotePort(&svc, pod)
+	if err != nil {
+		return "", err
+	}
+	cs, err := kubernetes.NewForConfig(f.restConfig)
+	if err != nil {
+		return "", err
+	}
+	req := cs.CoreV1().RESTClient().Post().
+		Resource("pods").Namespace(eventAPINamespace).Name(pod.Name).
+		SubResource("portforward")
+	rt, upgrader, err := spdy.RoundTripperFor(f.restConfig)
+	if err != nil {
+		return "", err
+	}
+	dialer := spdy.NewDialer(upgrader, &http.Client{Transport: rt}, http.MethodPost, req.URL())
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", err
+	}
+	localPort := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	stopCh := make(chan struct{})
+	readyCh := make(chan struct{})
+	pf, err := portforward.NewOnAddresses(dialer, []string{"127.0.0.1"},
+		[]string{fmt.Sprintf("%d:%d", localPort, remotePort)}, stopCh, readyCh, io.Discard, io.Discard)
+	if err != nil {
+		return "", err
+	}
+	errCh := make(chan error, 1)
+	go func() { errCh <- pf.ForwardPorts() }()
+	select {
+	case <-readyCh:
+	case err := <-errCh:
+		return "", fmt.Errorf("port-forward event-api: %w", err)
+	case <-ctx.Done():
+		close(stopCh)
+		return "", ctx.Err()
+	case <-time.After(30 * time.Second):
+		close(stopCh)
+		return "", fmt.Errorf("port-forward event-api not ready within 30s")
+	}
+	f.eventAPIStop = stopCh
+	return fmt.Sprintf("http://127.0.0.1:%d", localPort), nil
+}
+
+// eventAPIPod waits for a Running, Ready pod selected by the event-api
+// Service (skipping terminating pods) and returns it as the port-forward
+// target. The data plane is already serving in-cluster traffic by the time
+// sessions reach Running, so the poll is a short safety net, not a cold-start
+// wait.
+func (f *Framework) eventAPIPod(ctx context.Context, svc *corev1.Service) (*corev1.Pod, error) {
+	var out corev1.Pod
+	err := f.poll(ctx, 60*time.Second, func() bool {
+		var pods corev1.PodList
+		if err := f.Client.List(ctx, &pods,
+			client.InNamespace(eventAPINamespace),
+			client.MatchingLabels(svc.Spec.Selector)); err != nil {
+			return false
+		}
+		for _, p := range pods.Items {
+			if p.Status.Phase != corev1.PodRunning || p.DeletionTimestamp != nil {
+				continue
+			}
+			for _, c := range p.Status.Conditions {
+				if c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue {
+					out = p
+					return true
+				}
+			}
+		}
+		return false
+	})
+	if err != nil {
+		return nil, fmt.Errorf("no Ready event-api pod in %s: %w", eventAPINamespace, err)
+	}
+	return &out, nil
+}
+
+// eventAPIRemotePort maps the Service's first port to the pod-side target
+// port, mirroring kubectl's translateServicePortToTargetPort: a numeric
+// targetPort is used directly, a named targetPort is resolved against the
+// pod's container ports. With no declared targetPort the Service port itself
+// is the pod port.
+func eventAPIRemotePort(svc *corev1.Service, pod *corev1.Pod) (int32, error) {
+	svcPort := int32(8082)
+	var target intstr.IntOrString
+	if len(svc.Spec.Ports) > 0 {
+		svcPort = svc.Spec.Ports[0].Port
+		target = svc.Spec.Ports[0].TargetPort
+	}
+	switch target.Type {
+	case intstr.Int:
+		if target.IntVal != 0 {
+			return target.IntVal, nil
+		}
+		return svcPort, nil
+	case intstr.String:
+		for _, c := range pod.Spec.Containers {
+			for _, p := range c.Ports {
+				if p.Name == target.StrVal {
+					return p.ContainerPort, nil
+				}
+			}
+		}
+		return 0, fmt.Errorf("event-api pod %s has no container port named %q", pod.Name, target.StrVal)
+	}
+	return svcPort, nil
+}
+
+// EventAppend mirrors the Event API POST body (pkg/events appendRequest).
+type EventAppend struct {
+	EventID        string `json:"eventId,omitempty"`
+	Type           string `json:"type"`
+	Payload        any    `json:"payload,omitempty"`
+	IdempotencyKey string `json:"idempotencyKey,omitempty"`
+	Producer       string `json:"producer,omitempty"`
+	CorrelationID  string `json:"correlationId,omitempty"`
+	Visibility     string `json:"visibility,omitempty"`
+}
+
+// AppendResult is the POST events response: the stored event's ID/sequence.
+type AppendResult struct {
+	EventID  string `json:"eventId"`
+	Sequence int64  `json:"sequence"`
+}
+
+// SessionStreamKey reads the live AgentSession and returns its composed
+// "<namespace>/<sessionID>" event-stream key (the same keying the operator
+// controllers use). Pass the result as sessionID to PostEvent/GetEvents/
+// GetEvent/OpenEventStream so the data-plane namespace matches the session's
+// Kubernetes namespace instead of the framework's default namespace.
+func (f *Framework) SessionStreamKey(ctx context.Context, namespace, name string) (string, error) {
+	var s agentv1alpha1.AgentSession
+	if err := f.Client.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, &s); err != nil {
+		return "", err
+	}
+	if s.Status.SessionID == "" {
+		return "", fmt.Errorf("session %s/%s has no status.sessionID yet", namespace, name)
+	}
+	return s.Namespace + "/" + s.Status.SessionID, nil
+}
+
+// eventURL builds the Event API URL for a session stream. A composed
+// "<namespace>/<sessionID>" key (see SessionStreamKey) pins ?namespace= to
+// the session's Kubernetes namespace; a bare sessionID keeps the legacy
+// framework-namespace behavior (default-namespace e2e).
+func (f *Framework) eventURL(base, sessionID, suffix string, q url.Values) string {
+	if q == nil {
+		q = url.Values{}
+	}
+	namespace := f.Namespace
+	if ns, name, ok := strings.Cut(sessionID, "/"); ok {
+		if ns != "" {
+			namespace = ns
+		}
+		sessionID = name
+	}
+	q.Set("namespace", namespace)
+	return base + "/v1/sessions/" + url.PathEscape(sessionID) + suffix + "?" + q.Encode()
+}
+
+// PostEvent appends one event via POST /v1/sessions/{session}/events.
+func (f *Framework) PostEvent(ctx context.Context, base, sessionID string, req EventAppend) (*AppendResult, error) {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, f.eventURL(base, sessionID, "/events", nil), strings.NewReader(string(body)))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusCreated {
+		msg, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("POST events: status %d: %s", resp.StatusCode, string(msg))
+	}
+	var out AppendResult
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// GetEvents lists events via GET /v1/sessions/{session}/events.
+func (f *Framework) GetEvents(ctx context.Context, base, sessionID string, afterSequence int64, limit int) ([]events.Event, error) {
+	q := url.Values{}
+	if afterSequence > 0 {
+		q.Set("afterSequence", fmt.Sprintf("%d", afterSequence))
+	}
+	if limit > 0 {
+		q.Set("limit", fmt.Sprintf("%d", limit))
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, f.eventURL(base, sessionID, "/events", q), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := http.DefaultClient.Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("GET events: status %d: %s", resp.StatusCode, string(msg))
+	}
+	var out struct {
+		Events []events.Event `json:"events"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	return out.Events, nil
+}
+
+// GetEvent fetches one event via GET /v1/sessions/{session}/events/{eventId}.
+func (f *Framework) GetEvent(ctx context.Context, base, sessionID, eventID string) (*events.Event, error) {
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		f.eventURL(base, sessionID, "/events/"+url.PathEscape(eventID), nil), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := http.DefaultClient.Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("GET event: status %d: %s", resp.StatusCode, string(msg))
+	}
+	var out events.Event
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// EventStream is an open SSE connection to /v1/sessions/{session}/stream.
+// Next must be called from a single goroutine (the scanner is not concurrent).
+type EventStream struct {
+	cancel  context.CancelFunc
+	resp    *http.Response
+	scanner *bufio.Scanner
+}
+
+// OpenEventStream opens the SSE stream resuming after afterSequence. The
+// server drains the backlog first, then delivers live events; call Next to
+// read frames and Close when done.
+func (f *Framework) OpenEventStream(ctx context.Context, base, sessionID string, afterSequence int64) (*EventStream, error) {
+	streamCtx, cancel := context.WithCancel(ctx)
+	q := url.Values{}
+	if afterSequence > 0 {
+		q.Set("afterSequence", fmt.Sprintf("%d", afterSequence))
+	}
+	httpReq, err := http.NewRequestWithContext(streamCtx, http.MethodGet, f.eventURL(base, sessionID, "/stream", q), nil)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	resp, err := http.DefaultClient.Do(httpReq)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		cancel()
+		return nil, fmt.Errorf("GET stream: status %d: %s", resp.StatusCode, string(msg))
+	}
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20) // inline payloads up to 32 KiB + framing
+	return &EventStream{cancel: cancel, resp: resp, scanner: scanner}, nil
+}
+
+// Next reads the next SSE frame (id: <sequence>\ndata: <event JSON>\n\n) and
+// decodes the event. On timeout the stream should be Closed; the blocked
+// scanner goroutine unblocks when Close cancels the request.
+func (s *EventStream) Next(timeout time.Duration) (*events.Event, error) {
+	type result struct {
+		ev  *events.Event
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		var data string
+		for s.scanner.Scan() {
+			line := s.scanner.Text()
+			if line == "" {
+				if data == "" {
+					continue
+				}
+				var ev events.Event
+				if err := json.Unmarshal([]byte(data), &ev); err != nil {
+					ch <- result{nil, err}
+					return
+				}
+				ch <- result{&ev, nil}
+				return
+			}
+			if payload, ok := strings.CutPrefix(line, "data: "); ok {
+				data = payload
+			}
+		}
+		if err := s.scanner.Err(); err != nil {
+			ch <- result{nil, err}
+		} else {
+			ch <- result{nil, io.EOF}
+		}
+	}()
+	select {
+	case r := <-ch:
+		return r.ev, r.err
+	case <-time.After(timeout):
+		return nil, fmt.Errorf("no SSE event within %s", timeout)
+	}
+}
+
+// Close cancels the stream request and releases the connection.
+func (s *EventStream) Close() {
+	s.cancel()
+	_ = s.resp.Body.Close()
 }

@@ -58,6 +58,7 @@ type runtimeConfig struct {
 // The zero value imposes no constraints.
 type RenderOptions struct {
 	AllowedTools []string
+	DeniedTools  []string
 	OutputFilter string
 }
 
@@ -69,6 +70,9 @@ func BuildConfigMap(a *agentv1alpha1.ManagedAgent, tools []*agentv1alpha1.AgentT
 			continue
 		}
 		if len(opts.AllowedTools) > 0 && !slices.Contains(opts.AllowedTools, t.Name) {
+			continue
+		}
+		if slices.Contains(opts.DeniedTools, t.Name) {
 			continue
 		}
 		e := toolEntry{Name: t.Name, Type: t.Spec.Type}

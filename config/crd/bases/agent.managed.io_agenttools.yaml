@@ -53,6 +53,18 @@ spec:
                 - always-allow
                 - require-approval
                 type: string
+              audit:
+                description: audit configures tool call audit behavior.
+                properties:
+                  enabled:
+                    default: true
+                    description: enabled gates audit recording of invocations.
+                    type: boolean
+                  redactSecrets:
+                    default: true
+                    description: redactSecrets gates secret redaction in audit records.
+                    type: boolean
+                type: object
               authSecretRef:
                 description: authSecretRef references a Secret key holding the backend
                   auth token.
@@ -97,11 +109,87 @@ spec:
                 required:
                 - name
                 type: object
+              capability:
+                description: capability describes the tool's permission and network
+                  boundary.
+                properties:
+                  credentials:
+                    description: |-
+                      credentials declares which credential the tool may use and where it
+                      is projected.
+                    properties:
+                      accessRef:
+                        description: accessRef references the Secret holding the credential.
+                        properties:
+                          name:
+                            default: ""
+                            description: |-
+                              Name of the referent.
+                              This field is effectively required, but due to backwards compatibility is
+                              allowed to be empty. Instances of this type with an empty value here are
+                              almost certainly wrong.
+                              More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                            type: string
+                        type: object
+                        x-kubernetes-map-type: atomic
+                      target:
+                        default: tool-gateway-only
+                        description: target restricts where the credential may be
+                          projected.
+                        enum:
+                        - harness-only
+                        - tool-gateway-only
+                        - sandbox
+                        type: string
+                    type: object
+                  network:
+                    description: network bounds the tool's outbound access.
+                    properties:
+                      allowedDomains:
+                        description: allowedDomains lists permitted destination domains.
+                        items:
+                          type: string
+                        type: array
+                    type: object
+                  scopes:
+                    description: scopes lists the capability scopes granted to the
+                      tool.
+                    items:
+                      type: string
+                    type: array
+                type: object
               enabled:
                 default: true
                 description: enabled gates whether the tool is exposed to agents;
                   defaults to true.
                 type: boolean
+              execution:
+                description: execution bounds tool invocation resources.
+                properties:
+                  idempotency:
+                    default: optional
+                    description: idempotency declares the tool's idempotency guarantee.
+                    enum:
+                    - required
+                    - optional
+                    - none
+                    type: string
+                  maxInputBytes:
+                    description: maxInputBytes caps the invocation input size.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  maxOutputBytes:
+                    description: maxOutputBytes caps the invocation output size.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  timeoutSeconds:
+                    default: 30
+                    description: timeoutSeconds bounds a single invocation.
+                    format: int64
+                    type: integer
+                type: object
               http:
                 description: http configures an HTTP backend (type=http).
                 properties:
@@ -143,6 +231,11 @@ spec:
                 - http
                 - shell
                 - builtin
+                type: string
+              version:
+                description: |-
+                  version labels the tool implementation version (snapshotted into
+                  AgentRevision via the agent spec).
                 type: string
             required:
             - type
@@ -208,6 +301,9 @@ spec:
                   - type
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
               observedGeneration:
                 description: observedGeneration is the spec generation last reconciled.
                 format: int64

@@ -98,6 +98,71 @@ func TestPolicyDeletesStaleNetworkPolicy(t *testing.T) {
 	})
 }
 
+// Environment-owned *-egress NetworkPolicy must survive AgentPolicy cleanup:
+// deleting it (even briefly) opens a default-allow egress window. Only
+// unmatched agent NPs may be garbage-collected.
+func TestPolicyPreservesEnvironmentNetworkPolicy(t *testing.T) {
+	skipWithoutEnvtest(t)
+	const ns = "env-np-keep"
+	require.NoError(t, k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}))
+	// Mirror environment.EnvironmentLabel inline: pkg/environment imports
+	// governance (BuildEgress), so governance must not import pkg/environment.
+	envNP := &networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "keep-env-egress", Namespace: ns,
+			Labels: map[string]string{"agent.managed.io/environment": "keep-env"},
+		},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"agent.managed.io/environment": "keep-env"}},
+			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, envNP))
+	ghostNN := types.NamespacedName{Name: "ghost-agent-egress", Namespace: ns}
+	newGhost := func() *networkingv1.NetworkPolicy {
+		return &networkingv1.NetworkPolicy{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "ghost-agent-egress", Namespace: ns,
+				Labels: map[string]string{"app.kubernetes.io/name": "managed-agent", "agent.managed.io/agent": "ghost-agent"},
+			},
+			Spec: networkingv1.NetworkPolicySpec{
+				PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"agent.managed.io/agent": "ghost-agent"}},
+				PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
+			},
+		}
+	}
+	require.NoError(t, k8sClient.Create(ctx, newGhost()))
+	p := &agentv1alpha1.AgentPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "keep-pol", Namespace: ns},
+		Spec: agentv1alpha1.AgentPolicySpec{
+			Selector: metav1.LabelSelector{MatchLabels: map[string]string{"tier": "none"}},
+			Egress:   []agentv1alpha1.EgressRule{{CIDR: "10.0.0.0/8"}},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, p))
+	// Cleanup ran once the unmatched ghost NP is gone.
+	eventually(t, 15*time.Second, func() bool {
+		var np networkingv1.NetworkPolicy
+		return k8sClient.Get(ctx, ghostNN, &np) != nil
+	})
+	var kept networkingv1.NetworkPolicy
+	require.NoError(t, k8sClient.Get(ctx, types.NamespacedName{Name: "keep-env-egress", Namespace: ns}, &kept),
+		"environment-labeled egress NP must survive policy cleanup")
+	// Force a second reconcile: recreate the ghost and poke the policy; the
+	// ghost must go again while the environment NP still survives.
+	require.NoError(t, k8sClient.Create(ctx, newGhost()))
+	var cur agentv1alpha1.AgentPolicy
+	require.NoError(t, k8sClient.Get(ctx, types.NamespacedName{Name: "keep-pol", Namespace: ns}, &cur))
+	cur.Annotations = map[string]string{"test/poke": "1"}
+	require.NoError(t, k8sClient.Update(ctx, &cur))
+	eventually(t, 15*time.Second, func() bool {
+		var np networkingv1.NetworkPolicy
+		return k8sClient.Get(ctx, ghostNN, &np) != nil
+	})
+	require.NoError(t, k8sClient.Get(ctx, types.NamespacedName{Name: "keep-env-egress", Namespace: ns}, &kept),
+		"environment-labeled egress NP must survive repeated policy reconciles")
+}
+
 // A policy created BEFORE a matching agent must still apply: the agent watch
 // enqueues the policy when the agent appears (no policy edit needed).
 func TestPolicyAppliesToLaterAgent(t *testing.T) {

@@ -53,6 +53,8 @@ func (f *genericInformer) Lister() cache.GenericLister {
 func (f *sharedInformerFactory) ForResource(resource schema.GroupVersionResource) (GenericInformer, error) {
 	switch resource {
 	// Group=agent.managed.io, Version=v1alpha1
+	case v1alpha1.SchemeGroupVersion.WithResource("agentenvironments"):
+		return &genericInformer{resource: resource.GroupResource(), informer: f.Agent().V1alpha1().AgentEnvironments().Informer()}, nil
 	case v1alpha1.SchemeGroupVersion.WithResource("agentpolicies"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Agent().V1alpha1().AgentPolicies().Informer()}, nil
 	case v1alpha1.SchemeGroupVersion.WithResource("agentquotas"):

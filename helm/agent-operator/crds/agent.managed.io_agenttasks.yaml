@@ -99,6 +99,41 @@ spec:
                 required:
                 - url
                 type: object
+              environmentRef:
+                description: environmentRef overrides the sandbox environment for
+                  this task.
+                properties:
+                  name:
+                    default: ""
+                    description: |-
+                      Name of the referent.
+                      This field is effectively required, but due to backwards compatibility is
+                      allowed to be empty. Instances of this type with an empty value here are
+                      almost certainly wrong.
+                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                    type: string
+                type: object
+                x-kubernetes-map-type: atomic
+              execution:
+                description: execution selects the task execution mode.
+                properties:
+                  interrupt:
+                    description: |-
+                      interrupt requests interrupting the session's current run instead of
+                      appending new work.
+                    type: boolean
+                  mode:
+                    default: legacy
+                    description: |-
+                      mode selects legacy dispatch, appending to a session event log, or
+                      creating a new session. append-to-session and create-session behavior
+                      arrives with the event store (phase 2); the fields validate now.
+                    enum:
+                    - legacy
+                    - append-to-session
+                    - create-session
+                    type: string
+                type: object
               input:
                 description: input is the opaque task payload forwarded to the runtime.
                 type: object
@@ -147,6 +182,13 @@ spec:
             - agentRef
             - input
             type: object
+            x-kubernetes-validations:
+            - message: execution.mode append-to-session requires sessionRef
+              rule: '!has(self.execution) || self.execution.mode != ''append-to-session''
+                || has(self.sessionRef)'
+            - message: interrupt requires sessionRef and a session execution mode
+              rule: '!has(self.execution) || !has(self.execution.interrupt) || self.execution.interrupt
+                == false || (has(self.sessionRef) && self.execution.mode != ''legacy'')'
           status:
             description: status reports the observed task state.
             properties:
@@ -224,6 +266,9 @@ spec:
                   - type
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
               observedGeneration:
                 description: observedGeneration is the spec generation last reconciled.
                 format: int64

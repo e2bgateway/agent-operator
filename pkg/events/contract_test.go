@@ -1,0 +1,512 @@
+// Copyright e2bgateway
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package events
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func recvEvent(t *testing.T, ch <-chan Event) Event {
+	t.Helper()
+	select {
+	case ev, ok := <-ch:
+		require.True(t, ok, "channel closed before event was received")
+		return ev
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for event")
+		return Event{}
+	}
+}
+
+func requireClosed(t *testing.T, ch <-chan Event) {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case _, ok := <-ch:
+			if !ok {
+				return
+			}
+		case <-deadline:
+			t.Fatal("channel was not closed after context cancellation")
+		}
+	}
+}
+
+// sessionPrefix returns a fresh random session namespace so each contract
+// subtest is isolated, even when the suite runs repeatedly against a
+// persistent backend (PostgreSQL).
+func sessionPrefix(t *testing.T) string {
+	t.Helper()
+	p, err := randomID("ct_")
+	require.NoError(t, err)
+	return p
+}
+
+// testStoreContract runs the shared EventStore acceptance suite against any
+// implementation. Session IDs are prefixed with a random token so the suite
+// can run repeatedly against a persistent backend (PostgreSQL) without
+// colliding with data from earlier runs.
+func testStoreContract(t *testing.T, store EventStore) {
+	t.Helper()
+
+	// Acceptance 1: same idempotency key twice -> same EventID, only one event stored.
+	t.Run("AppendIfAbsentIdempotent", func(t *testing.T) {
+		p := sessionPrefix(t)
+		s1 := p + "s1"
+		ctx := context.Background()
+
+		first := Event{Type: TypeUserMessage, Payload: json.RawMessage(`{"text":"hello"}`)}
+		id1, err := store.AppendIfAbsent(ctx, s1, "key-1", first)
+		require.NoError(t, err)
+		assert.True(t, strings.HasPrefix(id1, "evt_"), "EventID %q must start with evt_", id1)
+		assert.Len(t, id1, len("evt_")+32, "EventID must be evt_ + hex(16)")
+
+		// Same key, different payload: must not append a duplicate.
+		second := Event{Type: TypeUserMessage, Payload: json.RawMessage(`{"text":"changed"}`)}
+		id2, err := store.AppendIfAbsent(ctx, s1, "key-1", second)
+		require.NoError(t, err)
+		assert.Equal(t, id1, id2)
+
+		got, err := store.Read(ctx, s1, 0, 0)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.Equal(t, int64(1), got[0].Sequence)
+		assert.Equal(t, id1, got[0].EventID)
+		assert.JSONEq(t, `{"text":"hello"}`, string(got[0].Payload), "original event must be preserved")
+
+		// A different key appends a new event.
+		id3, err := store.AppendIfAbsent(ctx, s1, "key-2", second)
+		require.NoError(t, err)
+		assert.NotEqual(t, id1, id3)
+		got, err = store.Read(ctx, s1, 0, 0)
+		require.NoError(t, err)
+		assert.Len(t, got, 2)
+	})
+
+	// Review fix (P2-3 round 1): a non-empty IdempotencyKey makes plain Append
+	// idempotent on every backend, identical to AppendIfAbsent.
+	t.Run("AppendWithIdempotencyKeyIsIdempotent", func(t *testing.T) {
+		p := sessionPrefix(t)
+		s1 := p + "s1"
+		ctx := context.Background()
+
+		first := Event{Type: TypeUserMessage, IdempotencyKey: "plain-key", Payload: json.RawMessage(`{"text":"hello"}`)}
+		id1, err := store.Append(ctx, s1, first)
+		require.NoError(t, err)
+
+		// Same key via plain Append: no duplicate, original payload preserved.
+		id2, err := store.Append(ctx, s1, Event{Type: TypeUserMessage, IdempotencyKey: "plain-key", Payload: json.RawMessage(`{"text":"changed"}`)})
+		require.NoError(t, err)
+		assert.Equal(t, id1, id2, "plain Append with a used IdempotencyKey must return the existing EventID")
+
+		// Same key via AppendIfAbsent: still the same event.
+		id3, err := store.AppendIfAbsent(ctx, s1, "plain-key", Event{Type: TypeUserMessage})
+		require.NoError(t, err)
+		assert.Equal(t, id1, id3)
+
+		got, err := store.Read(ctx, s1, 0, 0)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.Equal(t, id1, got[0].EventID)
+		assert.JSONEq(t, `{"text":"hello"}`, string(got[0].Payload), "original event must be preserved")
+
+		// Reverse direction: AppendIfAbsent first, plain Append hits the key.
+		id4, err := store.AppendIfAbsent(ctx, s1, "other-key", Event{Type: TypeUserMessage})
+		require.NoError(t, err)
+		id5, err := store.Append(ctx, s1, Event{Type: TypeUserMessage, IdempotencyKey: "other-key"})
+		require.NoError(t, err)
+		assert.Equal(t, id4, id5)
+
+		// Empty key keeps plain Append non-idempotent.
+		_, err = store.Append(ctx, s1, Event{Type: TypeUserMessage})
+		require.NoError(t, err)
+		_, err = store.Append(ctx, s1, Event{Type: TypeUserMessage})
+		require.NoError(t, err)
+		got, err = store.Read(ctx, s1, 0, 0)
+		require.NoError(t, err)
+		assert.Len(t, got, 4)
+	})
+
+	// Acceptance 2: Read(after=5, limit=3) -> sequences 6,7,8; Read(after=0) -> all, ordered.
+	t.Run("ReadAfterSequenceAndLimit", func(t *testing.T) {
+		p := sessionPrefix(t)
+		s1 := p + "s1"
+		ctx := context.Background()
+
+		for range 10 {
+			id, err := store.Append(ctx, s1, Event{Type: TypeUserMessage, Producer: "test"})
+			require.NoError(t, err)
+			assert.NotEmpty(t, id)
+		}
+
+		got, err := store.Read(ctx, s1, 5, 3)
+		require.NoError(t, err)
+		require.Len(t, got, 3)
+		assert.Equal(t, int64(6), got[0].Sequence)
+		assert.Equal(t, int64(7), got[1].Sequence)
+		assert.Equal(t, int64(8), got[2].Sequence)
+
+		all, err := store.Read(ctx, s1, 0, 0)
+		require.NoError(t, err)
+		require.Len(t, all, 10)
+		for i, ev := range all {
+			assert.Equal(t, int64(i+1), ev.Sequence, "events must be ordered by sequence from 1")
+			assert.Equal(t, s1, ev.SessionID)
+			assert.Equal(t, VisibilityUser, ev.Visibility, "visibility must default to user")
+			assert.False(t, ev.Timestamp.IsZero(), "timestamp must be filled")
+		}
+
+		// Unknown session reads as empty, not an error.
+		empty, err := store.Read(ctx, p+"nope", 0, 0)
+		require.NoError(t, err)
+		assert.Empty(t, empty)
+	})
+
+	t.Run("ReadLimitDefaultsAndCap", func(t *testing.T) {
+		p := sessionPrefix(t)
+		s1 := p + "s1"
+		ctx := context.Background()
+
+		for range 150 {
+			_, err := store.Append(ctx, s1, Event{Type: TypeUserMessage})
+			require.NoError(t, err)
+		}
+		got, err := store.Read(ctx, s1, 0, 0)
+		require.NoError(t, err)
+		assert.Len(t, got, 100, "limit<=0 must default to 100")
+
+		for range 900 {
+			_, err := store.Append(ctx, s1, Event{Type: TypeUserMessage})
+			require.NoError(t, err)
+		}
+		got, err = store.Read(ctx, s1, 0, 5000)
+		require.NoError(t, err)
+		assert.Len(t, got, 1000, "limit must be capped at 1000")
+	})
+
+	// Acceptance 3: Subscribe(after=3) then Append 4..6 -> channel yields 4,5,6; cancel closes channel.
+	t.Run("SubscribeLiveAndCancel", func(t *testing.T) {
+		p := sessionPrefix(t)
+		s1 := p + "s1"
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		for range 3 {
+			_, err := store.Append(ctx, s1, Event{Type: TypeUserMessage})
+			require.NoError(t, err)
+		}
+
+		ch, err := store.Subscribe(ctx, s1, 3)
+		require.NoError(t, err)
+
+		for range 3 {
+			_, err := store.Append(ctx, s1, Event{Type: TypeUserMessage})
+			require.NoError(t, err)
+		}
+		for want := int64(4); want <= 6; want++ {
+			ev := recvEvent(t, ch)
+			assert.Equal(t, want, ev.Sequence)
+		}
+
+		cancel()
+		requireClosed(t, ch)
+	})
+
+	t.Run("SubscribeReplaysExistingEvents", func(t *testing.T) {
+		p := sessionPrefix(t)
+		s1 := p + "s1"
+		ctx := t.Context()
+
+		for range 5 {
+			_, err := store.Append(ctx, s1, Event{Type: TypeUserMessage})
+			require.NoError(t, err)
+		}
+
+		ch, err := store.Subscribe(ctx, s1, 2)
+		require.NoError(t, err)
+		for want := int64(3); want <= 5; want++ {
+			ev := recvEvent(t, ch)
+			assert.Equal(t, want, ev.Sequence, "existing events after afterSequence must be replayed")
+		}
+	})
+
+	// Acceptance 4: checkpoint round-trip; absent session -> (nil, nil).
+	t.Run("CheckpointRoundTrip", func(t *testing.T) {
+		p := sessionPrefix(t)
+		s1 := p + "s1"
+		ctx := context.Background()
+
+		cp := Checkpoint{
+			CheckpointID: "ckpt_1",
+			SessionID:    s1,
+			Sequence:     7,
+			State:        json.RawMessage(`{"cursor":7}`),
+			CreatedAt:    time.Now().UTC().Truncate(time.Second),
+		}
+		require.NoError(t, store.CreateCheckpoint(ctx, s1, cp))
+
+		got, err := store.GetCheckpoint(ctx, s1)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, cp.CheckpointID, got.CheckpointID)
+		assert.Equal(t, s1, got.SessionID)
+		assert.Equal(t, int64(7), got.Sequence)
+		assert.JSONEq(t, `{"cursor":7}`, string(got.State))
+		assert.True(t, cp.CreatedAt.Equal(got.CreatedAt))
+
+		// Latest checkpoint wins.
+		cp2 := cp
+		cp2.CheckpointID = "ckpt_2"
+		cp2.Sequence = 9
+		require.NoError(t, store.CreateCheckpoint(ctx, s1, cp2))
+		got, err = store.GetCheckpoint(ctx, s1)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, "ckpt_2", got.CheckpointID)
+
+		// Absent session -> (nil, nil).
+		got, err = store.GetCheckpoint(ctx, p+"empty")
+		require.NoError(t, err)
+		assert.Nil(t, got)
+	})
+
+	// Acceptance 5: Get with unknown eventID -> ErrEventNotFound.
+	t.Run("GetUnknownEvent", func(t *testing.T) {
+		p := sessionPrefix(t)
+		s1, s2 := p+"s1", p+"s2"
+		ctx := context.Background()
+
+		_, err := store.Get(ctx, s1, "evt_doesnotexist")
+		require.ErrorIs(t, err, ErrEventNotFound)
+
+		id, err := store.Append(ctx, s1, Event{Type: TypeSessionCreated})
+		require.NoError(t, err)
+		got, err := store.Get(ctx, s1, id)
+		require.NoError(t, err)
+		assert.Equal(t, id, got.EventID)
+		assert.Equal(t, TypeSessionCreated, got.Type)
+
+		// Known event ID but wrong session must not leak across sessions.
+		_, err = store.Get(ctx, s2, id)
+		require.ErrorIs(t, err, ErrEventNotFound)
+	})
+
+	// Regression (P2-1 review): returned Payload/State slices must be clones, so
+	// mutating them cannot corrupt stored data.
+	t.Run("ReturnedDataIsCloned", func(t *testing.T) {
+		p := sessionPrefix(t)
+		s1 := p + "s1"
+		ctx := context.Background()
+
+		original := json.RawMessage(`{"text":"hello"}`)
+		id, err := store.Append(ctx, s1, Event{Type: TypeUserMessage, Payload: original})
+		require.NoError(t, err)
+
+		// Mutating the caller's slice after Append must not corrupt the store.
+		original[0] = 'X'
+		got, err := store.Read(ctx, s1, 0, 0)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.JSONEq(t, `{"text":"hello"}`, string(got[0].Payload))
+
+		// Mutating a Read result must not corrupt the store.
+		got[0].Payload[0] = 'X'
+		got, err = store.Read(ctx, s1, 0, 0)
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"text":"hello"}`, string(got[0].Payload))
+
+		// Mutating a Get result must not corrupt the store.
+		ev, err := store.Get(ctx, s1, id)
+		require.NoError(t, err)
+		ev.Payload[0] = 'X'
+		ev, err = store.Get(ctx, s1, id)
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"text":"hello"}`, string(ev.Payload))
+
+		// Mutating a Subscribe delivery must not corrupt the store.
+		subCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		ch, err := store.Subscribe(subCtx, s1, 0)
+		require.NoError(t, err)
+		delivered := recvEvent(t, ch)
+		delivered.Payload[0] = 'X'
+		got, err = store.Read(ctx, s1, 0, 0)
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"text":"hello"}`, string(got[0].Payload))
+
+		// Mutating checkpoint State (input and output) must not corrupt the store.
+		state := json.RawMessage(`{"cursor":1}`)
+		require.NoError(t, store.CreateCheckpoint(ctx, s1, Checkpoint{Sequence: 1, State: state}))
+		state[0] = 'X'
+		cp, err := store.GetCheckpoint(ctx, s1)
+		require.NoError(t, err)
+		require.NotNil(t, cp)
+		assert.JSONEq(t, `{"cursor":1}`, string(cp.State))
+		cp.State[0] = 'X'
+		cp, err = store.GetCheckpoint(ctx, s1)
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"cursor":1}`, string(cp.State))
+	})
+
+	// Regression (P2-1 review): reusing a caller-set EventID in the same session
+	// must be rejected; LimitingStore relies on IDs as offload keys.
+	t.Run("AppendDuplicateEventIDRejected", func(t *testing.T) {
+		p := sessionPrefix(t)
+		s1, s2 := p+"s1", p+"s2"
+		ctx := context.Background()
+
+		first := Event{EventID: "evt_dup", Type: TypeUserMessage, Payload: json.RawMessage(`{"n":1}`)}
+		id, err := store.Append(ctx, s1, first)
+		require.NoError(t, err)
+		assert.Equal(t, "evt_dup", id)
+
+		_, err = store.Append(ctx, s1, Event{EventID: "evt_dup", Type: TypeUserMessage, Payload: json.RawMessage(`{"n":2}`)})
+		require.ErrorIs(t, err, ErrDuplicateEventID)
+
+		// AppendIfAbsent with a fresh idempotency key must also reject the reuse.
+		_, err = store.AppendIfAbsent(ctx, s1, "other-key", Event{EventID: "evt_dup", Type: TypeUserMessage})
+		require.ErrorIs(t, err, ErrDuplicateEventID)
+
+		got, err := store.Read(ctx, s1, 0, 0)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.JSONEq(t, `{"n":1}`, string(got[0].Payload), "original event must be preserved")
+
+		// The same ID in a different session is fine.
+		_, err = store.Append(ctx, s2, Event{EventID: "evt_dup", Type: TypeUserMessage})
+		require.NoError(t, err)
+	})
+
+	// Regression (P2-2 review, TOCTOU): concurrent appends of the same caller-set
+	// EventID must yield exactly one stored event; every loser gets
+	// ErrDuplicateEventID and no rejected append may leave a committed event.
+	// PostgreSQL enforces this structurally via UNIQUE (session_id, event_id).
+	t.Run("ConcurrentDuplicateEventID", func(t *testing.T) {
+		p := sessionPrefix(t)
+		s1 := p + "s1"
+		ctx := context.Background()
+
+		const writers = 8
+		errs := make([]error, writers)
+		var wg sync.WaitGroup
+		for i := range writers {
+			wg.Go(func() {
+				_, errs[i] = store.Append(ctx, s1, Event{
+					EventID: "evt_race_dup",
+					Type:    TypeUserMessage,
+					Payload: json.RawMessage(`{"n":1}`),
+				})
+			})
+		}
+		wg.Wait()
+
+		var accepted, rejected int
+		for _, err := range errs {
+			switch {
+			case err == nil:
+				accepted++
+			case errors.Is(err, ErrDuplicateEventID):
+				rejected++
+			default:
+				t.Errorf("unexpected append error: %v", err)
+			}
+		}
+		require.Equal(t, 1, accepted, "exactly one concurrent duplicate append may succeed")
+		require.Equal(t, writers-1, rejected)
+
+		got, err := store.Read(ctx, s1, 0, 0)
+		require.NoError(t, err)
+		require.Len(t, got, 1, "a rejected duplicate must never leave a committed event")
+		assert.JSONEq(t, `{"n":1}`, string(got[0].Payload))
+	})
+
+	// Regression (P2-2 review, TOCTOU): concurrent AppendIfAbsent with the same
+	// idempotency key must converge on one EventID and one stored event.
+	t.Run("ConcurrentAppendIfAbsentSameKey", func(t *testing.T) {
+		p := sessionPrefix(t)
+		s1 := p + "s1"
+		ctx := context.Background()
+
+		const writers = 8
+		ids := make([]string, writers)
+		errs := make([]error, writers)
+		var wg sync.WaitGroup
+		for i := range writers {
+			wg.Go(func() {
+				ids[i], errs[i] = store.AppendIfAbsent(ctx, s1, "race-key", Event{Type: TypeUserMessage})
+			})
+		}
+		wg.Wait()
+
+		for i := range writers {
+			require.NoError(t, errs[i])
+			assert.Equal(t, ids[0], ids[i], "all callers must converge on the same EventID")
+		}
+		got, err := store.Read(ctx, s1, 0, 0)
+		require.NoError(t, err)
+		assert.Len(t, got, 1, "same idempotency key must store exactly one event")
+	})
+
+	// Race test: concurrent Append/Read/Subscribe must be race-free (run with -race).
+	t.Run("ConcurrentAppendSubscribeRead", func(t *testing.T) {
+		p := sessionPrefix(t)
+		s1 := p + "s1"
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		ch, err := store.Subscribe(ctx, s1, 0)
+		require.NoError(t, err)
+		go func() {
+			for range ch {
+				// Drain the subscriber; slow-delivery skips are allowed by contract.
+			}
+		}()
+
+		const writers = 8
+		const perWriter = 50
+		var wg sync.WaitGroup
+		for range writers {
+			wg.Go(func() {
+				for range perWriter {
+					_, err := store.Append(ctx, s1, Event{Type: TypeUserMessage})
+					require.NoError(t, err)
+					_, err = store.Read(ctx, s1, 0, 10)
+					require.NoError(t, err)
+				}
+			})
+		}
+		wg.Wait()
+
+		all, err := store.Read(ctx, s1, 0, 1000)
+		require.NoError(t, err)
+		require.Len(t, all, writers*perWriter)
+		for i, ev := range all {
+			assert.Equal(t, int64(i+1), ev.Sequence, "sequences must be monotonic from 1 under concurrency")
+		}
+
+		cancel()
+		requireClosed(t, ch)
+	})
+}

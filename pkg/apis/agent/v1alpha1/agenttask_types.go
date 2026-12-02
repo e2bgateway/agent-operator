@@ -59,6 +59,8 @@ type CallbackSpec struct {
 	SecretRef *corev1.SecretKeySelector `json:"secretRef,omitempty"`
 }
 
+// +kubebuilder:validation:XValidation:rule="!has(self.execution) || self.execution.mode != 'append-to-session' || has(self.sessionRef)",message="execution.mode append-to-session requires sessionRef"
+// +kubebuilder:validation:XValidation:rule="!has(self.execution) || !has(self.execution.interrupt) || self.execution.interrupt == false || (has(self.sessionRef) && self.execution.mode != 'legacy')",message="interrupt requires sessionRef and a session execution mode"
 type AgentTaskSpec struct {
 	// agentRef references the ManagedAgent that runs this task.
 	// +required
@@ -83,6 +85,27 @@ type AgentTaskSpec struct {
 	// callback optionally posts the result to an external URL.
 	// +optional
 	Callback *CallbackSpec `json:"callback,omitempty"`
+	// environmentRef overrides the sandbox environment for this task.
+	// +optional
+	EnvironmentRef *corev1.LocalObjectReference `json:"environmentRef,omitempty"`
+	// execution selects the task execution mode.
+	// +optional
+	Execution *TaskExecution `json:"execution,omitempty"`
+}
+
+// TaskExecution selects how the task reaches the agent runtime.
+type TaskExecution struct {
+	// mode selects legacy dispatch, appending to a session event log, or
+	// creating a new session. append-to-session and create-session behavior
+	// arrives with the event store (phase 2); the fields validate now.
+	// +kubebuilder:validation:Enum=legacy;append-to-session;create-session
+	// +kubebuilder:default=legacy
+	// +optional
+	Mode string `json:"mode,omitempty"`
+	// interrupt requests interrupting the session's current run instead of
+	// appending new work.
+	// +optional
+	Interrupt *bool `json:"interrupt,omitempty"`
 }
 
 type TaskUsage struct {
@@ -123,6 +146,8 @@ type AgentTaskStatus struct {
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 	// conditions represent the latest available observations of the task's state.
+	// +listType=map
+	// +listMapKey=type
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }

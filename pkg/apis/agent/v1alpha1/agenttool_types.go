@@ -77,6 +77,85 @@ type AgentToolSpec struct {
 	// +kubebuilder:default=always-allow
 	// +optional
 	ApprovalPolicy string `json:"approvalPolicy,omitempty"`
+	// version labels the tool implementation version (snapshotted into
+	// AgentRevision via the agent spec).
+	// +optional
+	Version string `json:"version,omitempty"`
+	// capability describes the tool's permission and network boundary.
+	// +optional
+	Capability *ToolCapability `json:"capability,omitempty"`
+	// execution bounds tool invocation resources.
+	// +optional
+	Execution *ToolExecution `json:"execution,omitempty"`
+	// audit configures tool call audit behavior.
+	// +optional
+	Audit *ToolAudit `json:"audit,omitempty"`
+}
+
+// ToolCapability describes a tool's permission and network boundary.
+type ToolCapability struct {
+	// scopes lists the capability scopes granted to the tool.
+	// +optional
+	Scopes []string `json:"scopes,omitempty"`
+	// network bounds the tool's outbound access.
+	// +optional
+	Network *ToolNetwork `json:"network,omitempty"`
+	// credentials declares which credential the tool may use and where it
+	// is projected.
+	// +optional
+	Credentials *ToolCredentials `json:"credentials,omitempty"`
+}
+
+// ToolNetwork bounds a tool's outbound network access.
+type ToolNetwork struct {
+	// allowedDomains lists permitted destination domains.
+	// +optional
+	AllowedDomains []string `json:"allowedDomains,omitempty"`
+}
+
+// ToolCredentials declares a tool credential and its projection target.
+type ToolCredentials struct {
+	// accessRef references the Secret holding the credential.
+	// +optional
+	AccessRef *corev1.LocalObjectReference `json:"accessRef,omitempty"`
+	// target restricts where the credential may be projected.
+	// +kubebuilder:validation:Enum=harness-only;tool-gateway-only;sandbox
+	// +kubebuilder:default=tool-gateway-only
+	// +optional
+	Target string `json:"target,omitempty"`
+}
+
+// ToolExecution bounds tool invocation resources.
+type ToolExecution struct {
+	// timeoutSeconds bounds a single invocation.
+	// +kubebuilder:default=30
+	// +optional
+	TimeoutSeconds *int64 `json:"timeoutSeconds,omitempty"`
+	// maxInputBytes caps the invocation input size.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	MaxInputBytes *int64 `json:"maxInputBytes,omitempty"`
+	// maxOutputBytes caps the invocation output size.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	MaxOutputBytes *int64 `json:"maxOutputBytes,omitempty"`
+	// idempotency declares the tool's idempotency guarantee.
+	// +kubebuilder:validation:Enum=required;optional;none
+	// +kubebuilder:default=optional
+	// +optional
+	Idempotency string `json:"idempotency,omitempty"`
+}
+
+// ToolAudit configures tool call auditing.
+type ToolAudit struct {
+	// enabled gates audit recording of invocations.
+	// +kubebuilder:default=true
+	// +optional
+	Enabled *bool `json:"enabled,omitempty"`
+	// redactSecrets gates secret redaction in audit records.
+	// +kubebuilder:default=true
+	// +optional
+	RedactSecrets *bool `json:"redactSecrets,omitempty"`
 }
 
 type AgentToolStatus struct {
@@ -87,6 +166,8 @@ type AgentToolStatus struct {
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 	// conditions represent the latest available observations of the tool's state.
+	// +listType=map
+	// +listMapKey=type
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }

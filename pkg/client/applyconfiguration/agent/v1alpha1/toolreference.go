@@ -27,6 +27,8 @@ import (
 type ToolReferenceApplyConfiguration struct {
 	// toolRef references an AgentTool in the same namespace.
 	ToolRef *v1.LocalObjectReference `json:"toolRef,omitempty"`
+	// required marks the tool as mandatory for the agent to become Ready.
+	Required *bool `json:"required,omitempty"`
 }
 
 // ToolReferenceApplyConfiguration constructs a declarative configuration of the ToolReference type for use with
@@ -40,5 +42,13 @@ func ToolReference() *ToolReferenceApplyConfiguration {
 // If called multiple times, the ToolRef field is set to the value of the last call.
 func (b *ToolReferenceApplyConfiguration) WithToolRef(value v1.LocalObjectReference) *ToolReferenceApplyConfiguration {
 	b.ToolRef = &value
+	return b
+}
+
+// WithRequired sets the Required field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Required field is set to the value of the last call.
+func (b *ToolReferenceApplyConfiguration) WithRequired(value bool) *ToolReferenceApplyConfiguration {
+	b.Required = &value
 	return b
 }
