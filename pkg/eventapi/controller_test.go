@@ -28,9 +28,11 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 )
@@ -58,14 +60,22 @@ func getService(t *testing.T, ns string) *corev1.Service {
 	return &svc
 }
 
+func getNetworkPolicy(t *testing.T, ns string) *networkingv1.NetworkPolicy {
+	t.Helper()
+	var np networkingv1.NetworkPolicy
+	require.NoError(t, k8sClient.Get(ctx, types.NamespacedName{Name: Name + "-ingress", Namespace: ns}, &np))
+	return &np
+}
+
 func hasArg(args []string, want string) bool {
 	return slices.Contains(args, want)
 }
 
 // TestDefaultImagePinnedToVersion guards against a mutable :latest default
 // (with PullIfNotPresent nodes would silently keep stale data-plane images
-// across upgrades): the compiled-in default image tag and the helm values
-// tag must both equal the repo VERSION file content.
+// across upgrades): the compiled-in default image tag, the helm values tag
+// and the helm Chart.yaml appVersion must all equal the repo VERSION file
+// content.
 func TestDefaultImagePinnedToVersion(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join("..", "..", "VERSION"))
 	require.NoError(t, err)
@@ -88,6 +98,15 @@ func TestDefaultImagePinnedToVersion(t *testing.T) {
 	}
 	require.NoError(t, yaml.Unmarshal(valuesData, &values))
 	assert.Equal(t, version, values.EventAPI.Image.Tag, "helm eventAPI.image.tag must match VERSION")
+
+	// Chart appVersion must track VERSION too (release metadata drift guard).
+	chartData, err := os.ReadFile(filepath.Join("..", "..", "helm", "agent-operator", "Chart.yaml"))
+	require.NoError(t, err)
+	var chart struct {
+		AppVersion string `json:"appVersion"`
+	}
+	require.NoError(t, yaml.Unmarshal(chartData, &chart))
+	assert.Equal(t, version, chart.AppVersion, "helm Chart.yaml appVersion must match VERSION")
 }
 
 // TestEnsureCreatesDeploymentAndService: the renderer applies a replicas=1
@@ -151,6 +170,35 @@ func TestEnsureCreatesDeploymentAndService(t *testing.T) {
 	assert.Empty(t, svc.OwnerReferences)
 }
 
+// TestEnsureIngressNetworkPolicy: the renderer applies <name>-ingress
+// allowing ingress only from same-namespace operator pods on the listen
+// port (TCP). The Event API is unauthenticated until Phase 4; this NP is the
+// pre-Phase-4 network boundary.
+func TestEnsureIngressNetworkPolicy(t *testing.T) {
+	skipWithoutEnvtest(t)
+	ns := newTestNamespace(t)
+	opts := Options{Image: "example.test/agent-event-api:v9", Namespace: ns}
+	require.NoError(t, Ensure(ctx, k8sClient, opts))
+
+	np := getNetworkPolicy(t, ns)
+	assert.Empty(t, np.OwnerReferences, "singleton is operator-managed via labels, not ownerRefs")
+	assert.Equal(t, "agent-event-api", np.Labels["app.kubernetes.io/name"])
+	assert.Equal(t, map[string]string{"app.kubernetes.io/name": "agent-event-api"}, np.Spec.PodSelector.MatchLabels)
+	assert.Equal(t, []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}, np.Spec.PolicyTypes)
+	require.Len(t, np.Spec.Ingress, 1)
+	rule := np.Spec.Ingress[0]
+	require.Len(t, rule.From, 1)
+	require.NotNil(t, rule.From[0].PodSelector)
+	assert.Equal(t, map[string]string{"app.kubernetes.io/name": "agent-operator"}, rule.From[0].PodSelector.MatchLabels)
+	assert.Nil(t, rule.From[0].NamespaceSelector, "operator pods must be in the same namespace")
+	assert.Nil(t, rule.From[0].IPBlock)
+	require.Len(t, rule.Ports, 1)
+	require.NotNil(t, rule.Ports[0].Protocol)
+	assert.Equal(t, corev1.ProtocolTCP, *rule.Ports[0].Protocol)
+	require.NotNil(t, rule.Ports[0].Port)
+	assert.Equal(t, 8082, rule.Ports[0].Port.IntValue())
+}
+
 // TestEnsureWithDSNSecret: a DSN secret adds a read-only Secret volume at
 // /etc/event-api and the --store-dsn-file arg.
 func TestEnsureWithDSNSecret(t *testing.T) {
@@ -195,6 +243,8 @@ func TestEnsureDisabledRendersNothing(t *testing.T) {
 	assert.True(t, apierrors.IsNotFound(err), "disabled renderer must not create a Deployment")
 	err = k8sClient.Get(ctx, types.NamespacedName{Name: Name, Namespace: ns}, &corev1.Service{})
 	assert.True(t, apierrors.IsNotFound(err), "disabled renderer must not create a Service")
+	err = k8sClient.Get(ctx, types.NamespacedName{Name: Name + "-ingress", Namespace: ns}, &networkingv1.NetworkPolicy{})
+	assert.True(t, apierrors.IsNotFound(err), "disabled renderer must not create an ingress NetworkPolicy")
 }
 
 // TestEnsureCorrectsDrift: re-applying is idempotent and restores a mutated
@@ -213,6 +263,15 @@ func TestEnsureCorrectsDrift(t *testing.T) {
 	require.NoError(t, Ensure(ctx, k8sClient, opts))
 	dep = getDeployment(t, ns)
 	assert.Equal(t, "example.test/agent-event-api:v9", dep.Spec.Template.Spec.Containers[0].Image)
+
+	// The ingress NP gets the same drift correction: a widened port is
+	// restored to the listen port on re-apply.
+	np := getNetworkPolicy(t, ns)
+	np.Spec.Ingress[0].Ports[0].Port = &intstr.IntOrString{Type: intstr.Int, IntVal: 9999}
+	require.NoError(t, k8sClient.Update(ctx, np))
+	require.NoError(t, Ensure(ctx, k8sClient, opts))
+	np = getNetworkPolicy(t, ns)
+	assert.Equal(t, 8082, np.Spec.Ingress[0].Ports[0].Port.IntValue())
 }
 
 // TestRendererReapplies: the manager Runnable applies at startup and
@@ -236,10 +295,13 @@ func TestRendererReapplies(t *testing.T) {
 		return k8sClient.Get(ctx, types.NamespacedName{Name: Name, Namespace: ns}, &appsv1.Deployment{}) == nil
 	})
 
-	// Delete the Deployment; the periodic re-apply must recreate it.
+	// Delete the Deployment and ingress NP; the periodic re-apply must
+	// recreate both.
 	require.NoError(t, k8sClient.Delete(ctx, getDeployment(t, ns)))
+	require.NoError(t, k8sClient.Delete(ctx, getNetworkPolicy(t, ns)))
 	eventually(t, 5*time.Second, func() bool {
-		return k8sClient.Get(ctx, types.NamespacedName{Name: Name, Namespace: ns}, &appsv1.Deployment{}) == nil
+		return k8sClient.Get(ctx, types.NamespacedName{Name: Name, Namespace: ns}, &appsv1.Deployment{}) == nil &&
+			k8sClient.Get(ctx, types.NamespacedName{Name: Name + "-ingress", Namespace: ns}, &networkingv1.NetworkPolicy{}) == nil
 	})
 
 	runCancel()

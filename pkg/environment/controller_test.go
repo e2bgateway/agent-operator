@@ -15,16 +15,24 @@
 package environment
 
 import (
+	"context"
+	"fmt"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 )
@@ -368,5 +376,81 @@ func TestEnvironmentEgressPolicyRemovedWhenCIDRsCleared(t *testing.T) {
 	if live.Status.Phase != agentv1alpha1.PhaseReady || !live.Status.NetworkPolicyReady {
 		t.Fatalf("env must stay Ready with NetworkPolicyReady=true after CIDRs clear, got phase=%s npReady=%v",
 			live.Status.Phase, live.Status.NetworkPolicyReady)
+	}
+}
+
+// TestEnvironmentEgressDeleteUIDPrecondition: Delete carries a UID
+// precondition; a Conflict (NP replaced after Get) is skipped without error
+// and the next reconcile adopts. Fake client + interceptor make the race
+// deterministic.
+func TestEnvironmentEgressDeleteUIDPrecondition(t *testing.T) {
+	sch := runtime.NewScheme()
+	if err := agentv1alpha1.AddToScheme(sch); err != nil {
+		t.Fatal(err)
+	}
+	if err := networkingv1.AddToScheme(sch); err != nil {
+		t.Fatal(err)
+	}
+	env := &agentv1alpha1.AgentEnvironment{
+		ObjectMeta: metav1.ObjectMeta{Name: "precond-env", Namespace: "default", UID: types.UID("env-uid-1")},
+	}
+	np := &networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "precond-env-egress", Namespace: "default", UID: types.UID("np-uid-1"),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: agentv1alpha1.GroupVersion.String(),
+				Kind:       "AgentEnvironment",
+				Name:       env.Name,
+				UID:        env.UID,
+				Controller: new(true),
+			}},
+		},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{},
+			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(sch).WithObjects(env, np).WithStatusSubresource(env).Build()
+
+	var sawUIDPrecondition bool
+	conflictClient := interceptor.NewClient(c, interceptor.Funcs{
+		Delete: func(ctx context.Context, cw client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if _, ok := obj.(*networkingv1.NetworkPolicy); ok {
+				o := &client.DeleteOptions{}
+				for _, opt := range opts {
+					opt.ApplyToDelete(o)
+				}
+				if o.Preconditions != nil && o.Preconditions.UID != nil && *o.Preconditions.UID == obj.GetUID() {
+					sawUIDPrecondition = true
+				}
+				// What the API server returns when the UID precondition fails.
+				return apierrors.NewConflict(
+					schema.GroupResource{Group: "networking.k8s.io", Resource: "networkpolicies"},
+					obj.GetName(), fmt.Errorf("Precondition failed: UID in precondition"))
+			}
+			return cw.Delete(ctx, obj, opts...)
+		},
+	})
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: env.Name, Namespace: env.Namespace}}
+	r := &AgentEnvironmentReconciler{Client: conflictClient, Scheme: sch}
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("precondition Conflict must be a graceful skip, got error: %v", err)
+	}
+	if !sawUIDPrecondition {
+		t.Fatal("egress NP Delete must carry a UID precondition matching the Get'd object")
+	}
+	var still networkingv1.NetworkPolicy
+	if err := c.Get(context.Background(), types.NamespacedName{Name: np.Name, Namespace: np.Namespace}, &still); err != nil {
+		t.Fatalf("NP must survive a precondition Conflict (replaced object is not ours to delete): %v", err)
+	}
+
+	// Re-reconcile with the un-intercepted client: ownership re-checked, the
+	// (still-owned) NP is deleted with a passing precondition.
+	r2 := &AgentEnvironmentReconciler{Client: c, Scheme: sch}
+	if _, err := r2.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("re-reconcile must adopt and delete: %v", err)
+	}
+	if err := c.Get(context.Background(), types.NamespacedName{Name: np.Name, Namespace: np.Namespace}, &still); !apierrors.IsNotFound(err) {
+		t.Fatalf("NP must be gone after the adopting reconcile, got %v", err)
 	}
 }

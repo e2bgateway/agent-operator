@@ -18,6 +18,7 @@ package framework
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -53,12 +54,12 @@ type Framework struct {
 	Client    client.Client
 	Namespace string
 
-	restConfig     *rest.Config
-	eventAPIOnce   sync.Once
-	eventAPIURL    string
-	eventAPIErr    error
-	eventAPIStop   chan struct{}
-	eventAPIClosed bool
+	restConfig      *rest.Config
+	eventAPIMu      sync.Mutex
+	eventAPIURL     string
+	eventAPIStop    chan struct{}
+	eventAPIStopped bool
+	eventAPIDead    error
 }
 
 func New(kubeconfig string) (*Framework, error) {
@@ -84,10 +85,20 @@ func New(kubeconfig string) (*Framework, error) {
 // The e2e TestMain exits via os.Exit, so calling Close is optional: the
 // in-process forwarder dies with the test binary either way.
 func (f *Framework) Close() {
-	if f.eventAPIStop != nil && !f.eventAPIClosed {
+	f.eventAPIMu.Lock()
+	defer f.eventAPIMu.Unlock()
+	f.stopEventAPILocked()
+}
+
+// stopEventAPILocked stops the current port-forward and clears the cached
+// URL. Caller holds eventAPIMu.
+func (f *Framework) stopEventAPILocked() {
+	if f.eventAPIStop != nil && !f.eventAPIStopped {
 		close(f.eventAPIStop)
-		f.eventAPIClosed = true
+		f.eventAPIStopped = true
 	}
+	f.eventAPIURL = ""
+	f.eventAPIDead = nil
 }
 
 func (f *Framework) poll(ctx context.Context, timeout time.Duration, cond func() bool) error {
@@ -477,12 +488,32 @@ const (
 )
 
 // EventAPIBaseURL returns the base URL of a local port-forward to the
-// agent-event-api Service, establishing it once per Framework.
+// agent-event-api Service. Only a successful setup is cached; a failed
+// setup or a dead forward is retried (bounded attempts per call).
 func (f *Framework) EventAPIBaseURL(ctx context.Context) (string, error) {
-	f.eventAPIOnce.Do(func() {
-		f.eventAPIURL, f.eventAPIErr = f.startEventAPIForward(ctx)
-	})
-	return f.eventAPIURL, f.eventAPIErr
+	f.eventAPIMu.Lock()
+	defer f.eventAPIMu.Unlock()
+	if f.eventAPIURL != "" && f.eventAPIDead == nil {
+		return f.eventAPIURL, nil
+	}
+	f.stopEventAPILocked()
+	var lastErr error
+	for attempt := range 3 {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(time.Duration(attempt) * 500 * time.Millisecond):
+			}
+		}
+		url, err := f.startEventAPIForward(ctx)
+		if err == nil {
+			f.eventAPIURL = url
+			return url, nil
+		}
+		lastErr = err
+	}
+	return "", lastErr
 }
 
 func (f *Framework) startEventAPIForward(ctx context.Context) (string, error) {
@@ -540,6 +571,23 @@ func (f *Framework) startEventAPIForward(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("port-forward event-api not ready within 30s")
 	}
 	f.eventAPIStop = stopCh
+	f.eventAPIStopped = false
+	// Watch the forward after ready: ForwardPorts returning means the
+	// tunnel is gone. Record it so the next EventAPIBaseURL re-establishes
+	// instead of handing out a dead URL.
+	go func() {
+		err := <-errCh
+		f.eventAPIMu.Lock()
+		defer f.eventAPIMu.Unlock()
+		if f.eventAPIStop != stopCh || f.eventAPIStopped {
+			return // superseded by a newer forward or deliberately stopped
+		}
+		if err != nil {
+			f.eventAPIDead = fmt.Errorf("event-api port-forward died: %w", err)
+		} else {
+			f.eventAPIDead = fmt.Errorf("event-api port-forward closed unexpectedly")
+		}
+	}()
 	return fmt.Sprintf("http://127.0.0.1:%d", localPort), nil
 }
 
@@ -665,7 +713,7 @@ func (f *Framework) PostEvent(ctx context.Context, base, sessionID string, req E
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, f.eventURL(base, sessionID, "/events", nil), strings.NewReader(string(body)))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, f.eventURL(base, sessionID, "/events", nil), bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}

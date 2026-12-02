@@ -37,8 +37,8 @@ module-pinned build tools, and a helm chart synced from kustomize sources.
 ```
 
 Control/data plane split: the operator (control plane) renders desired state
-and drives lifecycles; the **agent-event-api** Deployment/Service (data plane,
-§11) stores and serves session events. Controllers append lifecycle/task
+and drives lifecycles; the **agent-event-api** Deployment/Service/ingress
+NetworkPolicy (data plane, §11) stores and serves session events. Controllers append lifecycle/task
 events to it over HTTP (`events.HTTPStore`); clients append/replay/stream via
 the same API. The operator never stores transcripts itself.
 
@@ -76,7 +76,7 @@ pkg/
                    adapters, LimitingStore (redaction + payload offload),
                    HTTPStore (operator-side client), HTTP/SSE API handler
   eventapi/        operator-rendered agent-event-api singleton (leader-elected
-                   SSA Runnable: Deployment + Service, drift re-apply)
+                   SSA Runnable: Deployment + Service + ingress NP, drift re-apply)
   apiscompat/      envtest CRD schema compatibility suites (session,
                    task/tool, environment)
   governance/      AgentPolicy + AgentQuota reconcilers (admission gates)
@@ -350,8 +350,9 @@ adapters:
 
 - **memory** — in-process, per-stream sequences, buffered Subscribe; dev/e2e
   default. Lost on Pod restart.
-- **postgres** — durable, `lib/pq`; Subscribe delivers by polling Read every
-  500ms (LISTEN/NOTIFY is a declared follow-up). Requires a DSN Secret.
+- **postgres** — durable, `lib/pq`; Subscribe delivers via LISTEN/NOTIFY
+  (INSERT trigger), with a 500ms fallback poll and drain-until-short-page
+  replay. Requires a DSN Secret.
   OpenPostgres appends `statement_timeout=30000` (30s, server-side) to the DSN
   unless the caller set one, so stalled statements cannot pin pooled
   connections.
@@ -367,8 +368,8 @@ S3-compatible object storage is a follow-up. HTTP request bodies are capped
 at 8 MiB (413).
 
 **Data plane** (`cmd/event-api` + `pkg/eventapi`): the operator renders a
-singleton `agent-event-api` Deployment + Service (default `agent-system`,
-port 8082) via server-side apply from a leader-elected Runnable, re-applied
+singleton `agent-event-api` Deployment + Service + ingress NetworkPolicy
+(default `agent-system`, port 8082) via server-side apply from a leader-elected Runnable, re-applied
 every 5 minutes for drift correction; no ownerRef (cross-namespace),
 ownership marked by the `app.kubernetes.io/name` label + SSA field manager.
 Hardened like the toolserver: non-root 65532, read-only rootfs, dropped caps,
@@ -378,7 +379,11 @@ creates streams on demand for unknown sessions. Routes: events POST
 (idempotent via idempotencyKey) / GET (afterSequence+limit replay) / GET one,
 SSE stream, checkpoint POST/GET, healthz. OpenAPI 3.0 description of the
 implemented surface: `api/openapi/managed-agents.yaml`. No authentication
-until Phase 4 (capability tokens) — keep it behind a network boundary.
+until Phase 4 (capability tokens); the rendered `agent-event-api-ingress`
+NetworkPolicy is the boundary until then — only same-namespace operator pods
+(`app.kubernetes.io/name=agent-operator`) may reach :8082/TCP. kindnetd does
+not enforce NetworkPolicies, and kubectl/client-go port-forward traverses the
+kubelet, so neither is affected by this NP.
 
 **Operator side** (`events.HTTPStore`): controllers reach the data plane at
 `http://agent-event-api.<ns>.svc:<port>`; `--event-api-disabled` restores

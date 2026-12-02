@@ -139,7 +139,11 @@ func (r *AgentEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			return ctrl.Result{}, err
 		default:
 			if owner := metav1.GetControllerOf(&np); owner != nil && owner.UID == env.UID {
-				if err := r.Client.Delete(ctx, &np); err != nil && !apierrors.IsNotFound(err) {
+				// UID precondition closes the Get→Delete TOCTOU window. A
+				// Conflict means the NP was replaced: skip; the next
+				// reconcile re-checks ownership.
+				err := r.Client.Delete(ctx, &np, client.Preconditions{UID: &np.UID})
+				if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
 					return ctrl.Result{}, err
 				}
 			}

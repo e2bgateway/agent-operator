@@ -13,10 +13,11 @@
 // limitations under the License.
 
 // Package eventapi renders the operator-managed event-api data plane: a
-// singleton Deployment + Service named agent-event-api, applied via
-// server-side apply by a leader-elected manager Runnable (at startup and
-// periodically for drift correction). It is not a CRD controller — the
-// operator owns the singleton through labels and SSA field ownership.
+// singleton Deployment + Service + ingress NetworkPolicy named
+// agent-event-api, applied via server-side apply by a leader-elected manager
+// Runnable (at startup and periodically for drift correction). It is not a
+// CRD controller — the operator owns the singleton through labels and SSA
+// field ownership.
 package eventapi
 
 import (
@@ -26,6 +27,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -93,8 +95,10 @@ func (o Options) withDefaults() Options {
 
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch
+// +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch
 
-// Ensure applies the event-api Deployment + Service via server-side apply.
+// Ensure applies the event-api Deployment + Service + ingress NetworkPolicy
+// via server-side apply.
 // It is idempotent and corrects drift on fields the operator owns. No
 // ownerReference is set: the singleton is namespace-scoped and may live in a
 // different namespace than any owning CRD (cross-namespace ownerRefs are
@@ -114,6 +118,11 @@ func Ensure(ctx context.Context, c client.Client, opts Options) error {
 	svc.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "Service"}
 	if err := applySSA(ctx, c, svc); err != nil {
 		return fmt.Errorf("apply event-api service: %w", err)
+	}
+	np := desiredIngressNetworkPolicy(opts)
+	np.TypeMeta = metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy"}
+	if err := applySSA(ctx, c, np); err != nil {
+		return fmt.Errorf("apply event-api ingress networkpolicy: %w", err)
 	}
 	return nil
 }
@@ -242,6 +251,36 @@ func desiredDeployment(opts Options) *appsv1.Deployment {
 					Volumes: volumes,
 				},
 			},
+		},
+	}
+}
+
+// desiredIngressNetworkPolicy restricts event-api ingress to operator pods
+// (app.kubernetes.io/name=agent-operator) in the same namespace, on the
+// listen port only. The Event API has no authentication until Phase 4
+// capability tokens; this NP is the network boundary until then. Note:
+// kindnetd does not enforce NetworkPolicies, and kubectl/client-go
+// port-forward traverses the kubelet, so neither is affected by this NP.
+func desiredIngressNetworkPolicy(opts Options) *networkingv1.NetworkPolicy {
+	labels := map[string]string{"app.kubernetes.io/name": Name}
+	tcp := corev1.ProtocolTCP
+	return &networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: Name + "-ingress", Namespace: opts.Namespace, Labels: labels},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{MatchLabels: labels},
+			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
+			Ingress: []networkingv1.NetworkPolicyIngressRule{{
+				From: []networkingv1.NetworkPolicyPeer{{
+					// No namespaceSelector: same namespace only.
+					PodSelector: &metav1.LabelSelector{
+						MatchLabels: map[string]string{"app.kubernetes.io/name": "agent-operator"},
+					},
+				}},
+				Ports: []networkingv1.NetworkPolicyPort{{
+					Protocol: &tcp,
+					Port:     &intstr.IntOrString{Type: intstr.Int, IntVal: int32(opts.Port)},
+				}},
+			}},
 		},
 	}
 }
