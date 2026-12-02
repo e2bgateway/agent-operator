@@ -621,3 +621,93 @@ func TestLimitingStoreOffloadPreservesHTMLChars(t *testing.T) {
 	assert.NotContains(t, string(raw), "u0026")
 	assert.NotContains(t, string(raw), "supersecretvalue")
 }
+
+// Regression (G3): checkpoint state must go through RedactPayload exactly like
+// event payloads; small state stays inline (no offload object).
+func TestLimitingStoreCheckpointRedaction(t *testing.T) {
+	objects := NewFilesystemObjectStore(t.TempDir())
+	s := NewLimitingStore(NewMemoryStore(), objects, 1024)
+	ctx := context.Background()
+
+	state := json.RawMessage(`{"apiKey":"supersecretvalue","cursor":3}`)
+	require.NoError(t, s.CreateCheckpoint(ctx, "ns1/s1", Checkpoint{CheckpointID: "ckpt_1", Sequence: 3, State: state}))
+
+	cp, err := s.GetCheckpoint(ctx, "ns1/s1")
+	require.NoError(t, err)
+	require.NotNil(t, cp)
+	assert.JSONEq(t, `{"apiKey":"[REDACTED]","cursor":3}`, string(cp.State))
+	assert.Equal(t, "ckpt_1", cp.CheckpointID)
+	assert.Equal(t, int64(3), cp.Sequence)
+
+	_, err = objects.Get(ctx, url.PathEscape("ns1/s1")+"/chk_ckpt_1")
+	require.ErrorIs(t, err, os.ErrNotExist, "small state must not be offloaded")
+}
+
+// Regression (G3): oversized checkpoint state is offloaded to the ObjectStore
+// under "<escaped sessionID>/chk_<escaped checkpointID>" and replaced by the
+// {"$ref","size"} stub; GetCheckpoint returns the stored form as-is and the
+// object round-trips with redaction applied.
+func TestLimitingStoreCheckpointOffload(t *testing.T) {
+	objects := NewFilesystemObjectStore(t.TempDir())
+	s := NewLimitingStore(NewMemoryStore(), objects, 64)
+	ctx := context.Background()
+
+	state := json.RawMessage(`{"token":"supersecretvalue","data":"` + strings.Repeat("x", 100) + `"}`)
+	require.NoError(t, s.CreateCheckpoint(ctx, "ns1/s1", Checkpoint{CheckpointID: "ckpt_big", Sequence: 9, State: state}))
+
+	cp, err := s.GetCheckpoint(ctx, "ns1/s1")
+	require.NoError(t, err)
+	require.NotNil(t, cp)
+	var ref testPayloadRef
+	require.NoError(t, json.Unmarshal(cp.State, &ref), "oversized state must be the stub")
+	assert.Equal(t, url.PathEscape("ns1/s1")+"/chk_ckpt_big", ref.Ref)
+	assert.LessOrEqual(t, len(cp.State), 64+64, "stored state must be the small stub")
+
+	raw, err := objects.Get(ctx, ref.Ref)
+	require.NoError(t, err)
+	assert.Len(t, raw, ref.Size, "size must be the offloaded (redacted) state length")
+	assert.NotContains(t, string(raw), "supersecretvalue", "offloaded state must be redacted")
+	assert.Contains(t, string(raw), "[REDACTED]")
+	assert.Contains(t, string(raw), strings.Repeat("x", 100), "non-sensitive content must survive offload")
+
+	// Empty CheckpointID: an ID is generated before offload so the key matches
+	// the stored checkpoint (same convention as the inner stores).
+	require.NoError(t, s.CreateCheckpoint(ctx, "ns1/s2", Checkpoint{Sequence: 1, State: state}))
+	cp2, err := s.GetCheckpoint(ctx, "ns1/s2")
+	require.NoError(t, err)
+	require.NotNil(t, cp2)
+	assert.True(t, strings.HasPrefix(cp2.CheckpointID, "ckpt_"), "ID must be generated, got %q", cp2.CheckpointID)
+	var ref2 testPayloadRef
+	require.NoError(t, json.Unmarshal(cp2.State, &ref2))
+	assert.Equal(t, url.PathEscape("ns1/s2")+"/chk_"+url.PathEscape(cp2.CheckpointID), ref2.Ref)
+	_, err = objects.Get(ctx, ref2.Ref)
+	require.NoError(t, err)
+
+	// Latest wins: a replacement checkpoint stores its own stub; the stored
+	// form is returned as-is (no dereferencing).
+	require.NoError(t, s.CreateCheckpoint(ctx, "ns1/s1", Checkpoint{CheckpointID: "ckpt_new", Sequence: 10, State: json.RawMessage(`{"cursor":10}`)}))
+	cp3, err := s.GetCheckpoint(ctx, "ns1/s1")
+	require.NoError(t, err)
+	require.NotNil(t, cp3)
+	assert.Equal(t, "ckpt_new", cp3.CheckpointID)
+	assert.JSONEq(t, `{"cursor":10}`, string(cp3.State))
+}
+
+// Regression (G3): non-JSON oversized state is offloaded as-is (no redaction),
+// mirroring the event payload path.
+func TestLimitingStoreCheckpointOffloadsNonJSONState(t *testing.T) {
+	objects := NewFilesystemObjectStore(t.TempDir())
+	s := NewLimitingStore(NewMemoryStore(), objects, 16)
+	ctx := context.Background()
+
+	raw := json.RawMessage(strings.Repeat("y", 100))
+	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "ckpt_raw", Sequence: 1, State: raw}))
+	cp, err := s.GetCheckpoint(ctx, "s1")
+	require.NoError(t, err)
+	require.NotNil(t, cp)
+	var ref testPayloadRef
+	require.NoError(t, json.Unmarshal(cp.State, &ref))
+	stored, err := objects.Get(ctx, ref.Ref)
+	require.NoError(t, err)
+	assert.Equal(t, string(raw), string(stored))
+}

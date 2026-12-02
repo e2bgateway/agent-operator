@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -28,9 +29,47 @@ import (
 	"time"
 )
 
-// sseReconnectDelay bounds the pause between SSE reconnect attempts after a
-// dropped stream; the client resumes from the last observed sequence.
-const sseReconnectDelay = 250 * time.Millisecond
+// SSE reconnect backoff: after a dropped stream the client waits an
+// exponentially growing delay (250ms base, doubling per consecutive failure,
+// capped at 5s) with half-jitter, resuming from the last observed sequence.
+// A connection that delivered at least one frame resets the delay to base.
+const (
+	sseReconnectBaseDelay = 250 * time.Millisecond
+	sseReconnectMaxDelay  = 5 * time.Second
+)
+
+// reconnectBackoff tracks the exponential reconnect delay. jitter maps a
+// delay to the actually-slept duration; nil selects halfJitter.
+type reconnectBackoff struct {
+	delay  time.Duration
+	jitter func(time.Duration) time.Duration
+}
+
+// next returns the jittered delay for the upcoming reconnect and doubles the
+// internal delay for the next failure (capped at sseReconnectMaxDelay).
+func (b *reconnectBackoff) next() time.Duration {
+	d := b.delay
+	if d <= 0 {
+		d = sseReconnectBaseDelay
+	}
+	jitter := b.jitter
+	if jitter == nil {
+		jitter = halfJitter
+	}
+	b.delay = min(d*2, sseReconnectMaxDelay)
+	return jitter(d)
+}
+
+// reset returns the delay to base after a connection delivered a frame.
+func (b *reconnectBackoff) reset() {
+	b.delay = sseReconnectBaseDelay
+}
+
+// halfJitter returns a random duration in [d/2, d], spreading reconnect
+// storms without ever sleeping longer than the computed backoff.
+func halfJitter(d time.Duration) time.Duration {
+	return d/2 + time.Duration(rand.Int64N(int64(d/2)+1))
+}
 
 // DefaultUnaryTimeout bounds each unary (non-SSE) HTTPStore call. Reconcile
 // contexts carry no deadline, so without this a hung data plane would stall
@@ -48,9 +87,10 @@ const DefaultUnaryTimeout = 15 * time.Second
 // FIRST "/" into the ?namespace= query parameter and the URL-escaped session
 // path segment; a bare name (no "/") uses the "default" namespace. Returned
 // events/checkpoints carry the caller's composed sessionID, not the
-// server-side key. A dropped SSE connection is re-established automatically,
-// resuming after the last observed sequence; skipped deliveries (full buffer)
-// are recovered by consumers via Read, exactly as with MemoryStore.
+// server-side key. A dropped SSE connection is re-established automatically
+// with exponential backoff (250ms→5s cap, jitter), resuming after the last
+// observed sequence; skipped deliveries (full buffer) are recovered by
+// consumers via Read, exactly as with MemoryStore.
 type HTTPStore struct {
 	baseURL string
 	client  *http.Client
@@ -60,6 +100,10 @@ type HTTPStore struct {
 	// Defaults to DefaultUnaryTimeout; set <=0 to disable (caller ctx only).
 	// It does NOT apply to Subscribe, whose SSE stream is long-lived.
 	UnaryTimeout time.Duration
+
+	// backoffJitter overrides the reconnect jitter function (tests only);
+	// nil selects halfJitter.
+	backoffJitter func(time.Duration) time.Duration
 }
 
 var _ EventStore = (*HTTPStore)(nil)
@@ -89,20 +133,9 @@ func (s *HTTPStore) AppendIfAbsent(ctx context.Context, sessionID, idempotencyKe
 	return s.append(ctx, sessionID, idempotencyKey, event)
 }
 
-// httpAppendRequest mirrors the API POST events body, including the optional
-// caller-set eventId honored by the server.
-type httpAppendRequest struct {
-	EventID        string          `json:"eventId,omitempty"`
-	Type           string          `json:"type"`
-	Payload        json.RawMessage `json:"payload,omitempty"`
-	IdempotencyKey string          `json:"idempotencyKey,omitempty"`
-	Producer       string          `json:"producer,omitempty"`
-	CorrelationID  string          `json:"correlationId,omitempty"`
-	Visibility     string          `json:"visibility,omitempty"`
-}
-
 func (s *HTTPStore) append(ctx context.Context, sessionID, idempotencyKey string, event Event) (string, error) {
-	body := httpAppendRequest{
+	// Reuse the API's request type (same package): one wire schema, no drift.
+	body := appendRequest{
 		EventID:        event.EventID,
 		Type:           event.Type,
 		Payload:        event.Payload,
@@ -132,11 +165,13 @@ func (s *HTTPStore) append(ctx context.Context, sessionID, idempotencyKey string
 }
 
 // Read implements EventStore. limit <= 0 is sent as 0 and defaulted to 100
-// server-side (capped at 1000), matching the contract.
+// server-side (capped at 1000), matching the contract. Negative parameters
+// are clamped to 0 because the API rejects negative query values with 400
+// while the EventStore contract treats them as defaults.
 func (s *HTTPStore) Read(ctx context.Context, sessionID string, afterSequence int64, limit int) ([]Event, error) {
 	q := url.Values{}
-	q.Set("afterSequence", strconv.FormatInt(afterSequence, 10))
-	q.Set("limit", strconv.Itoa(limit))
+	q.Set("afterSequence", strconv.FormatInt(max(afterSequence, 0), 10))
+	q.Set("limit", strconv.Itoa(max(limit, 0)))
 	code, data, err := s.do(ctx, http.MethodGet, s.sessionURL(sessionID, "events", q), nil)
 	if err != nil {
 		return nil, fmt.Errorf("read session %q events: %w", sessionID, err)
@@ -214,79 +249,129 @@ func (s *HTTPStore) GetCheckpoint(ctx context.Context, sessionID string) (*Check
 // Subscribe implements EventStore over SSE. The returned channel is buffered
 // (64); deliveries to a full buffer are skipped (consumers recover via Read),
 // and the channel is closed when ctx is done. The server replays the backlog
-// before live events; a dropped connection is re-established resuming after
-// the last observed sequence.
+// before live events; a dropped connection is re-established with exponential
+// backoff, resuming after the last observed sequence.
 func (s *HTTPStore) Subscribe(ctx context.Context, sessionID string, afterSequence int64) (<-chan Event, error) {
 	ch := make(chan Event, subscriberBuffer)
-	go s.stream(ctx, sessionID, afterSequence, ch)
+	// Clamp negative afterSequence: the API rejects it with 400, while the
+	// contract treats it as "from the beginning".
+	go s.stream(ctx, sessionID, max(afterSequence, 0), ch)
 	return ch, nil
 }
 
 // stream maintains the SSE connection until ctx is done, reconnecting with
-// the last observed sequence after drops. It closes ch on return.
+// the last observed sequence after drops. Reconnects use exponential backoff
+// (250ms base, 5s cap, half-jitter), reset whenever a connection delivered at
+// least one frame. It closes ch on return.
 func (s *HTTPStore) stream(ctx context.Context, sessionID string, after int64, ch chan Event) {
 	defer close(ch)
 	last := after
+	bo := reconnectBackoff{jitter: s.backoffJitter}
 	for ctx.Err() == nil {
-		last = s.streamOnce(ctx, sessionID, last, ch)
+		var gotFrame bool
+		last, gotFrame = s.streamOnce(ctx, sessionID, last, ch)
+		if gotFrame {
+			bo.reset()
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(sseReconnectDelay):
+		case <-time.After(bo.next()):
 		}
 	}
 }
 
 // streamOnce consumes one SSE connection, delivering frames to ch, and
 // returns the last observed sequence (including skipped deliveries, so a
-// reconnect does not redeliver them).
-func (s *HTTPStore) streamOnce(ctx context.Context, sessionID string, after int64, ch chan Event) int64 {
+// reconnect does not redeliver them) and whether any frame was parsed
+// (successful progress resets the reconnect backoff).
+func (s *HTTPStore) streamOnce(ctx context.Context, sessionID string, after int64, ch chan Event) (int64, bool) {
 	last := after
+	gotFrame := false
 	q := url.Values{}
 	q.Set("afterSequence", strconv.FormatInt(after, 10))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.sessionURL(sessionID, "stream", q), nil)
 	if err != nil {
-		return last
+		return last, gotFrame
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return last
+		return last, gotFrame
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return last
+		return last, gotFrame
 	}
 
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 64*1024), maxRequestBodyBytes)
-	var data strings.Builder
-	for scanner.Scan() {
+	scanSSEFrames(resp.Body, func(id, data string) bool {
 		if ctx.Err() != nil {
-			return last
+			return false
 		}
+		var ev Event
+		if err := json.Unmarshal([]byte(data), &ev); err != nil {
+			return true
+		}
+		// The id: line carries the authoritative sequence (the server frames
+		// every event with id: <sequence>); the payload is the fallback.
+		seq := ev.Sequence
+		if n, err := strconv.ParseInt(id, 10, 64); err == nil {
+			seq = n
+		}
+		if seq <= last {
+			return true // replay overlap or redelivery
+		}
+		ev.Sequence = seq
+		ev.SessionID = sessionID
+		// Non-blocking send: a full buffer skips this delivery
+		// (contract semantics); consumers backfill via Read.
+		select {
+		case ch <- ev:
+		default:
+		}
+		last = seq
+		gotFrame = true
+		return true
+	})
+	return last, gotFrame
+}
+
+// scanSSEFrames reads SSE frames from r and invokes fn(id, data) for each
+// complete frame. Per the SSE wire format: comment lines (":...") are ignored,
+// "id:" sets the frame's id, multiple "data:" lines are joined with "\n" (one
+// optional leading space stripped per line), and a blank line dispatches the
+// frame. Scanning stops at end of input or when fn returns false.
+func scanSSEFrames(r io.Reader, fn func(id, data string) bool) {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxRequestBodyBytes)
+	var id string
+	var data strings.Builder
+	hasData := false
+	for scanner.Scan() {
 		line := scanner.Text()
 		switch {
+		case strings.HasPrefix(line, ":"):
+			// Comment frame (e.g. the server's ": ping" heartbeat): ignore.
+		case strings.HasPrefix(line, "id:"):
+			id = strings.TrimSpace(strings.TrimPrefix(line, "id:"))
 		case strings.HasPrefix(line, "data:"):
-			data.WriteString(strings.TrimPrefix(line, "data:"))
+			if hasData {
+				data.WriteByte('\n')
+			}
+			data.WriteString(strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
+			hasData = true
 		case line == "":
-			if data.Len() == 0 {
+			if !hasData {
+				id = ""
 				continue
 			}
-			var ev Event
-			if err := json.Unmarshal([]byte(data.String()), &ev); err == nil && ev.Sequence > last {
-				ev.SessionID = sessionID
-				// Non-blocking send: a full buffer skips this delivery
-				// (contract semantics); consumers backfill via Read.
-				select {
-				case ch <- ev:
-				default:
-				}
-				last = ev.Sequence
+			if !fn(id, data.String()) {
+				return
 			}
+			id = ""
 			data.Reset()
+			hasData = false
 		}
 	}
-	return last
 }
 
 // sessionURL builds "<base>/v1/sessions/<escaped session>/<suffix>?namespace=<ns>&<query>".

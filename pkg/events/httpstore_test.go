@@ -257,3 +257,174 @@ func TestHTTPStoreSubscribeUnbounded(t *testing.T) {
 		t.Fatal("SSE stream was cut by the unary deadline")
 	}
 }
+
+// TestHTTPStoreSSEIDAuthoritative: the SSE id: line carries the authoritative
+// sequence (the server frames every event with id: <sequence>); the payload
+// sequence is only a fallback when no id: line is present. Comment frames
+// (": ping" heartbeats) must be ignored.
+func TestHTTPStoreSSEIDAuthoritative(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		// Heartbeat comment frame: must not surface as an event.
+		_, _ = fmt.Fprint(w, ": ping\n\n")
+		// id: 1 overrides the (bogus) payload sequence 99.
+		_, _ = fmt.Fprint(w, "id: 1\ndata: {\"eventId\":\"e1\",\"sequence\":99,\"type\":\"user.message\"}\n\n")
+		flusher.Flush()
+		// No id line: fall back to the payload sequence.
+		_, _ = fmt.Fprint(w, "data: {\"eventId\":\"e2\",\"sequence\":2,\"type\":\"user.message\"}\n\n")
+		flusher.Flush()
+		<-r.Context().Done()
+	}))
+	t.Cleanup(srv.Close)
+
+	store := NewHTTPStore(srv.URL)
+	ch, err := store.Subscribe(t.Context(), "ns1/s1", 0)
+	require.NoError(t, err)
+
+	ev := recvEvent(t, ch)
+	assert.Equal(t, int64(1), ev.Sequence, "id: line must override the payload sequence")
+	assert.Equal(t, "e1", ev.EventID)
+	assert.Equal(t, "ns1/s1", ev.SessionID)
+
+	ev = recvEvent(t, ch)
+	assert.Equal(t, int64(2), ev.Sequence, "payload sequence is the fallback without an id: line")
+	assert.Equal(t, "e2", ev.EventID)
+}
+
+// TestHTTPStoreReadClampsNegativeParams: the EventStore contract treats
+// limit <= 0 as "default 100" and negative afterSequence as 0, while the API
+// rejects negative query values with 400. HTTPStore must clamp before sending
+// so the contract holds over HTTP.
+func TestHTTPStoreReadClampsNegativeParams(t *testing.T) {
+	store, mem := newHTTPTestStore(t)
+	ctx := context.Background()
+	for range 3 {
+		_, err := mem.Append(ctx, "default/s1", Event{Type: TypeUserMessage})
+		require.NoError(t, err)
+	}
+
+	got, err := store.Read(ctx, "s1", -5, -1)
+	require.NoError(t, err, "negative params must be clamped, not rejected by the API")
+	assert.Len(t, got, 3)
+
+	ch, err := store.Subscribe(t.Context(), "s1", -1)
+	require.NoError(t, err)
+	for want := int64(1); want <= 3; want++ {
+		ev := recvEvent(t, ch)
+		assert.Equal(t, want, ev.Sequence)
+	}
+}
+
+// TestReconnectBackoffProgression: exponential growth 250ms -> 5s cap, reset
+// to the base delay after a successful frame. Identity jitter isolates the
+// progression from randomness.
+func TestReconnectBackoffProgression(t *testing.T) {
+	b := reconnectBackoff{jitter: func(d time.Duration) time.Duration { return d }}
+	for _, want := range []time.Duration{
+		250 * time.Millisecond,
+		500 * time.Millisecond,
+		time.Second,
+		2 * time.Second,
+		4 * time.Second,
+		5 * time.Second,
+		5 * time.Second,
+	} {
+		assert.Equal(t, want, b.next())
+	}
+	b.reset()
+	assert.Equal(t, 250*time.Millisecond, b.next(), "reset must return to the base delay")
+}
+
+// TestHalfJitterBounds: jitter stays within [d/2, d] so reconnects never stamp
+// longer than the computed backoff nor collapse to zero.
+func TestHalfJitterBounds(t *testing.T) {
+	for _, d := range []time.Duration{250 * time.Millisecond, time.Second, 5 * time.Second} {
+		for range 100 {
+			j := halfJitter(d)
+			assert.GreaterOrEqual(t, j, d/2)
+			assert.LessOrEqual(t, j, d)
+		}
+	}
+}
+
+// TestHTTPStoreReconnectBackoffResetOnSuccess drives the real reconnect loop:
+// connection 1 delivers a frame then drops (success -> reset), connection 2
+// fails immediately (failure -> growth), connection 3 stays up. The injected
+// identity jitter records the exact delays: 250ms then 500ms.
+func TestHTTPStoreReconnectBackoffResetOnSuccess(t *testing.T) {
+	mem := NewMemoryStore()
+	real := NewHandler(mem)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	id, err := mem.Append(ctx, "default/s1", Event{Type: TypeUserMessage})
+	require.NoError(t, err)
+	first, err := mem.Get(ctx, "default/s1", id)
+	require.NoError(t, err)
+	firstJSON, err := json.Marshal(first)
+	require.NoError(t, err)
+
+	var streamCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch streamCalls.Add(1) {
+		case 1:
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprintf(w, "id: %d\ndata: %s\n\n", first.Sequence, firstJSON)
+		case 2:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			real.ServeHTTP(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	store := NewHTTPStore(srv.URL)
+	var delays []time.Duration
+	store.backoffJitter = func(d time.Duration) time.Duration {
+		delays = append(delays, d)
+		return d
+	}
+	ch, err := store.Subscribe(ctx, "s1", 0)
+	require.NoError(t, err)
+
+	ev := recvEvent(t, ch)
+	require.Equal(t, int64(1), ev.Sequence)
+	require.Eventually(t, func() bool { return streamCalls.Load() >= 3 }, 5*time.Second, 10*time.Millisecond)
+	_, err = store.Append(ctx, "s1", Event{Type: TypeUserMessage})
+	require.NoError(t, err)
+	ev = recvEvent(t, ch)
+	assert.Equal(t, int64(2), ev.Sequence)
+
+	cancel()
+	requireClosed(t, ch) // close(ch) happens-before the delays reads below
+	require.GreaterOrEqual(t, len(delays), 2)
+	assert.Equal(t, 250*time.Millisecond, delays[0], "successful frame must reset the backoff to base")
+	assert.Equal(t, 500*time.Millisecond, delays[1], "failed connection must grow the backoff")
+}
+
+// TestScanSSEFrames pins the wire parsing rules: multi-line data: joined with
+// "\n" (one optional leading space stripped per line), id: captured per frame,
+// comment lines ignored, and fn returning false stops the scan.
+func TestScanSSEFrames(t *testing.T) {
+	type wireFrame struct{ id, data string }
+	input := ": ping\n\n" +
+		"id: 7\n" +
+		"data: {\"a\":1,\n" +
+		"data: \"b\":2}\n\n" +
+		"data: line1\n" +
+		"data:  line2\n\n" +
+		"id:9\ndata: solo\n\n" +
+		"data: never-delivered\n\n"
+	var frames []wireFrame
+	scanSSEFrames(strings.NewReader(input), func(id, data string) bool {
+		frames = append(frames, wireFrame{id: id, data: data})
+		return len(frames) < 3
+	})
+	require.Len(t, frames, 3)
+	assert.Equal(t, wireFrame{"7", "{\"a\":1,\n\"b\":2}"}, frames[0])
+	assert.Equal(t, wireFrame{"", "line1\n line2"}, frames[1], "exactly one leading space is stripped per data line")
+	assert.Equal(t, wireFrame{"9", "solo"}, frames[2])
+}

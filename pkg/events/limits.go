@@ -38,7 +38,10 @@ type payloadRef struct {
 // "<url.PathEscape(sessionID)>/<url.PathEscape(eventID)>", replacing the
 // stored payload with {"$ref":"<key>","size":<n>}. Each segment is escaped so
 // composed namespace/sessionID keys and IDs containing "/" cannot alias
-// another session/event's object. All other methods delegate unchanged.
+// another session/event's object. CreateCheckpoint applies the same path to
+// checkpoint State (key "<escaped sessionID>/chk_<escaped checkpointID>");
+// GetCheckpoint returns the stored form as-is. All other methods delegate
+// unchanged.
 type LimitingStore struct {
 	inner           EventStore
 	objects         ObjectStore
@@ -115,12 +118,50 @@ func (s *LimitingStore) Get(ctx context.Context, sessionID, eventID string) (Eve
 	return s.inner.Get(ctx, sessionID, eventID)
 }
 
-// CreateCheckpoint implements EventStore.
+// CreateCheckpoint implements EventStore. State goes through the same
+// redaction + size-limit offload path as event payloads: sensitive values are
+// redacted first, then state larger than maxPayloadBytes is stored in the
+// ObjectStore under "<url.PathEscape(sessionID)>/chk_<url.PathEscape(id)>"
+// and replaced with the {"$ref","size"} stub. An empty CheckpointID is
+// generated before offload (same "ckpt_" convention as the inner stores) so
+// the key always matches the stored checkpoint.
+//
+// Checkpoints are latest-wins upserts: replacing a checkpoint does NOT delete
+// the previous checkpoint's offloaded object (it may still be referenced by
+// in-flight readers); superseded objects are left to store-level cleanup.
 func (s *LimitingStore) CreateCheckpoint(ctx context.Context, sessionID string, checkpoint Checkpoint) error {
+	if len(checkpoint.State) > 0 {
+		if redacted, applied := RedactPayload(checkpoint.State); applied {
+			checkpoint.State = redacted
+		}
+	}
+	if len(checkpoint.State) > s.maxPayloadBytes {
+		if checkpoint.CheckpointID == "" {
+			id, err := randomID("ckpt_")
+			if err != nil {
+				return fmt.Errorf("generate checkpoint id for offload: %w", err)
+			}
+			checkpoint.CheckpointID = id
+		}
+		// Escape each segment so "/" inside a composed namespace/sessionID or
+		// a caller-set CheckpointID cannot alias another object path.
+		key := url.PathEscape(sessionID) + "/" + url.PathEscape("chk_"+checkpoint.CheckpointID)
+		size := len(checkpoint.State)
+		if err := s.objects.Put(ctx, key, checkpoint.State); err != nil {
+			return fmt.Errorf("offload checkpoint state for session %q: %w", sessionID, err)
+		}
+		ref, err := json.Marshal(payloadRef{Ref: key, Size: size})
+		if err != nil {
+			return fmt.Errorf("marshal checkpoint state ref: %w", err)
+		}
+		checkpoint.State = ref
+	}
 	return s.inner.CreateCheckpoint(ctx, sessionID, checkpoint)
 }
 
-// GetCheckpoint implements EventStore.
+// GetCheckpoint implements EventStore. The stored form is returned as-is: an
+// offloaded State stays the {"$ref","size"} stub; callers dereference it via
+// the ObjectStore.
 func (s *LimitingStore) GetCheckpoint(ctx context.Context, sessionID string) (*Checkpoint, error) {
 	return s.inner.GetCheckpoint(ctx, sessionID)
 }

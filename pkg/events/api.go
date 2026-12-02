@@ -20,8 +20,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -34,6 +36,12 @@ const (
 	// sseReplayPageSize is the Read page size used to drain the backlog
 	// before subscribing to live events.
 	sseReplayPageSize = 100
+	// defaultSSEHeartbeat is the interval between ": ping" comment frames on
+	// an idle SSE stream, keeping proxies/load balancers from closing it.
+	defaultSSEHeartbeat = 15 * time.Second
+	// maxSessionNameBytes caps the session path segment length (DNS-1123
+	// subdomain budget).
+	maxSessionNameBytes = 253
 )
 
 // NewHandler returns the Event API HTTP handler over store. The API is a
@@ -52,7 +60,17 @@ const (
 //	GET  /v1/sessions/{session}/checkpoint        fetch latest checkpoint
 //	GET  /healthz                                 liveness
 func NewHandler(store EventStore) http.Handler {
-	h := &apiHandler{store: store}
+	return NewHandlerWithHeartbeat(store, defaultSSEHeartbeat)
+}
+
+// NewHandlerWithHeartbeat is NewHandler with an explicit SSE heartbeat
+// interval (": ping" comment frames on the live stream). interval <= 0
+// selects defaultSSEHeartbeat (15s); tests use a short interval.
+func NewHandlerWithHeartbeat(store EventStore, interval time.Duration) http.Handler {
+	if interval <= 0 {
+		interval = defaultSSEHeartbeat
+	}
+	h := &apiHandler{store: store, heartbeat: interval}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("POST /v1/sessions/{session}/events", h.appendEvent)
@@ -65,7 +83,8 @@ func NewHandler(store EventStore) http.Handler {
 }
 
 type apiHandler struct {
-	store EventStore
+	store     EventStore
+	heartbeat time.Duration
 }
 
 // appendRequest is the POST events body. The server assigns sequence and
@@ -110,6 +129,14 @@ func (h *apiHandler) appendEvent(w http.ResponseWriter, r *http.Request) {
 	}
 	// Append is idempotent for non-empty IdempotencyKey (same semantics as
 	// AppendIfAbsent), so a retried POST returns the original event.
+	//
+	// Non-atomicity: Append and the Get below are two store calls, not one
+	// transaction. Events are append-only and immutable, so Get(id) always
+	// returns exactly the event this Append stored (or its idempotent
+	// original) — a concurrent append cannot alter it. If Get fails
+	// transiently after a successful Append, the client may safely retry the
+	// POST with the same idempotencyKey: the retry hits the original event
+	// and returns the same eventId/sequence without duplicating it.
 	id, err := h.store.Append(r.Context(), sessionID, event)
 	if err != nil {
 		if errors.Is(err, ErrDuplicateEventID) {
@@ -170,8 +197,12 @@ func (h *apiHandler) getEvent(w http.ResponseWriter, r *http.Request) {
 
 // stream serves SSE: the backlog is drained via paged Read first (reliable
 // delivery), then Subscribe delivers live events. Subscribe's own replay is
-// still subject to the 64-buffer skip rule; clients resume with afterSequence
-// (the SSE id line carries the event sequence) and backfill via GET events.
+// still subject to the 64-buffer skip rule, so a live frame may jump ahead of
+// the last delivered sequence; the handler self-heals such gaps by backfilling
+// via Read before emitting the live frame (dedupe by sequence). Clients can
+// still resume with afterSequence (the SSE id line carries the event sequence)
+// and backfill via GET events after a disconnect. A ": ping" comment frame is
+// emitted every heartbeat interval to keep idle connections alive.
 func (h *apiHandler) stream(w http.ResponseWriter, r *http.Request) {
 	sessionID, ok := sessionKey(w, r)
 	if !ok {
@@ -216,16 +247,53 @@ func (h *apiHandler) stream(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	ticker := time.NewTicker(h.heartbeat)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-ticker.C:
+			// SSE comment frame: invisible to EventSource clients, but it
+			// keeps intermediaries from timing out an idle stream.
+			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
 		case ev, ok := <-ch:
 			if !ok {
 				return
 			}
 			if ev.Sequence <= last {
 				continue // already delivered (replay overlap or redelivery)
+			}
+			if ev.Sequence > last+1 {
+				// Live-gap self-heal: Subscribe skipped deliveries (full
+				// 64-buffer). Backfill (last, ev.Sequence) via paged Read and
+				// emit the gap events BEFORE ev, deduping by sequence.
+				for ev.Sequence > last+1 {
+					gap, err := h.store.Read(ctx, sessionID, last, sseReplayPageSize)
+					if err != nil {
+						return // client reconnects with afterSequence
+					}
+					advanced := false
+					for _, g := range gap {
+						if g.Sequence >= ev.Sequence {
+							break
+						}
+						if g.Sequence <= last {
+							continue
+						}
+						if !writeSSEEvent(w, flusher, g) {
+							return
+						}
+						last = g.Sequence
+						advanced = true
+					}
+					if !advanced || len(gap) < sseReplayPageSize {
+						break // gap drained (or store cannot fill it)
+					}
+				}
 			}
 			if !writeSSEEvent(w, flusher, ev) {
 				return
@@ -248,6 +316,14 @@ func (h *apiHandler) createCheckpoint(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// Non-atomicity: CreateCheckpoint and GetCheckpoint are two store calls.
+	// Checkpoints are latest-wins, so a concurrent writer may replace the
+	// checkpoint between them and the 201 body can describe a NEWER
+	// checkpoint than the one this request stored. The response is advisory;
+	// callers that need their exact stored form must compare checkpointId.
+	// Retrying the POST is safe (upsert semantics — no idempotencyKey is
+	// involved), but it re-stores the caller's state, overwriting whatever
+	// the concurrent writer stored.
 	stored, err := h.store.GetCheckpoint(r.Context(), sessionID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -274,17 +350,62 @@ func (h *apiHandler) getCheckpoint(w http.ResponseWriter, r *http.Request) {
 }
 
 // sessionKey composes the store key "<namespace>/<session>" from the request.
-// It writes a 400 and returns false for an invalid namespace.
+// It writes a 400 and returns false for an invalid namespace or session name.
+//
+// Validation policy (documented choice): the namespace is a strict DNS-1123
+// label (it mirrors a Kubernetes namespace). The session path segment is the
+// session NAME, not a DNS label: data-plane keys are "sess_<UID>" (underscores
+// are not DNS-1123), and legacy clients round-trip names containing spaces and
+// embedded '/' through URL escaping (see HTTPStore). The session segment
+// therefore uses a relaxed policy — non-empty, ≤253 bytes, no '.'/'..' path
+// elements, no control characters, and no whitespace other than ASCII space.
+// Allowing '/' in the session name cannot alias another stream because the
+// namespace is strict DNS-1123 (no '/'), so splitting the composed key on the
+// FIRST '/' still recovers the namespace unambiguously.
 func sessionKey(w http.ResponseWriter, r *http.Request) (string, bool) {
 	namespace := r.URL.Query().Get("namespace")
 	if namespace == "" {
 		namespace = defaultNamespace
 	}
-	if strings.Contains(namespace, "/") {
-		writeError(w, http.StatusBadRequest, "namespace must not contain '/'")
+	if !validNamespace(namespace) {
+		writeError(w, http.StatusBadRequest, "namespace must be a DNS-1123 label: lowercase alphanumeric or '-', at most 63 characters, starting and ending alphanumeric")
 		return "", false
 	}
-	return namespace + "/" + r.PathValue("session"), true
+	session := r.PathValue("session")
+	if !validSessionName(session) {
+		writeError(w, http.StatusBadRequest, "session must be non-empty, at most 253 characters, with no '.'/'..' path elements, control characters or whitespace other than space")
+		return "", false
+	}
+	return namespace + "/" + session, true
+}
+
+// dns1123LabelRe matches the DNS-1123 label character rules (length is checked
+// separately): lowercase alphanumerics and '-', starting/ending alphanumeric.
+var dns1123LabelRe = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
+
+// validNamespace reports whether ns is a DNS-1123 label (≤63 chars).
+func validNamespace(ns string) bool {
+	return len(ns) <= 63 && dns1123LabelRe.MatchString(ns)
+}
+
+// validSessionName applies the relaxed session-segment policy documented on
+// sessionKey: it keeps legacy sess_<uid>, space and embedded-'/' names working
+// while rejecting traversal elements, control characters and overlong names.
+func validSessionName(s string) bool {
+	if s == "" || len(s) > maxSessionNameBytes {
+		return false
+	}
+	for elem := range strings.SplitSeq(s, "/") {
+		if elem == "." || elem == ".." {
+			return false
+		}
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) || (unicode.IsSpace(r) && r != ' ') {
+			return false
+		}
+	}
+	return true
 }
 
 // validEventType accepts non-empty types without whitespace or control
@@ -296,8 +417,9 @@ func validEventType(t string) bool {
 	})
 }
 
-// int64Query parses an optional integer query parameter ("" → 0). It writes a
-// 400 and returns false when the value is not an integer.
+// int64Query parses an optional non-negative integer query parameter ("" → 0),
+// used for afterSequence/limit. It writes a 400 and returns false when the
+// value is not an integer or is negative.
 func int64Query(w http.ResponseWriter, r *http.Request, name string) (int64, bool) {
 	v := r.URL.Query().Get(name)
 	if v == "" {
@@ -306,6 +428,10 @@ func int64Query(w http.ResponseWriter, r *http.Request, name string) (int64, boo
 	n, err := strconv.ParseInt(v, 10, 64)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, name+" must be an integer")
+		return 0, false
+	}
+	if n < 0 {
+		writeError(w, http.StatusBadRequest, name+" must be >= 0")
 		return 0, false
 	}
 	return n, true
