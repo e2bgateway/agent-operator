@@ -20,17 +20,23 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/lib/pq"
 )
 
-// postgresDDL is auto-applied by OpenPostgres (IF NOT EXISTS, idempotent).
+// postgresDDL is auto-applied by OpenPostgres (idempotent: IF NOT EXISTS for
+// tables/indexes, CREATE OR REPLACE + DROP IF EXISTS for the NOTIFY trigger).
 // agent_events_event_id is the structural TOCTOU guarantee from the P2-2
 // review: UNIQUE (session_id, event_id) makes it impossible for a rejected
 // duplicate Append to leave a committed event, even under concurrency.
+// agent_events_notify_trg fires pg_notify('agent_events', session_id) on every
+// INSERT so Subscribe can wake on notifications instead of waiting for the
+// fallback poll tick.
 const postgresDDL = `
 CREATE TABLE IF NOT EXISTS agent_events (
   session_id TEXT NOT NULL, sequence BIGINT NOT NULL, event_id TEXT NOT NULL,
@@ -42,12 +48,34 @@ CREATE UNIQUE INDEX IF NOT EXISTS agent_events_event_id ON agent_events(session_
 CREATE TABLE IF NOT EXISTS agent_checkpoints (
   session_id TEXT PRIMARY KEY, checkpoint_id TEXT NOT NULL, sequence BIGINT NOT NULL,
   state JSONB, created_at TIMESTAMPTZ NOT NULL);
+CREATE OR REPLACE FUNCTION agent_events_notify() RETURNS trigger AS $$
+BEGIN PERFORM pg_notify('agent_events', NEW.session_id); RETURN NEW; END
+$$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS agent_events_notify_trg ON agent_events;
+CREATE TRIGGER agent_events_notify_trg AFTER INSERT ON agent_events
+  FOR EACH ROW EXECUTE FUNCTION agent_events_notify();
 `
 
 const (
-	// postgresPollInterval is the Subscribe polling period. LISTEN/NOTIFY is a
-	// future optimization to reduce delivery latency and database load.
+	// postgresPollInterval is the Subscribe fallback polling period. The
+	// primary wake path is LISTEN/NOTIFY (agent_events_notify_trg); the ticker
+	// guarantees delivery even if the listener connection is down or a
+	// notification is lost across a reconnect.
 	postgresPollInterval = 500 * time.Millisecond
+	// postgresNotifyChannel is the LISTEN/NOTIFY channel; payload = session_id.
+	postgresNotifyChannel = "agent_events"
+	// postgresErrLogInterval rate-limits subscriber error logging: persistent
+	// Read failures (or listener reconnect churn) log at most one line per
+	// interval per subscriber instead of staying silent or flooding stderr.
+	postgresErrLogInterval = 30 * time.Second
+	// postgresDeliveryGrace bounds how long a full subscriber buffer is given
+	// to drain mid-batch before the skip-on-full rule applies. Without it a
+	// 1000-event replay burst outruns even a healthy consumer on multicore
+	// schedulers (the receiver misses ~30µs scheduling windows while the
+	// sender fills the 64-slot buffer and skips the rest of the page). A
+	// genuinely slow subscriber still loses deliveries once the grace expires;
+	// single live deliveries keep the immediate-skip behavior.
+	postgresDeliveryGrace = time.Millisecond
 	// serializationRetries bounds retries of SQLSTATE 40001 conflicts.
 	serializationRetries = 3
 	// eventIDUniqueIndex is the UNIQUE (session_id, event_id) index name.
@@ -60,6 +88,9 @@ const (
 // caller-set EventIDs and idempotency keys is enforced by unique indexes.
 type PostgresStore struct {
 	db *sql.DB
+	// dsn is the effective DSN (statement_timeout applied) used to open
+	// dedicated LISTEN/NOTIFY connections outside the pool in Subscribe.
+	dsn string
 }
 
 var _ EventStore = (*PostgresStore)(nil)
@@ -87,24 +118,41 @@ func withStatementTimeout(dsn string) string {
 		}
 		return u.String()
 	}
-	if strings.Contains(dsn, "statement_timeout") {
-		return dsn
+	// key=value form: only a whitespace-delimited token with the
+	// "statement_timeout=" prefix counts as caller-set. A substring match over
+	// the whole DSN would let e.g. a password containing "statement_timeout"
+	// silently suppress the default.
+	for tok := range strings.FieldsSeq(dsn) {
+		if strings.HasPrefix(tok, "statement_timeout=") {
+			return dsn
+		}
 	}
 	return dsn + " statement_timeout=" + defaultStatementTimeoutMS
 }
 
 // OpenPostgres connects to PostgreSQL, verifies the connection and applies
-// the schema (IF NOT EXISTS). A 30s server-side statement_timeout is appended
-// to the DSN (unless already set) so stalled statements cannot pin pooled
-// connections. The caller owns the returned store and must Close it when done.
+// the schema (idempotent migrate). A 30s server-side statement_timeout is
+// appended to the DSN (unless already set) so stalled statements cannot pin
+// pooled connections. The pool is bounded (10 open / 5 idle connections, 5m
+// lifetime) to keep server-side resource use predictable.
+//
+// Timestamp precision: events are stored in TIMESTAMPTZ columns, which keep
+// microsecond precision — unlike the memory adapter's nanosecond timestamps.
+// Round-tripped Timestamps may therefore differ from the input by up to 999ns.
+//
+// The caller owns the returned store and must Close it when done.
 func OpenPostgres(dsn string) (*PostgresStore, error) {
 	if dsn == "" {
 		return nil, errors.New("postgres DSN must not be empty")
 	}
-	db, err := sql.Open("postgres", withStatementTimeout(dsn))
+	effectiveDSN := withStatementTimeout(dsn)
+	db, err := sql.Open("postgres", effectiveDSN)
 	if err != nil {
 		return nil, fmt.Errorf("open postgres: %w", err)
 	}
+	db.SetMaxOpenConns(10)
+	db.SetMaxIdleConns(5)
+	db.SetConnMaxLifetime(5 * time.Minute)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := db.PingContext(ctx); err != nil {
@@ -115,7 +163,7 @@ func OpenPostgres(dsn string) (*PostgresStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate postgres schema: %w", err)
 	}
-	return &PostgresStore{db: db}, nil
+	return &PostgresStore{db: db, dsn: effectiveDSN}, nil
 }
 
 // Close releases the underlying connection pool.
@@ -290,41 +338,142 @@ func (s *PostgresStore) GetCheckpoint(ctx context.Context, sessionID string) (*C
 	return &cp, nil
 }
 
-// Subscribe implements EventStore. Events are delivered by polling Read every
-// postgresPollInterval: the first pass replays existing events after
-// afterSequence, later passes deliver live ones. LISTEN/NOTIFY is a future
-// optimization. A slow subscriber whose buffer is full has deliveries skipped
-// (recover via Read); the channel is closed when ctx is done.
+// Subscribe implements EventStore. Delivery is driven by LISTEN/NOTIFY: an
+// AFTER INSERT trigger notifies channel "agent_events" with the session ID as
+// payload, waking the subscriber immediately; a postgresPollInterval ticker
+// remains as a fallback so delivery survives listener outages or lost
+// notifications. Each wake drains Read pages until a short page (< limit)
+// signals the backlog is exhausted, so large replays (> maxReadLimit events)
+// arrive without one-tick-per-page lag. The first pass replays existing events
+// after afterSequence, later passes deliver live ones. A slow subscriber whose
+// buffer is full has deliveries skipped (recover via Read); the channel is
+// closed when ctx is done.
 func (s *PostgresStore) Subscribe(ctx context.Context, sessionID string, afterSequence int64) (<-chan Event, error) {
 	ch := make(chan Event, subscriberBuffer)
 	go s.pollEvents(ctx, sessionID, afterSequence, ch)
 	return ch, nil
 }
 
-// pollEvents is the Subscribe delivery loop. Transient Read errors are
-// retried on the next tick; the cursor advances past skipped deliveries so a
-// slow subscriber loses events exactly like the memory adapter.
+// pollEvents is the Subscribe delivery loop. On each wake (notification for
+// this session, reconnect-gap signal, or fallback tick) it drains Read pages
+// until a short page. Read errors are retried on the next wake and logged via
+// std log at most once per postgresErrLogInterval per subscriber, with a
+// consecutive-error count, so persistent failures are visible without
+// flooding. The cursor advances past skipped deliveries so a slow subscriber
+// loses events exactly like the memory adapter.
 func (s *PostgresStore) pollEvents(ctx context.Context, sessionID string, afterSequence int64, ch chan Event) {
 	defer close(ch)
+
+	// Dedicated LISTEN/NOTIFY connection outside the pool (lib/pq is already a
+	// dependency; no new module needed). Best-effort: if the listener cannot
+	// connect, the fallback ticker keeps delivery working.
+	var notify <-chan *pq.Notification
+	if s.dsn != "" {
+		listener := pq.NewListener(s.dsn, time.Second, 30*time.Second, listenerEventLogger(sessionID))
+		defer func() { _ = listener.Close() }()
+		notify = listener.Notify
+		go func() {
+			// Listen blocks until the server acknowledges (possibly forever
+			// while the database is down), so it must not run on the delivery
+			// loop. Close (on ctx.Done) unblocks it with net.ErrClosed.
+			if err := listener.Listen(postgresNotifyChannel); err != nil && ctx.Err() == nil {
+				log.Printf("events: postgres subscribe LISTEN %s failed for session %q (falling back to polling): %v",
+					postgresNotifyChannel, sessionID, err)
+			}
+		}()
+	}
 
 	last := afterSequence
 	ticker := time.NewTicker(postgresPollInterval)
 	defer ticker.Stop()
+	var consecutiveErrs int
+	var lastErrLog time.Time
 	for {
-		events, err := s.Read(ctx, sessionID, last, maxReadLimit)
-		if err == nil {
+		// Drain: keep reading full pages so a backlog larger than maxReadLimit
+		// is delivered in one wake instead of one page per poll tick.
+		for ctx.Err() == nil {
+			events, err := s.Read(ctx, sessionID, last, maxReadLimit)
+			if err != nil {
+				consecutiveErrs++
+				if consecutiveErrs == 1 || time.Since(lastErrLog) >= postgresErrLogInterval {
+					log.Printf("events: postgres subscribe read failed for session %q (consecutive errors: %d): %v",
+						sessionID, consecutiveErrs, err)
+					lastErrLog = time.Now()
+				}
+				break
+			}
+			consecutiveErrs = 0
 			for _, ev := range events {
 				last = ev.Sequence
 				select {
 				case ch <- ev:
-				default: // slow subscriber: skip, recover via Read
+				default: // buffer full
+					if len(events) > 1 {
+						// Batch replay/drain: give a healthy consumer a
+						// bounded chance to catch up, then skip (recover via
+						// Read). Single live deliveries skip immediately.
+						deliverWithGrace(ctx, ch, ev)
+					}
+				}
+				// Yield after every delivery so a healthy consumer can keep
+				// pace mid-page; cost is one scheduler round-trip per event,
+				// negligible next to the page's database Read.
+				runtime.Gosched()
+				if ctx.Err() != nil {
+					break
+				}
+			}
+			if len(events) < maxReadLimit {
+				break // short page: backlog exhausted
+			}
+		}
+	wait:
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				break wait
+			case n := <-notify:
+				// A nil notification marks a reconnect gap: drain to resync.
+				// Otherwise only this session's inserts wake the loop; other
+				// sessions' notifications are ignored without a Read.
+				if n == nil || n.Extra == sessionID {
+					break wait
 				}
 			}
 		}
+	}
+}
+
+// deliverWithGrace retries a non-blocking delivery until the buffer drains or
+// postgresDeliveryGrace expires, whichever comes first; a still-full buffer
+// (or cancelled ctx) means the event is skipped, exactly like the immediate
+// skip-on-full rule. The cursor has already advanced past skipped events.
+func deliverWithGrace(ctx context.Context, ch chan Event, ev Event) {
+	deadline := time.Now().Add(postgresDeliveryGrace)
+	for ctx.Err() == nil && time.Now().Before(deadline) {
+		runtime.Gosched()
 		select {
-		case <-ctx.Done():
+		case ch <- ev:
 			return
-		case <-ticker.C:
+		default:
+		}
+	}
+}
+
+// listenerEventLogger returns a rate-limited std-log callback for pq.Listener
+// connection events (disconnects, failed reconnect attempts). It is only ever
+// called from the listener's dispatch goroutine, so its state needs no lock.
+func listenerEventLogger(sessionID string) pq.EventCallbackType {
+	var lastLog time.Time
+	return func(event pq.ListenerEventType, err error) {
+		if err == nil {
+			return // connected/reconnected cleanly: nothing to report
+		}
+		if time.Since(lastLog) >= postgresErrLogInterval {
+			log.Printf("events: postgres listener %s for session %q: %v", event, sessionID, err)
+			lastLog = time.Now()
 		}
 	}
 }
