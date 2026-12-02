@@ -42,9 +42,18 @@ it with the same discipline as the infrastructure it runs on.
 
 ## 🧭 How it works
 
-<p align="center">
-  <img src="docs/architecture.png" alt="agent-operator architecture: external calls & data flow, CRDs → controllers → rendered desired state, deployment & operations flow" width="100%">
-</p>
+```
+ CRDs (agent.managed.io/v1alpha1)              agent-operator (control plane)
+   ManagedAgent · AgentTool · AgentTask          agent · tool · task · session
+   AgentSession · AgentEnvironment      ──────►  environment · governance · eventapi
+   AgentPolicy · AgentQuota · AgentRevision            │ renders desired state
+                                                       ▼
+     runtime Pods (:8080) · agent-toolserver (:8090) · agent-sandbox
+     agent-event-api (:8082, data plane) ──► event store (memory/postgres)
+                                             + filesystem object offload
+```
+
+Full diagram and details: [docs/architecture.md](docs/architecture.md).
 
 The operator never runs agent code itself — it renders desired state and
 drives the runtime HTTP contract. Gateway integration is delegated to

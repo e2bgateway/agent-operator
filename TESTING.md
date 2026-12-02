@@ -34,7 +34,7 @@ lifecycle events in the store).
 
     make e2e
 
-M1 smoke (ManagedAgent reaches Ready):
+kind smoke (ManagedAgent reaches Ready):
 
     make kind-smoke
 

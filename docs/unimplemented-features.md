@@ -186,17 +186,11 @@ Migrated from the former `docs/managed-agents-followups.md` (Chinese). All
 Phase 0/1/2 review minors are **completed** — see the
 completed-history summary below. Still open:
 
-1. **CI envtest suite list drift**: `.github/workflows/checks.yaml` runs six
-   envtest suites while `make test-envtest` runs seven — `./pkg/eventapi/...`
-   is missing from the CI list (its own comment says "keep in sync with
-   Makefile"). The eventapi renderer tests therefore run locally but not in
-   the checks workflow. One-line CI fix, deliberately left to a code change
-   (this restructure is docs-only).
-2. **S3-compatible ObjectStore adapter** (see limitations above) — required
+1. **S3-compatible ObjectStore adapter** (see limitations above) — required
    before event-api can run multi-replica.
-3. **Egress gateway for domain whitelists** — enforcement path for
+2. **Egress gateway for domain whitelists** — enforcement path for
    `allowedEgressDomains` / `network.allowedDomains` (Phase 4).
-4. **Event API capability tokens** (Phase 4) — replaces the NP-only boundary.
+3. **Event API capability tokens** (Phase 4) — replaces the NP-only boundary.
 
 ### Completed history (summary)
 
@@ -231,3 +225,8 @@ completed-history summary below. Still open:
   (nameOverride-safe); checkpoint offload key namespace (`/chk/`);
   LimitingStore contract-suite coverage; heartbeat frames reset SSE
   reconnect backoff (liveness).
+- **Final polish (complete)**: CI envtest suite-list parity (all 7 suites,
+  `./pkg/eventapi/...` added to checks.yaml); English ASCII architecture
+  diagram in architecture.md replacing the Chinese-labeled
+  `docs/architecture.png` (removed); regression-test comment readability;
+  trailing newlines on docs.

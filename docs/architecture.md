@@ -1,7 +1,5 @@
 # agent-operator Architecture
 
-![agent-operator architecture](architecture.png)
-
 Kubernetes operator for managed AI agents, part of the e2bgateway platform.
 Engineering layout follows prometheus-operator conventions: separate API and
 client modules, per-resource packages, pure desired-state builders,
@@ -16,30 +14,35 @@ not yet implemented is tracked in
 ## 1. System overview
 
 ```
-                        ┌────────────────────────────────────────────┐
-                        │              agent-operator                │
-                        │  (controller-runtime manager, leader-elect)│
-                        │                                            │
-  ManagedAgent ───────► │  agent ctrl ──► StatefulSet/Service/ConfigMap│
-  AgentTool    ───────► │  tool ctrl  ──► toolserver config (hot reload)│
-  AgentTask    ───────► │  task ctrl  ──► dispatch ──► runtime Pod     │
-  AgentSession ───────► │  session ctrl ─► PVC / event-mode lifecycle │
-  AgentEnvironment ───► │  env ctrl ──► template/network gates + NP   │
-  AgentRevision◄──────► │  revision snapshot/rollback (in agent ctrl) │
-  AgentPolicy  ───────► │  policy ctrl ──► tool whitelist + NetworkPolicy│
-  AgentQuota   ───────► │  quota ctrl ──► admission budgets           │
-                        └───────┬──────────────────────┬─────────────────────┬─────────────┘
-                                │                      │                     │
-                    ┌───────────▼─────────┐   ┌────────▼────────────┐   ┌────▼────────────────┐
-                    │  agent runtime Pods │   │  agent-toolserver   │   │  agent-event-api    │
-                    │  (user image, HTTP  │   │  (builtin tools +   │   │  (data plane: events│
-                    │   contract :8080)   │   │   MCP, :8090)       │   │  /SSE/checkpoints   │
-                    └─────────────────────┘   └─────────────────────┘   │  :8082, memory or   │
-                                │                                       │  postgres backend)  │
-                    ┌───────────▼─────────┐                             └─────────────────────┘
-                    │  agent-sandbox      │  per-task / per-session Sandbox
-                    │  (upstream SIG Apps)│  from SandboxTemplate (optional)
-                    └─────────────────────┘
+                     ┌───────────────────────────────────────────────────┐
+                     │                  agent-operator                   │
+                     │     (controller-runtime manager, leader-elect)    │
+                     │                 CONTROL PLANE                     │
+                     │                                                   │
+ ManagedAgent ─────► │ agent ctrl ───► StatefulSet/Service/ConfigMap/PVC  │
+ AgentTool ────────► │ tool ctrl ────► toolserver config (hot reload)     │
+ AgentTask ────────► │ task ctrl ────► dispatch / task session modes      │
+ AgentSession ─────► │ session ctrl ─► event-mode lifecycle / PVC / cleanup│
+ AgentEnvironment ─► │ env ctrl ─────► template/network gates + egress NP │
+ AgentPolicy ──────► │ governance ───► tool whitelist + egress NP         │
+ AgentQuota ───────► │ governance ───► admission budgets                  │
+ AgentRevision ◄───► │ revision snapshot/rollback (in agent ctrl)         │
+                     │ eventapi ─────► event-api Deployment/Service/      │
+                     │                 ingress NP (SSA, drift re-apply)   │
+                     └──────┬───────────────────┬────────────────┬───────┘
+                            │                   │                │ events.HTTPStore (HTTP)
+             ┌──────────────▼──────┐  ┌─────────▼─────────┐  ┌───▼──────────────────────┐
+             │ agent runtime Pods  │  │ agent-toolserver  │  │ agent-event-api          │
+             │ (user image, HTTP   │  │ (builtin tools +  │  │ DATA PLANE (:8082)       │
+             │  contract :8080)    │  │  MCP, :8090)      │  │ events / SSE /           │
+             └──────────────┬──────┘  └───────────────────┘  │ checkpoints              │
+                            │                                └───┬──────────────────┬───┘
+             ┌──────────────▼──────┐  per-task / per-session  ┌───▼──────────┐  ┌─────▼───────────┐
+             │ agent-sandbox       │  Sandbox from            │ event store  │  │ object offload  │
+             │ (upstream SIG Apps  │  SandboxTemplate         │ memory or    │  │ filesystem      │
+             │  controller)        │  (optional)              │ postgres     │  │ (>32KiB payloads│
+             └─────────────────────┘                          └──────────────┘  │  + checkpoints) │
+                                                                                └─────────────────┘
 ```
 
 **Control/data plane split** (design decision, Phase 2): the operator is the

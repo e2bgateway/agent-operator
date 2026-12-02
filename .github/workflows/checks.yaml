@@ -16,8 +16,8 @@ jobs:
       - name: envtest
         run: |
           GOBIN=$PWD/bin go install sigs.k8s.io/controller-runtime/tools/setup-envtest
-          # Keep this package list in sync with Makefile test-envtest (all 6 suites).
-          KUBEBUILDER_ASSETS=$(bin/setup-envtest use 1.37.x -p path) go test ./pkg/agent/... ./pkg/tool/... ./pkg/task/... ./pkg/governance/... ./pkg/apiscompat/... ./pkg/environment/... -count=1
+          # Keep this package list in sync with Makefile test-envtest (all 7 suites).
+          KUBEBUILDER_ASSETS=$(bin/setup-envtest use 1.37.x -p path) go test ./pkg/agent/... ./pkg/tool/... ./pkg/task/... ./pkg/governance/... ./pkg/apiscompat/... ./pkg/environment/... ./pkg/eventapi/... -count=1
       - name: Helm chart
         run: |
           make manifests
