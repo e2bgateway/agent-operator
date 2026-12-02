@@ -139,6 +139,32 @@ func TestTaskInterruptRequiresSessionRef(t *testing.T) {
 	cleanupObject(t, off)
 }
 
+// G4 item 7: execution.mode=create-session provisions <task>-sess itself, so
+// sessionRef is forbidden (the old code silently appended to the referenced
+// session instead — an ambiguous branch now rejected at admission).
+func TestTaskCreateSessionForbidsSessionRef(t *testing.T) {
+	skipWithoutEnvtest(t)
+	base := &agentv1alpha1.AgentTask{
+		ObjectMeta: metav1.ObjectMeta{Name: "cs-ref", Namespace: "default"},
+		Spec: agentv1alpha1.AgentTaskSpec{
+			AgentRef:  corev1.LocalObjectReference{Name: "a"},
+			Input:     runtime.RawExtension{Raw: []byte(`{}`)},
+			Execution: &agentv1alpha1.TaskExecution{Mode: "create-session"},
+		},
+	}
+	withRef := base.DeepCopy()
+	withRef.Spec.SessionRef = &corev1.LocalObjectReference{Name: "s"}
+	if err := k8sClient.Create(ctx, withRef); !apierrors.IsInvalid(err) {
+		t.Fatalf("create-session with sessionRef must be rejected, got %v", err)
+	}
+	withoutRef := base.DeepCopy()
+	withoutRef.Name = "cs-noref"
+	if err := k8sClient.Create(ctx, withoutRef); err != nil {
+		t.Fatalf("create-session without sessionRef must be accepted: %v", err)
+	}
+	cleanupObject(t, withoutRef)
+}
+
 // followup #9/#10: Minimum=1 on the branch-new harness bounds.
 func TestHarnessMaxTurnsMinimum(t *testing.T) {
 	skipWithoutEnvtest(t)

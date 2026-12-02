@@ -402,13 +402,28 @@ appends the lifecycle event(s) BEFORE the status write and advances
 `eventSequence`/`lastEventID` (first publish bootstraps `session.created`;
 idempotency key `<UID>:<phase>:<seq>` dedupes retries). Append failure sets
 `EventStoreReady=False` and demotes the session to a recoverable Failed with
-a 30s retry until the store recovers. Resuming is an intermediate state and
-emits no event; the subsequent Running publish emits `session.resumed`.
+a 30s retry until the store recovers — except for the terminal targets
+Cancelled/Expired, which are published best-effort with the failure carried
+by the condition (terminal exemption). Status pointers only advance: a stale
+Get after an Append never regresses `eventSequence`/`lastEventID`. Resuming
+is an intermediate state and emits no event; the subsequent Running publish
+emits `session.resumed`. The expiry snapshot is refreshed from a live env
+before the Expired check (an extended maxLifetime is honored); the persisted
+snapshot remains the fallback after env deletion. An env that exists but is
+not Ready keeps an admitted session's phase (EnvironmentNotReady + requeue),
+aligning with the env-NotFound stance. ManagedAgent/AgentEnvironment watches
+map reference changes to the event-mode sessions referencing them, so
+reference loss is observed immediately.
 
 **Task session modes** (P2-6): `append-to-session` appends a `user.message`
 (idempotency key `task:<UID>`, correlationId = task name); `create-session`
-first provisions `<task>-sess` (no ownerRef — it outlives the task);
-`interrupt` appends `session.interrupted` and sets desiredState=Paused.
+first provisions `<task>-sess` (no ownerRef — it outlives the task; CEL
+forbids sessionRef for this mode, names over 63 chars are deterministically
+truncated with an fnv hash suffix, and an existing session is reused only
+when its `agent.managed.io/task` label and agentRef match — a mismatch fails
+the task with TaskFailed); `interrupt` appends `session.interrupted` and sets
+desiredState=Paused (a legacy session is refused with "session is not
+event-mode").
 These tasks never dispatch to a runtime: they succeed once the event is
 durably stored, with `{eventId, sequence, sessionRef}` as output. Quota
 admission and the Running/idle-wake session gate still apply. Harness

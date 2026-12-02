@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -244,6 +245,10 @@ func (r *AgentTaskReconciler) dispatch(ctx context.Context, t *agentv1alpha1.Age
 	switch {
 	case sess != nil && sess.IsEventMode() && sess.Status.Sandbox != nil && sess.Status.Sandbox.Endpoint != "":
 		// Reuse the session-owned sandbox; no per-task sandbox is created.
+		// Clear any stale EnvironmentNotReady BEFORE the liveness gate (G4
+		// clear ordering): the reuse branch does not resolve an environment,
+		// so the condition must not linger even when the gate refuses.
+		meta.RemoveStatusCondition(&t.Status.Conditions, agentv1alpha1.ConditionEnvironmentNotReady)
 		// Liveness gate (followup #6): status.sandbox.endpoint may be stale —
 		// never submit to a dead endpoint. The sandbox must still exist and
 		// be Ready; absent CRDs (NoMatch) count as lost too.
@@ -257,7 +262,6 @@ func (r *AgentTaskReconciler) dispatch(ctx context.Context, t *agentv1alpha1.Age
 			return r.conditionRequeue(ctx, t, agentv1alpha1.ConditionSessionNotRunning, "session sandbox lost", notReadyRequeue)
 		}
 		sandboxEndpoint = sess.Status.Sandbox.Endpoint
-		meta.RemoveStatusCondition(&t.Status.Conditions, agentv1alpha1.ConditionEnvironmentNotReady)
 	case r.RESTMapper != nil && (a.Spec.Sandbox != nil || t.Spec.EnvironmentRef != nil):
 		templateName := ""
 		if a.Spec.Sandbox != nil {
@@ -443,16 +447,14 @@ func (r *AgentTaskReconciler) poll(ctx context.Context, t *agentv1alpha1.AgentTa
 		r.doCallback(ctx, t)
 		// Usage aggregation (P2-5): an event-mode session accumulates the
 		// token usage of its Succeeded tasks into status.usage (initialized
-		// on first use). The write rides along with the best-effort activity
-		// touch below; legacy sessions keep their Active/Idle semantics.
+		// on first use). Conflicts re-read and re-add (G4) so a racing
+		// session-controller write cannot lose the tokens; legacy sessions
+		// keep their Active/Idle semantics.
 		if sess != nil && sess.IsEventMode() && t.Status.Usage != nil {
-			if sess.Status.Usage == nil {
-				sess.Status.Usage = &agentv1alpha1.SessionUsage{}
-			}
-			sess.Status.Usage.InputTokens += t.Status.Usage.InputTokens
-			sess.Status.Usage.OutputTokens += t.Status.Usage.OutputTokens
+			r.aggregateSessionUsage(ctx, sess, t.Status.Usage)
+		} else {
+			r.touchSession(ctx, sess)
 		}
-		r.touchSession(ctx, sess)
 		return ctrl.Result{}, nil
 	case pkgruntime.TaskFailed:
 		return r.finishOrRetry(ctx, t, sess, agentv1alpha1.TaskPhaseFailed, agentv1alpha1.ConditionTaskFailed, st.Error)
@@ -558,6 +560,33 @@ func (r *AgentTaskReconciler) clearSandboxWait(ctx context.Context, t *agentv1al
 	t.Annotations = cp.Annotations
 	t.ResourceVersion = cp.ResourceVersion
 	return nil
+}
+
+// aggregateSessionUsage adds a Succeeded task's token usage into the
+// event-mode session's status.usage with bounded conflict retries (G4):
+// each retry re-reads the live session and re-adds the task's tokens, so a
+// concurrent session-controller status write cannot drop the aggregation.
+// Activity is touched in the same write (wake-on-task). On persistent
+// failure the activity touch falls back to best-effort.
+func (r *AgentTaskReconciler) aggregateSessionUsage(ctx context.Context, sess *agentv1alpha1.AgentSession, usage *agentv1alpha1.TaskUsage) {
+	nn := types.NamespacedName{Name: sess.Name, Namespace: sess.Namespace}
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var cur agentv1alpha1.AgentSession
+		if err := r.Client.Get(ctx, nn, &cur); err != nil {
+			return err
+		}
+		if cur.Status.Usage == nil {
+			cur.Status.Usage = &agentv1alpha1.SessionUsage{}
+		}
+		cur.Status.Usage.InputTokens += usage.InputTokens
+		cur.Status.Usage.OutputTokens += usage.OutputTokens
+		now := metav1.Now()
+		cur.Status.LastActiveTime = &now
+		return r.Client.Status().Update(ctx, &cur)
+	})
+	if err != nil {
+		r.touchSession(ctx, sess) // best-effort activity touch; usage is lost only after bounded retries
+	}
 }
 
 func (r *AgentTaskReconciler) touchSession(ctx context.Context, sess *agentv1alpha1.AgentSession) {

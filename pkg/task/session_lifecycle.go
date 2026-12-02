@@ -67,6 +67,9 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 			ObservedGeneration: s.Generation, LastTransitionTime: metav1.Now(),
 		})
 	}
+	// pendingRequeue carries an intermediate publish's requeue (the Resuming
+	// wake) into the pass's final result — smallest positive wins (G4).
+	var pendingRequeue time.Duration
 	// publish persists a phase for this pass. Intermediate states (e.g.
 	// Resuming) may be published before the pass's final phase so they are
 	// observable even if the pass is interrupted.
@@ -75,7 +78,10 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 	// publish appends the lifecycle event(s) BEFORE the status write and
 	// advances status.eventSequence/lastEventID. An append failure demotes
 	// the session to a recoverable Failed with EventStoreReady=False (30s
-	// requeue); Events==nil skips the event path entirely (legacy behavior).
+	// requeue) — except for the terminal targets Cancelled/Expired, which
+	// are published best-effort with the failure carried by the condition
+	// (G4 terminal exemption). Events==nil skips the event path entirely
+	// (legacy behavior).
 	publish := func(phase string, after time.Duration) (ctrl.Result, error) {
 		oldPhase := s.Status.Phase
 		s.Status.Phase = phase
@@ -105,11 +111,20 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 			switch {
 			case appendErr != nil:
 				setEventStoreCond(metav1.ConditionFalse, "EventAppendFailed", appendErr.Error())
-				if phase != agentv1alpha1.SessionPhaseFailed {
+				switch phase {
+				case agentv1alpha1.SessionPhaseCancelled, agentv1alpha1.SessionPhaseExpired:
+					// Terminal exemption (G4): the target phase is published
+					// anyway — the event is best-effort and the condition
+					// carries the failure. Demoting a terminal transition to
+					// Failed would strand the session short of its terminal
+					// phase while the store is down.
+				case agentv1alpha1.SessionPhaseFailed:
+					// Already Failed: no recursive failure publishing.
+				default:
 					s.Status.Phase = agentv1alpha1.SessionPhaseFailed
 					// Best-effort session.failed. If this append fails too,
 					// the condition stays False and the 30s requeue retries
-					// the transition — no recursive failure publishing.
+					// the transition.
 					_ = r.appendLifecycleEvent(ctx, s, events.TypeSessionFailed, agentv1alpha1.SessionPhaseFailed)
 				}
 				after = 30 * time.Second
@@ -120,6 +135,8 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 		if err := r.Client.Status().Update(ctx, s); err != nil {
 			return ctrl.Result{}, client.IgnoreNotFound(err)
 		}
+		after = mergeRequeue(after, pendingRequeue)
+		pendingRequeue = 0
 		return ctrl.Result{RequeueAfter: after}, nil
 	}
 
@@ -129,19 +146,52 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 		return publish(agentv1alpha1.SessionPhaseCancelled, 0)
 	}
 
-	// Lifetime expiry from the persisted snapshot (followup #8b): the
-	// snapshot outlives the environment, so expiry still fires after the
-	// env is deleted. Terminal expiry wins over pause and reference loss.
-	if s.Status.ExpiryTime != nil && time.Now().After(s.Status.ExpiryTime.Time) {
-		return publish(agentv1alpha1.SessionPhaseExpired, 0)
-	}
-
-	// Resolve agent (for sessionDefaults) and environment.
+	// Resolve agent (for sessionDefaults) and environment up front so the
+	// expiry snapshot can be refreshed from a live env BEFORE the terminal
+	// Expired check (G4 extension refresh). Reference loss is handled after
+	// the expiry check: terminal expiry wins over pause and reference loss.
 	var a agentv1alpha1.ManagedAgent
+	agentNotFound := false
 	if err := r.Client.Get(ctx, types.NamespacedName{Name: s.Spec.AgentRef.Name, Namespace: s.Namespace}, &a); err != nil {
 		if !apierrors.IsNotFound(err) {
 			return ctrl.Result{}, err
 		}
+		agentNotFound = true
+	}
+	envName := ""
+	if s.Spec.EnvironmentRef != nil {
+		envName = s.Spec.EnvironmentRef.Name
+	} else if !agentNotFound && a.Spec.EnvironmentRef != nil {
+		envName = a.Spec.EnvironmentRef.Name
+	}
+	var env agentv1alpha1.AgentEnvironment
+	envNotFound := false
+	if envName != "" {
+		if err := r.Client.Get(ctx, types.NamespacedName{Name: envName, Namespace: s.Namespace}, &env); err != nil {
+			if !apierrors.IsNotFound(err) {
+				return ctrl.Result{}, err
+			}
+			envNotFound = true
+		}
+	}
+	// Lifetime expiry: snapshot creationTimestamp + maxLifetimeSeconds into
+	// status.expiryTime (followup #8b) so expiry survives env deletion; only
+	// write when unset or changed. The refresh runs BEFORE the Expired check
+	// so an extended maxLifetime is honored instead of expiring the session
+	// on a stale snapshot; the persisted snapshot is the fallback when the
+	// env is missing. The env object exists here, so expiry is reachable
+	// even while the env is not Ready.
+	if envName != "" && !envNotFound && env.Spec.Lifecycle != nil && env.Spec.Lifecycle.MaxLifetimeSeconds != nil {
+		expiry := metav1.NewTime(s.CreationTimestamp.Add(time.Duration(*env.Spec.Lifecycle.MaxLifetimeSeconds) * time.Second))
+		if s.Status.ExpiryTime == nil || !s.Status.ExpiryTime.Equal(&expiry) {
+			s.Status.ExpiryTime = &expiry
+		}
+	}
+	if s.Status.ExpiryTime != nil && time.Now().After(s.Status.ExpiryTime.Time) {
+		return publish(agentv1alpha1.SessionPhaseExpired, 0)
+	}
+
+	if agentNotFound {
 		setCond(agentv1alpha1.ConditionAgentNotReady, "AgentNotFound", "referenced ManagedAgent "+s.Spec.AgentRef.Name+" not found")
 		// Reference loss keeps an admitted session's phase (followup #8c);
 		// only the admission stage (""/Pending) stays Pending.
@@ -152,21 +202,11 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 	}
 	meta.RemoveStatusCondition(&s.Status.Conditions, agentv1alpha1.ConditionAgentNotReady)
 
-	envName := ""
-	if s.Spec.EnvironmentRef != nil {
-		envName = s.Spec.EnvironmentRef.Name
-	} else if a.Spec.EnvironmentRef != nil {
-		envName = a.Spec.EnvironmentRef.Name
-	}
 	if envName == "" {
 		setCond(agentv1alpha1.ConditionEnvironmentNotReady, "NoEnvironment", "no environmentRef on session or agent")
 		return publish(agentv1alpha1.SessionPhasePending, 30*time.Second)
 	}
-	var env agentv1alpha1.AgentEnvironment
-	if err := r.Client.Get(ctx, types.NamespacedName{Name: envName, Namespace: s.Namespace}, &env); err != nil {
-		if !apierrors.IsNotFound(err) {
-			return ctrl.Result{}, err
-		}
+	if envNotFound {
 		setCond(agentv1alpha1.ConditionEnvironmentNotReady, "EnvironmentNotFound", "referenced AgentEnvironment "+envName+" not found")
 		if !sessionAdmitted(s.Status.Phase) {
 			return publish(agentv1alpha1.SessionPhasePending, 30*time.Second)
@@ -189,19 +229,6 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 			}
 		}
 		return publish(s.Status.Phase, 30*time.Second)
-	}
-	// Lifetime expiry: snapshot creationTimestamp + maxLifetimeSeconds into
-	// status.expiryTime (followup #8b) so expiry survives env deletion; only
-	// write when unset or changed. The env object exists here, so expiry is
-	// reachable even while the env is not Ready.
-	if env.Spec.Lifecycle != nil && env.Spec.Lifecycle.MaxLifetimeSeconds != nil {
-		expiry := metav1.NewTime(s.CreationTimestamp.Add(time.Duration(*env.Spec.Lifecycle.MaxLifetimeSeconds) * time.Second))
-		if s.Status.ExpiryTime == nil || !s.Status.ExpiryTime.Equal(&expiry) {
-			s.Status.ExpiryTime = &expiry
-		}
-		if time.Now().After(expiry.Time) {
-			return publish(agentv1alpha1.SessionPhaseExpired, 0)
-		}
 	}
 	// Pause keeps sandbox and event state; reachable regardless of env
 	// readiness or quota.
@@ -229,6 +256,13 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 	}
 	if env.Status.Phase != agentv1alpha1.PhaseReady {
 		setCond(agentv1alpha1.ConditionEnvironmentNotReady, "EnvironmentNotReady", "environment phase is "+env.Status.Phase)
+		// An env that exists but is not Ready keeps an admitted session's
+		// phase (G4, aligning with the NotFound stance): the sandbox may
+		// still be alive and the degradation is usually transient. Only the
+		// admission stage (""/Pending) demotes to Pending.
+		if sessionAdmitted(s.Status.Phase) {
+			return publish(s.Status.Phase, 10*time.Second)
+		}
 		return publish(agentv1alpha1.SessionPhasePending, 10*time.Second)
 	}
 	meta.RemoveStatusCondition(&s.Status.Conditions, agentv1alpha1.ConditionEnvironmentNotReady)
@@ -264,9 +298,14 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 	// would flap Paused↔Resuming on every watch event.
 	resuming := waking || s.Status.Phase == agentv1alpha1.SessionPhaseResuming
 	if waking {
-		if _, err := publish(agentv1alpha1.SessionPhaseResuming, 0); err != nil {
+		res, err := publish(agentv1alpha1.SessionPhaseResuming, 0)
+		if err != nil {
 			return ctrl.Result{}, err
 		}
+		// The intermediate result is not discarded (G4): a failed Resuming
+		// publish schedules a 30s retry that must merge into this pass's
+		// final result.
+		pendingRequeue = res.RequeueAfter
 	}
 	endpoint, ready, err := EnsureSandboxFromTemplate(ctx, r.Client, r.RESTMapper, s,
 		s.Name+"-sbx", s.Namespace, env.Spec.Sandbox.TemplateRef.Name,
@@ -415,7 +454,25 @@ func (r *AgentSessionReconciler) appendLifecycleEvent(ctx context.Context, s *ag
 	if err != nil {
 		return err
 	}
-	s.Status.EventSequence = ev.Sequence
-	s.Status.LastEventID = ev.EventID
+	// Pointers only advance (G4): a stale Get (e.g. read lag returning an
+	// older event) must never regress EventSequence/LastEventID. From empty
+	// pointers the first fetched event always assigns.
+	if ev.Sequence > s.Status.EventSequence || (s.Status.EventSequence == 0 && s.Status.LastEventID == "") {
+		s.Status.EventSequence = ev.Sequence
+		s.Status.LastEventID = ev.EventID
+	}
 	return nil
+}
+
+// mergeRequeue combines two requeue delays: the smallest positive wins
+// (0 means "no requeue"). Used to fold an intermediate publish's requeue
+// into the pass's final result.
+func mergeRequeue(a, b time.Duration) time.Duration {
+	if a <= 0 {
+		return b
+	}
+	if b <= 0 || a < b {
+		return a
+	}
+	return b
 }

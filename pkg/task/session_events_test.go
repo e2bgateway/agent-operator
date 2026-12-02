@@ -252,6 +252,39 @@ func TestEventSessionEventStoreFailureRecovery(t *testing.T) {
 	require.Positive(t, live.Status.EventSequence)
 }
 
+// G4 item 5 (recovery test split): the store heals but the spec is UNCHANGED
+// — the session must recover autonomously via the 30s failure requeue, with
+// no spec flip to force a reconcile. The heal+flip variant stays covered by
+// TestEventSessionEventStoreFailureRecovery above.
+func TestEventSessionEventStoreRecoveryWithoutSpecChange(t *testing.T) {
+	skipWithoutEnvtest(t)
+	newEventSessionFixture(t, "evrs", "10.1.4.13")
+	suiteEventStore.failAppend.Store(true)
+	t.Cleanup(func() { suiteEventStore.failAppend.Store(false) })
+
+	// A phase change while the store is down demotes to recoverable Failed.
+	setDesiredState(t, "evrs-sess", agentv1alpha1.DesiredStatePaused)
+	eventually(t, 30*time.Second, func() bool {
+		live := getSession(t, "evrs-sess")
+		cond := eventStoreReadyCond(live)
+		return live.Status.Phase == agentv1alpha1.SessionPhaseFailed &&
+			cond != nil && cond.Status == metav1.ConditionFalse
+	})
+
+	// Heal the store and DO NOT touch the spec: the 30s requeue must drive
+	// the recovery on its own (tolerate ~35-40s).
+	suiteEventStore.failAppend.Store(false)
+	eventually(t, 40*time.Second, func() bool {
+		live := getSession(t, "evrs-sess")
+		cond := eventStoreReadyCond(live)
+		return live.Status.Phase == agentv1alpha1.SessionPhasePaused &&
+			cond != nil && cond.Status == metav1.ConditionTrue
+	})
+	live := getSession(t, "evrs-sess")
+	require.NotEmpty(t, live.Status.LastEventID)
+	require.Positive(t, live.Status.EventSequence)
+}
+
 // Acceptance 4: a legacy session (no environmentRef/execution) never writes
 // events, even though the suite reconciler has a store injected.
 func TestLegacySessionNoEvents(t *testing.T) {

@@ -17,6 +17,10 @@ package task
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -76,9 +80,19 @@ func sessionBlocksDispatch(sess *agentv1alpha1.AgentSession) bool {
 // durably stored. Quota admission still applies to appended work.
 func (r *AgentTaskReconciler) reconcileSessionMode(ctx context.Context, t *agentv1alpha1.AgentTask, a *agentv1alpha1.ManagedAgent, sess *agentv1alpha1.AgentSession) (ctrl.Result, error) {
 	exec := t.Spec.Execution
-	if exec.Mode == taskModeCreateSession && sess == nil {
+	if exec.Mode == taskModeCreateSession {
+		// CEL forbids sessionRef for create-session, so the session is always
+		// the task-provisioned <task>-sess (the old ambiguous "create-session
+		// with sessionRef appends to the referenced session" branch is gone).
 		s, err := r.ensureTaskSession(ctx, t, a)
 		if err != nil {
+			if errors.Is(err, errSessionReuseMismatch) {
+				// A foreign session squatting on <task>-sess is a
+				// configuration conflict: fail the task with a clear
+				// condition instead of stalling silently.
+				t.Status.Attempts++
+				return r.finishOrRetry(ctx, t, nil, agentv1alpha1.TaskPhaseFailed, agentv1alpha1.ConditionTaskFailed, err.Error())
+			}
 			return ctrl.Result{}, err
 		}
 		sess = s
@@ -146,7 +160,13 @@ func (r *AgentTaskReconciler) interruptSession(ctx context.Context, t *agentv1al
 	if sess == nil {
 		return r.conditionRequeue(ctx, t, agentv1alpha1.ConditionSessionNotFound, "session not found", missingRequeue)
 	}
-	if !sess.IsEventMode() || sess.Status.SessionID == "" ||
+	if !sess.IsEventMode() {
+		// Distinct diagnosis (G4): a legacy session has no event stream to
+		// interrupt — this is not a phase-based refusal.
+		return r.conditionRequeue(ctx, t, agentv1alpha1.ConditionSessionNotRunning,
+			"session is not event-mode", notReadyRequeue)
+	}
+	if sess.Status.SessionID == "" ||
 		(sess.Status.Phase != agentv1alpha1.SessionPhaseRunning && sess.Status.Phase != agentv1alpha1.SessionPhasePaused) {
 		return r.conditionRequeue(ctx, t, agentv1alpha1.ConditionSessionNotRunning,
 			"session phase is "+sess.Status.Phase, notReadyRequeue)
@@ -181,17 +201,59 @@ func (r *AgentTaskReconciler) interruptSession(ctx context.Context, t *agentv1al
 	return r.succeedSessionTask(ctx, t, sess, map[string]any{"interrupted": true})
 }
 
+// taskSessionName derives the create-session session name <task>-sess.
+// Kubernetes names are capped at 63 chars: an overlong task name is
+// deterministically truncated and suffixed with an fnv-1a hash of the FULL
+// task name (G4), so distinct long tasks never collide on one session. The
+// task label keeps the full name for the reuse validation.
+func taskSessionName(taskName string) string {
+	name := taskName + "-sess"
+	if len(name) <= 63 {
+		return name
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(taskName))
+	suffix := fmt.Sprintf("-%08x", h.Sum32())
+	prefix := taskName[:63-len(suffix)]
+	// A truncation boundary may land on a dash/dot, which is invalid at the
+	// end of a DNS-1123 label segment; trim it (the hash suffix follows).
+	prefix = strings.TrimRight(prefix, "-.")
+	return prefix + suffix
+}
+
+// errSessionReuseMismatch marks a <task>-sess object that belongs to a
+// different task or agent; reconcileSessionMode turns it into a terminal
+// TaskFailed condition instead of a silent stall.
+var errSessionReuseMismatch = errors.New("session reuse mismatch")
+
+// validateTaskSessionReuse checks that an existing <task>-sess really belongs
+// to this task (G4): the task label AND the agentRef must match. A foreign
+// session squatting on the name must never receive this task's work.
+func validateTaskSessionReuse(t *agentv1alpha1.AgentTask, s *agentv1alpha1.AgentSession) error {
+	if got := s.Labels[taskSessionLabel]; got != t.Name {
+		return fmt.Errorf("%w: session %s is labeled for task %q, not %q", errSessionReuseMismatch, s.Name, got, t.Name)
+	}
+	if s.Spec.AgentRef.Name != t.Spec.AgentRef.Name {
+		return fmt.Errorf("%w: session %s references agent %q, task requires %q", errSessionReuseMismatch, s.Name, s.Spec.AgentRef.Name, t.Spec.AgentRef.Name)
+	}
+	return nil
+}
+
 // ensureTaskSession creates the create-session AgentSession <task>-sess,
-// reusing an existing object (AlreadyExists or a prior pass). The session
-// carries NO ownerRef: it outlives the task that created it. environmentRef
-// comes from the task, falling back to the agent default; execution opts the
-// session into the event-mode lifecycle even when no environment resolves
-// (the session then stays Pending until one does).
+// reusing an existing object (AlreadyExists or a prior pass) only after
+// validating its task label and agentRef. The session carries NO ownerRef:
+// it outlives the task that created it. environmentRef comes from the task,
+// falling back to the agent default; execution opts the session into the
+// event-mode lifecycle even when no environment resolves (the session then
+// stays Pending until one does).
 func (r *AgentTaskReconciler) ensureTaskSession(ctx context.Context, t *agentv1alpha1.AgentTask, a *agentv1alpha1.ManagedAgent) (*agentv1alpha1.AgentSession, error) {
-	nn := types.NamespacedName{Name: t.Name + "-sess", Namespace: t.Namespace}
+	nn := types.NamespacedName{Name: taskSessionName(t.Name), Namespace: t.Namespace}
 	var s agentv1alpha1.AgentSession
 	err := r.Client.Get(ctx, nn, &s)
 	if err == nil {
+		if err := validateTaskSessionReuse(t, &s); err != nil {
+			return nil, err
+		}
 		return &s, nil
 	}
 	if !apierrors.IsNotFound(err) {
@@ -217,6 +279,9 @@ func (r *AgentTaskReconciler) ensureTaskSession(ctx context.Context, t *agentv1a
 	if err := r.Client.Create(ctx, &s); err != nil {
 		if apierrors.IsAlreadyExists(err) {
 			if err := r.Client.Get(ctx, nn, &s); err != nil {
+				return nil, err
+			}
+			if err := validateTaskSessionReuse(t, &s); err != nil {
 				return nil, err
 			}
 			return &s, nil

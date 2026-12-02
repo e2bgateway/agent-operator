@@ -61,6 +61,7 @@ type CallbackSpec struct {
 
 // +kubebuilder:validation:XValidation:rule="!has(self.execution) || self.execution.mode != 'append-to-session' || has(self.sessionRef)",message="execution.mode append-to-session requires sessionRef"
 // +kubebuilder:validation:XValidation:rule="!has(self.execution) || !has(self.execution.interrupt) || self.execution.interrupt == false || (has(self.sessionRef) && self.execution.mode != 'legacy')",message="interrupt requires sessionRef and a session execution mode"
+// +kubebuilder:validation:XValidation:rule="!has(self.execution) || self.execution.mode != 'create-session' || !has(self.sessionRef)",message="execution.mode create-session must not set sessionRef; it provisions its own session"
 type AgentTaskSpec struct {
 	// agentRef references the ManagedAgent that runs this task.
 	// +required
