@@ -577,7 +577,7 @@ func TestAPICheckpointRedactionAndOffload(t *testing.T) {
 	decodeJSON(t, resp, &cp)
 	var ref testPayloadRef
 	require.NoError(t, json.Unmarshal(cp.State, &ref))
-	assert.Equal(t, url.PathEscape("ns1/s1")+"/chk_ckpt_big", ref.Ref)
+	assert.Equal(t, url.PathEscape("ns1/s1")+"/chk/ckpt_big", ref.Ref)
 
 	resp, err = http.Get(cpURL)
 	require.NoError(t, err)

@@ -40,6 +40,10 @@ spec:
             - --event-api-disabled={{ not .Values.eventAPI.enabled }}
             - --event-api-image={{ .Values.eventAPI.image.repository }}:{{ .Values.eventAPI.image.tag }}
             - --event-api-port={{ .Values.eventAPI.port }}
+            # NP ingress peer identity: the value comes from the SAME helper
+            # that renders the operator pod labels (honors nameOverride), so
+            # the NetworkPolicy peer can never drift from the actual pods.
+            - --event-api-peer-label=app.kubernetes.io/name={{ include "agent-operator.name" . }}
             - --event-store-backend={{ .Values.eventAPI.backend }}
             {{- if .Values.eventAPI.dsnSecret }}
             - --event-store-dsn-secret={{ .Values.eventAPI.dsnSecret }}

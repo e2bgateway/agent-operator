@@ -39,9 +39,10 @@ type payloadRef struct {
 // stored payload with {"$ref":"<key>","size":<n>}. Each segment is escaped so
 // composed namespace/sessionID keys and IDs containing "/" cannot alias
 // another session/event's object. CreateCheckpoint applies the same path to
-// checkpoint State (key "<escaped sessionID>/chk_<escaped checkpointID>");
-// GetCheckpoint returns the stored form as-is. All other methods delegate
-// unchanged.
+// checkpoint State in a distinct path namespace (key
+// "<escaped sessionID>/chk/<escaped checkpointID>") so a caller-set EventID
+// like "chk_X" can never alias checkpoint "X"; GetCheckpoint returns the
+// stored form as-is. All other methods delegate unchanged.
 type LimitingStore struct {
 	inner           EventStore
 	objects         ObjectStore
@@ -121,8 +122,11 @@ func (s *LimitingStore) Get(ctx context.Context, sessionID, eventID string) (Eve
 // CreateCheckpoint implements EventStore. State goes through the same
 // redaction + size-limit offload path as event payloads: sensitive values are
 // redacted first, then state larger than maxPayloadBytes is stored in the
-// ObjectStore under "<url.PathEscape(sessionID)>/chk_<url.PathEscape(id)>"
-// and replaced with the {"$ref","size"} stub. An empty CheckpointID is
+// ObjectStore under "<url.PathEscape(sessionID)>/chk/<url.PathEscape(id)>"
+// and replaced with the {"$ref","size"} stub. The "/chk/" path segment keeps
+// checkpoint keys disjoint from event keys: a prefix concatenation ("chk_"+id)
+// would let a caller-set EventID "chk_X" alias checkpoint "X" and overwrite its
+// object. An empty CheckpointID is
 // generated before offload (same "ckpt_" convention as the inner stores) so
 // the key always matches the stored checkpoint.
 //
@@ -144,8 +148,10 @@ func (s *LimitingStore) CreateCheckpoint(ctx context.Context, sessionID string, 
 			checkpoint.CheckpointID = id
 		}
 		// Escape each segment so "/" inside a composed namespace/sessionID or
-		// a caller-set CheckpointID cannot alias another object path.
-		key := url.PathEscape(sessionID) + "/" + url.PathEscape("chk_"+checkpoint.CheckpointID)
+		// a caller-set CheckpointID cannot alias another object path. The
+		// literal "chk" segment namespaces checkpoint keys away from event
+		// keys (no prefix concatenation an EventID could reproduce).
+		key := url.PathEscape(sessionID) + "/chk/" + url.PathEscape(checkpoint.CheckpointID)
 		size := len(checkpoint.State)
 		if err := s.objects.Put(ctx, key, checkpoint.State); err != nil {
 			return fmt.Errorf("offload checkpoint state for session %q: %w", sessionID, err)

@@ -171,9 +171,10 @@ func TestEnsureCreatesDeploymentAndService(t *testing.T) {
 }
 
 // TestEnsureIngressNetworkPolicy: the renderer applies <name>-ingress
-// allowing ingress only from same-namespace operator pods on the listen
-// port (TCP). The Event API is unauthenticated until Phase 4; this NP is the
-// pre-Phase-4 network boundary.
+// allowing ingress only from operator pods (default label
+// app.kubernetes.io/name=agent-operator) in the peer namespace (default:
+// the target namespace) on the listen port (TCP). The Event API is
+// unauthenticated until Phase 4; this NP is the pre-Phase-4 network boundary.
 func TestEnsureIngressNetworkPolicy(t *testing.T) {
 	skipWithoutEnvtest(t)
 	ns := newTestNamespace(t)
@@ -190,13 +191,82 @@ func TestEnsureIngressNetworkPolicy(t *testing.T) {
 	require.Len(t, rule.From, 1)
 	require.NotNil(t, rule.From[0].PodSelector)
 	assert.Equal(t, map[string]string{"app.kubernetes.io/name": "agent-operator"}, rule.From[0].PodSelector.MatchLabels)
-	assert.Nil(t, rule.From[0].NamespaceSelector, "operator pods must be in the same namespace")
+	require.NotNil(t, rule.From[0].NamespaceSelector, "peer namespace must be pinned explicitly (operator ns may differ from the event-api ns)")
+	assert.Equal(t, map[string]string{"kubernetes.io/metadata.name": ns}, rule.From[0].NamespaceSelector.MatchLabels)
 	assert.Nil(t, rule.From[0].IPBlock)
 	require.Len(t, rule.Ports, 1)
 	require.NotNil(t, rule.Ports[0].Protocol)
 	assert.Equal(t, corev1.ProtocolTCP, *rule.Ports[0].Protocol)
 	require.NotNil(t, rule.Ports[0].Port)
 	assert.Equal(t, 8082, rule.Ports[0].Port.IntValue())
+}
+
+// TestEnsureIngressNetworkPolicyCustomPeer (final review F1): a configured
+// peer label and peer namespace are reflected in the NP from-peer, and drift
+// on both selectors is restored by re-apply. This is the nameOverride /
+// cross-namespace --event-api-namespace path that NP-enforcing CNIs require.
+func TestEnsureIngressNetworkPolicyCustomPeer(t *testing.T) {
+	skipWithoutEnvtest(t)
+	ns := newTestNamespace(t)
+	peerNS := newTestNamespace(t)
+	opts := Options{
+		Image:          "example.test/agent-event-api:v9",
+		Namespace:      ns,
+		PeerLabelKey:   "app.kubernetes.io/name",
+		PeerLabelValue: "renamed-operator",
+		PeerNamespace:  peerNS,
+	}
+	require.NoError(t, Ensure(ctx, k8sClient, opts))
+
+	np := getNetworkPolicy(t, ns)
+	rule := np.Spec.Ingress[0]
+	require.Len(t, rule.From, 1)
+	require.NotNil(t, rule.From[0].PodSelector)
+	assert.Equal(t, map[string]string{"app.kubernetes.io/name": "renamed-operator"}, rule.From[0].PodSelector.MatchLabels)
+	require.NotNil(t, rule.From[0].NamespaceSelector)
+	assert.Equal(t, map[string]string{"kubernetes.io/metadata.name": peerNS}, rule.From[0].NamespaceSelector.MatchLabels)
+
+	// Drift: widen the peer to another label and namespace; re-apply must
+	// restore the configured peer identity (SSA field ownership).
+	np.Spec.Ingress[0].From[0].PodSelector.MatchLabels = map[string]string{"app.kubernetes.io/name": "intruder"}
+	np.Spec.Ingress[0].From[0].NamespaceSelector.MatchLabels = map[string]string{"kubernetes.io/metadata.name": "default"}
+	require.NoError(t, k8sClient.Update(ctx, np))
+	require.NoError(t, Ensure(ctx, k8sClient, opts))
+	np = getNetworkPolicy(t, ns)
+	assert.Equal(t, map[string]string{"app.kubernetes.io/name": "renamed-operator"}, np.Spec.Ingress[0].From[0].PodSelector.MatchLabels)
+	assert.Equal(t, map[string]string{"kubernetes.io/metadata.name": peerNS}, np.Spec.Ingress[0].From[0].NamespaceSelector.MatchLabels)
+}
+
+// TestPeerOptionsDefaults (final review F1): peer identity defaults to
+// app.kubernetes.io/name=agent-operator in the target namespace; explicit
+// values are preserved. cmd/operator overrides PeerNamespace from
+// POD_NAMESPACE so the peer stays in the operator's own namespace even when
+// --event-api-namespace points elsewhere.
+func TestPeerOptionsDefaults(t *testing.T) {
+	d := Options{}.withDefaults()
+	assert.Equal(t, "app.kubernetes.io/name", d.PeerLabelKey)
+	assert.Equal(t, "agent-operator", d.PeerLabelValue)
+	assert.Equal(t, DefaultNamespace, d.PeerNamespace)
+
+	custom := Options{Namespace: "events-ns", PeerLabelKey: "team.io/app", PeerLabelValue: "ops", PeerNamespace: "operator-ns"}.withDefaults()
+	assert.Equal(t, "team.io/app", custom.PeerLabelKey)
+	assert.Equal(t, "ops", custom.PeerLabelValue)
+	assert.Equal(t, "operator-ns", custom.PeerNamespace)
+
+	// Unset peer namespace falls back to the (defaulted) target namespace.
+	assert.Equal(t, "events-ns", Options{Namespace: "events-ns"}.withDefaults().PeerNamespace)
+}
+
+// TestHelmPeerLabelWiring (final review F1): the chart must pass the peer
+// label value from the SAME helper that produces the operator pod labels
+// (agent-operator.name, honoring nameOverride), so the NP peer can never
+// drift from the actual operator pod identity.
+func TestHelmPeerLabelWiring(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "helm", "agent-operator", "templates", "operator", "deployment.yaml"))
+	require.NoError(t, err)
+	assert.Contains(t, string(data),
+		`--event-api-peer-label=app.kubernetes.io/name={{ include "agent-operator.name" . }}`,
+		"helm must wire --event-api-peer-label from the operator pod label helper")
 }
 
 // TestEnsureWithDSNSecret: a DSN secret adds a read-only Secret volume at

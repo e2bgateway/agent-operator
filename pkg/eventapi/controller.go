@@ -75,6 +75,19 @@ type Options struct {
 	DSNSecretName string
 	// Port is the HTTP/SSE listen port (0 defaults to DefaultPort).
 	Port int
+	// PeerLabelKey/PeerLabelValue identify the operator pods allowed ingress
+	// to event-api (the NetworkPolicy from-peer podSelector). They must match
+	// the labels actually rendered on the operator pod (helm derives the
+	// value from the same helper as the pod labels, honoring nameOverride).
+	// Defaults: app.kubernetes.io/name / agent-operator.
+	PeerLabelKey   string
+	PeerLabelValue string
+	// PeerNamespace is the namespace the operator pods run in, matched via
+	// kubernetes.io/metadata.name in the from-peer namespaceSelector. It may
+	// differ from Namespace when --event-api-namespace points elsewhere;
+	// cmd/operator sets it from POD_NAMESPACE. Empty defaults to Namespace
+	// (the default deployment co-locates operator and event-api).
+	PeerNamespace string
 }
 
 func (o Options) withDefaults() Options {
@@ -89,6 +102,15 @@ func (o Options) withDefaults() Options {
 	}
 	if o.Port == 0 {
 		o.Port = DefaultPort
+	}
+	if o.PeerLabelKey == "" {
+		o.PeerLabelKey = "app.kubernetes.io/name"
+	}
+	if o.PeerLabelValue == "" {
+		o.PeerLabelValue = "agent-operator"
+	}
+	if o.PeerNamespace == "" {
+		o.PeerNamespace = o.Namespace
 	}
 	return o
 }
@@ -255,12 +277,17 @@ func desiredDeployment(opts Options) *appsv1.Deployment {
 	}
 }
 
-// desiredIngressNetworkPolicy restricts event-api ingress to operator pods
-// (app.kubernetes.io/name=agent-operator) in the same namespace, on the
-// listen port only. The Event API has no authentication until Phase 4
-// capability tokens; this NP is the network boundary until then. Note:
-// kindnetd does not enforce NetworkPolicies, and kubectl/client-go
-// port-forward traverses the kubelet, so neither is affected by this NP.
+// desiredIngressNetworkPolicy restricts event-api ingress to the configured
+// operator pods (PeerLabelKey=PeerLabelValue, default
+// app.kubernetes.io/name=agent-operator) in PeerNamespace, on the listen
+// port only. The peer identity is configurable because helm's operator pod
+// label follows nameOverride and --event-api-namespace may differ from the
+// operator's own namespace; a hardcoded same-namespace peer would silently
+// block operator→event-api on NP-enforcing CNIs. The Event API has no
+// authentication until Phase 4 capability tokens; this NP is the network
+// boundary until then. Note: kindnetd does not enforce NetworkPolicies, and
+// kubectl/client-go port-forward traverses the kubelet, so neither is
+// affected by this NP.
 func desiredIngressNetworkPolicy(opts Options) *networkingv1.NetworkPolicy {
 	labels := map[string]string{"app.kubernetes.io/name": Name}
 	tcp := corev1.ProtocolTCP
@@ -271,9 +298,14 @@ func desiredIngressNetworkPolicy(opts Options) *networkingv1.NetworkPolicy {
 			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
 			Ingress: []networkingv1.NetworkPolicyIngressRule{{
 				From: []networkingv1.NetworkPolicyPeer{{
-					// No namespaceSelector: same namespace only.
+					// podSelector AND namespaceSelector in one peer: only pods
+					// carrying the configured operator label in the configured
+					// peer namespace are allowed.
 					PodSelector: &metav1.LabelSelector{
-						MatchLabels: map[string]string{"app.kubernetes.io/name": "agent-operator"},
+						MatchLabels: map[string]string{opts.PeerLabelKey: opts.PeerLabelValue},
+					},
+					NamespaceSelector: &metav1.LabelSelector{
+						MatchLabels: map[string]string{"kubernetes.io/metadata.name": opts.PeerNamespace},
 					},
 				}},
 				Ports: []networkingv1.NetworkPolicyPort{{

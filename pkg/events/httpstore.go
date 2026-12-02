@@ -32,7 +32,8 @@ import (
 // SSE reconnect backoff: after a dropped stream the client waits an
 // exponentially growing delay (250ms base, doubling per consecutive failure,
 // capped at 5s) with half-jitter, resuming from the last observed sequence.
-// A connection that delivered at least one frame resets the delay to base.
+// A connection that delivered at least one frame — or received a heartbeat
+// comment frame — resets the delay to base.
 const (
 	sseReconnectBaseDelay = 250 * time.Millisecond
 	sseReconnectMaxDelay  = 5 * time.Second
@@ -262,7 +263,7 @@ func (s *HTTPStore) Subscribe(ctx context.Context, sessionID string, afterSequen
 // stream maintains the SSE connection until ctx is done, reconnecting with
 // the last observed sequence after drops. Reconnects use exponential backoff
 // (250ms base, 5s cap, half-jitter), reset whenever a connection delivered at
-// least one frame. It closes ch on return.
+// least one frame or received a heartbeat comment. It closes ch on return.
 func (s *HTTPStore) stream(ctx context.Context, sessionID string, after int64, ch chan Event) {
 	defer close(ch)
 	last := after
@@ -283,8 +284,9 @@ func (s *HTTPStore) stream(ctx context.Context, sessionID string, after int64, c
 
 // streamOnce consumes one SSE connection, delivering frames to ch, and
 // returns the last observed sequence (including skipped deliveries, so a
-// reconnect does not redeliver them) and whether any frame was parsed
-// (successful progress resets the reconnect backoff).
+// reconnect does not redeliver them) and whether any frame was observed —
+// data frames and heartbeat comments alike (liveness resets the reconnect
+// backoff).
 func (s *HTTPStore) streamOnce(ctx context.Context, sessionID string, after int64, ch chan Event) (int64, bool) {
 	last := after
 	gotFrame := false
@@ -331,16 +333,25 @@ func (s *HTTPStore) streamOnce(ctx context.Context, sessionID string, after int6
 		last = seq
 		gotFrame = true
 		return true
+	}, func() bool {
+		// Comment frames (the server's ": ping" heartbeat) carry no event,
+		// but they prove the stream is alive: count them as liveness so a
+		// long-idle healthy connection resets the reconnect backoff instead
+		// of reconnecting with an accumulated delay. Nothing is delivered.
+		gotFrame = true
+		return ctx.Err() == nil
 	})
 	return last, gotFrame
 }
 
 // scanSSEFrames reads SSE frames from r and invokes fn(id, data) for each
-// complete frame. Per the SSE wire format: comment lines (":...") are ignored,
-// "id:" sets the frame's id, multiple "data:" lines are joined with "\n" (one
-// optional leading space stripped per line), and a blank line dispatches the
-// frame. Scanning stops at end of input or when fn returns false.
-func scanSSEFrames(r io.Reader, fn func(id, data string) bool) {
+// complete frame. Per the SSE wire format: comment lines (":...") never
+// surface as frames — they are reported to onComment (when non-nil) as pure
+// liveness, "id:" sets the frame's id, multiple "data:" lines are joined with
+// "\n" (one optional leading space stripped per line), and a blank line
+// dispatches the frame. Scanning stops at end of input or when fn or onComment
+// returns false.
+func scanSSEFrames(r io.Reader, fn func(id, data string) bool, onComment func() bool) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxRequestBodyBytes)
 	var id string
@@ -350,7 +361,11 @@ func scanSSEFrames(r io.Reader, fn func(id, data string) bool) {
 		line := scanner.Text()
 		switch {
 		case strings.HasPrefix(line, ":"):
-			// Comment frame (e.g. the server's ": ping" heartbeat): ignore.
+			// Comment frame (e.g. the server's ": ping" heartbeat): liveness
+			// only, never delivered as an event.
+			if onComment != nil && !onComment() {
+				return
+			}
 		case strings.HasPrefix(line, "id:"):
 			id = strings.TrimSpace(strings.TrimPrefix(line, "id:"))
 		case strings.HasPrefix(line, "data:"):

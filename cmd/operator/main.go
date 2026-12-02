@@ -18,6 +18,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/runtime"
@@ -71,6 +72,7 @@ func main() {
 	eventStoreBackend := flag.String("event-store-backend", "memory", "event store backend for the event-api data plane (memory|postgres)")
 	eventStoreDSNSecret := flag.String("event-store-dsn-secret", "", "Secret (key \"dsn\") holding the event store DSN, mounted into event-api (required for postgres)")
 	eventAPIDisabled := flag.Bool("event-api-disabled", false, "disable the operator-managed event-api data plane (legacy behavior: controllers run without an event store)")
+	eventAPIPeerLabel := flag.String("event-api-peer-label", "app.kubernetes.io/name=agent-operator", "operator pod label (key=value) allowed ingress to event-api by the rendered NetworkPolicy; must match the operator pod labels (helm wires it from the same helper, honoring nameOverride)")
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -105,14 +107,24 @@ func main() {
 			ctrl.Log.Error(fmt.Errorf("postgres backend requires --event-store-dsn-secret"), "invalid event store configuration")
 			os.Exit(1)
 		}
+		peerLabelKey, peerLabelValue, ok := strings.Cut(*eventAPIPeerLabel, "=")
+		if !ok || peerLabelKey == "" || peerLabelValue == "" {
+			ctrl.Log.Error(fmt.Errorf("--event-api-peer-label must be key=value with non-empty key and value, got %q", *eventAPIPeerLabel), "invalid event store configuration")
+			os.Exit(1)
+		}
 		if err := mgr.Add(&eventapi.Renderer{
 			Client: mgr.GetClient(),
 			Options: eventapi.Options{
-				Image:         *eventAPIImage,
-				Namespace:     *eventAPINamespace,
-				Backend:       *eventStoreBackend,
-				DSNSecretName: *eventStoreDSNSecret,
-				Port:          *eventAPIPort,
+				Image:          *eventAPIImage,
+				Namespace:      *eventAPINamespace,
+				Backend:        *eventStoreBackend,
+				DSNSecretName:  *eventStoreDSNSecret,
+				Port:           *eventAPIPort,
+				PeerLabelKey:   peerLabelKey,
+				PeerLabelValue: peerLabelValue,
+				// The NP peer lives in the operator's OWN namespace
+				// (POD_NAMESPACE), which may differ from --event-api-namespace.
+				PeerNamespace: defaultNS,
 			},
 		}); err != nil {
 			ctrl.Log.Error(err, "unable to register event-api renderer")

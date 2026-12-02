@@ -405,9 +405,63 @@ func TestHTTPStoreReconnectBackoffResetOnSuccess(t *testing.T) {
 	assert.Equal(t, 500*time.Millisecond, delays[1], "failed connection must grow the backoff")
 }
 
+// TestHTTPStoreReconnectBackoffResetOnHeartbeat (final review F4): a healthy
+// but idle stream delivers only ": ping" comment frames. Those must count as
+// liveness for the reconnect backoff even though nothing is delivered:
+// connections 1-2 fail (backoff grows 250ms -> 500ms -> 1s), connection 3
+// sends only a heartbeat then drops (must RESET the backoff), connection 4
+// fails (500ms, not the accumulated 2s), connection 5 stays up.
+func TestHTTPStoreReconnectBackoffResetOnHeartbeat(t *testing.T) {
+	mem := NewMemoryStore()
+	real := NewHandler(mem)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	var streamCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch streamCalls.Add(1) {
+		case 1, 2, 4:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case 3:
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			// Heartbeat-only connection: liveness without any data frame.
+			_, _ = fmt.Fprint(w, ": ping\n\n")
+			w.(http.Flusher).Flush()
+		default:
+			real.ServeHTTP(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	store := NewHTTPStore(srv.URL)
+	var delays []time.Duration
+	store.backoffJitter = func(d time.Duration) time.Duration {
+		delays = append(delays, d)
+		return d
+	}
+	ch, err := store.Subscribe(ctx, "s1", 0)
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool { return streamCalls.Load() >= 5 }, 5*time.Second, 10*time.Millisecond)
+	_, err = store.Append(ctx, "s1", Event{Type: TypeUserMessage})
+	require.NoError(t, err)
+	ev := recvEvent(t, ch)
+	assert.Equal(t, int64(1), ev.Sequence, "heartbeat frames must not surface as events")
+
+	cancel()
+	requireClosed(t, ch) // close(ch) happens-before the delays reads below
+	require.GreaterOrEqual(t, len(delays), 4)
+	assert.Equal(t, 250*time.Millisecond, delays[0])
+	assert.Equal(t, 500*time.Millisecond, delays[1])
+	assert.Equal(t, 250*time.Millisecond, delays[2], "heartbeat-only connection must reset the backoff to base")
+	assert.Equal(t, 500*time.Millisecond, delays[3], "failure after a heartbeat reset must grow from base, not the accumulated delay")
+}
+
 // TestScanSSEFrames pins the wire parsing rules: multi-line data: joined with
 // "\n" (one optional leading space stripped per line), id: captured per frame,
-// comment lines ignored, and fn returning false stops the scan.
+// comment lines surfaced only via onComment (liveness, never as frames), and
+// fn returning false stops the scan.
 func TestScanSSEFrames(t *testing.T) {
 	type wireFrame struct{ id, data string }
 	input := ": ping\n\n" +
@@ -419,12 +473,33 @@ func TestScanSSEFrames(t *testing.T) {
 		"id:9\ndata: solo\n\n" +
 		"data: never-delivered\n\n"
 	var frames []wireFrame
+	var comments int
 	scanSSEFrames(strings.NewReader(input), func(id, data string) bool {
 		frames = append(frames, wireFrame{id: id, data: data})
 		return len(frames) < 3
+	}, func() bool {
+		comments++
+		return true
 	})
 	require.Len(t, frames, 3)
 	assert.Equal(t, wireFrame{"7", "{\"a\":1,\n\"b\":2}"}, frames[0])
 	assert.Equal(t, wireFrame{"", "line1\n line2"}, frames[1], "exactly one leading space is stripped per data line")
 	assert.Equal(t, wireFrame{"9", "solo"}, frames[2])
+	assert.Equal(t, 1, comments, "the ': ping' line must surface as liveness, not as a frame")
+
+	// onComment returning false stops the scan before any data frame.
+	var stoppedFrames int
+	scanSSEFrames(strings.NewReader(": ping\ndata: x\n\n"), func(id, data string) bool {
+		stoppedFrames++
+		return true
+	}, func() bool { return false })
+	assert.Zero(t, stoppedFrames, "a false onComment must stop the scan")
+
+	// A nil onComment keeps the ignore-comments behavior.
+	var nilFrames int
+	scanSSEFrames(strings.NewReader(": ping\ndata: x\n\n"), func(id, data string) bool {
+		nilFrames++
+		return true
+	}, nil)
+	assert.Equal(t, 1, nilFrames)
 }

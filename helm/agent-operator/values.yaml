@@ -36,6 +36,12 @@ eventAPI:
   # Secret with key "dsn" holding the PostgreSQL DSN; mounted into event-api.
   dsnSecret: ""
   port: 8082
+  # Ingress NetworkPolicy peer: the operator deployment always passes
+  # --event-api-peer-label=app.kubernetes.io/name=<agent-operator.name helper>
+  # (the SAME helper that renders the operator pod labels, so nameOverride
+  # stays consistent), and the peer namespace defaults to POD_NAMESPACE.
+  # No value is needed here; override the flag in operator args only if the
+  # operator pod labels are customized outside this chart.
 
 toolserver:
   enabled: true

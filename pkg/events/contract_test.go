@@ -64,6 +64,15 @@ func sessionPrefix(t *testing.T) string {
 	return p
 }
 
+// TestLimitingStoreContract runs the shared contract suite through the
+// LimitingStore wrapper (redaction + size-limit offload). Contract payloads
+// are far below the limit, so nothing offloads and the inner store's
+// semantics (idempotency, duplicate-ID rejection, cloning, ordering) must
+// surface through the wrapper unchanged.
+func TestLimitingStoreContract(t *testing.T) {
+	testStoreContract(t, NewLimitingStore(NewMemoryStore(), NewFilesystemObjectStore(t.TempDir()), 1024))
+}
+
 // testStoreContract runs the shared EventStore acceptance suite against any
 // implementation. Session IDs are prefixed with a random token so the suite
 // can run repeatedly against a persistent backend (PostgreSQL) without

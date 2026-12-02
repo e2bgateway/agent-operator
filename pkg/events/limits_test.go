@@ -639,12 +639,12 @@ func TestLimitingStoreCheckpointRedaction(t *testing.T) {
 	assert.Equal(t, "ckpt_1", cp.CheckpointID)
 	assert.Equal(t, int64(3), cp.Sequence)
 
-	_, err = objects.Get(ctx, url.PathEscape("ns1/s1")+"/chk_ckpt_1")
+	_, err = objects.Get(ctx, url.PathEscape("ns1/s1")+"/chk/ckpt_1")
 	require.ErrorIs(t, err, os.ErrNotExist, "small state must not be offloaded")
 }
 
 // Regression (G3): oversized checkpoint state is offloaded to the ObjectStore
-// under "<escaped sessionID>/chk_<escaped checkpointID>" and replaced by the
+// under "<escaped sessionID>/chk/<escaped checkpointID>" and replaced by the
 // {"$ref","size"} stub; GetCheckpoint returns the stored form as-is and the
 // object round-trips with redaction applied.
 func TestLimitingStoreCheckpointOffload(t *testing.T) {
@@ -660,7 +660,7 @@ func TestLimitingStoreCheckpointOffload(t *testing.T) {
 	require.NotNil(t, cp)
 	var ref testPayloadRef
 	require.NoError(t, json.Unmarshal(cp.State, &ref), "oversized state must be the stub")
-	assert.Equal(t, url.PathEscape("ns1/s1")+"/chk_ckpt_big", ref.Ref)
+	assert.Equal(t, url.PathEscape("ns1/s1")+"/chk/ckpt_big", ref.Ref)
 	assert.LessOrEqual(t, len(cp.State), 64+64, "stored state must be the small stub")
 
 	raw, err := objects.Get(ctx, ref.Ref)
@@ -679,7 +679,7 @@ func TestLimitingStoreCheckpointOffload(t *testing.T) {
 	assert.True(t, strings.HasPrefix(cp2.CheckpointID, "ckpt_"), "ID must be generated, got %q", cp2.CheckpointID)
 	var ref2 testPayloadRef
 	require.NoError(t, json.Unmarshal(cp2.State, &ref2))
-	assert.Equal(t, url.PathEscape("ns1/s2")+"/chk_"+url.PathEscape(cp2.CheckpointID), ref2.Ref)
+	assert.Equal(t, url.PathEscape("ns1/s2")+"/chk/"+url.PathEscape(cp2.CheckpointID), ref2.Ref)
 	_, err = objects.Get(ctx, ref2.Ref)
 	require.NoError(t, err)
 
@@ -691,6 +691,63 @@ func TestLimitingStoreCheckpointOffload(t *testing.T) {
 	require.NotNil(t, cp3)
 	assert.Equal(t, "ckpt_new", cp3.CheckpointID)
 	assert.JSONEq(t, `{"cursor":10}`, string(cp3.State))
+}
+
+// Regression (final review F2): a caller-set EventID "chk_X" and a
+// CheckpointID "X" in the same session must not alias the same offload
+// object. Checkpoint keys live in a distinct "/chk/" path namespace
+// ("<escaped sessionID>/chk/<escaped checkpointID>"), never a prefix
+// concatenation that an event ID could reproduce.
+func TestLimitingStoreCheckpointKeyDoesNotAliasEventID(t *testing.T) {
+	objects := NewFilesystemObjectStore(t.TempDir())
+	s := NewLimitingStore(NewMemoryStore(), objects, 64)
+	ctx := context.Background()
+
+	big := func(marker string) json.RawMessage {
+		return json.RawMessage(`{"marker":"` + marker + `","data":"` + strings.Repeat("x", 100) + `"}`)
+	}
+
+	// Oversized event whose caller-set ID looks like the old checkpoint prefix.
+	_, err := s.Append(ctx, "ns1/s1", Event{EventID: "chk_X", Type: TypeToolCallResult, Payload: big("event")})
+	require.NoError(t, err)
+	// Oversized checkpoint whose ID would have collided under "chk_"+id.
+	require.NoError(t, s.CreateCheckpoint(ctx, "ns1/s1", Checkpoint{CheckpointID: "X", Sequence: 1, State: big("checkpoint")}))
+
+	ev, err := s.Get(ctx, "ns1/s1", "chk_X")
+	require.NoError(t, err)
+	var evRef testPayloadRef
+	require.NoError(t, json.Unmarshal(ev.Payload, &evRef))
+	assert.Equal(t, url.PathEscape("ns1/s1")+"/chk_X", evRef.Ref)
+
+	cp, err := s.GetCheckpoint(ctx, "ns1/s1")
+	require.NoError(t, err)
+	require.NotNil(t, cp)
+	var cpRef testPayloadRef
+	require.NoError(t, json.Unmarshal(cp.State, &cpRef))
+	assert.Equal(t, url.PathEscape("ns1/s1")+"/chk/X", cpRef.Ref)
+	assert.NotEqual(t, evRef.Ref, cpRef.Ref, "event and checkpoint offload keys must be distinct")
+
+	// Both objects are retrievable with their own payloads intact.
+	evRaw, err := objects.Get(ctx, evRef.Ref)
+	require.NoError(t, err)
+	assert.Contains(t, string(evRaw), `"marker":"event"`)
+	cpRaw, err := objects.Get(ctx, cpRef.Ref)
+	require.NoError(t, err)
+	assert.Contains(t, string(cpRaw), `"marker":"checkpoint"`)
+
+	// Reverse order (checkpoint first, then the aliasing event) must also keep
+	// both objects intact.
+	require.NoError(t, s.CreateCheckpoint(ctx, "ns1/s2", Checkpoint{CheckpointID: "Y", Sequence: 1, State: big("checkpoint")}))
+	_, err = s.Append(ctx, "ns1/s2", Event{EventID: "chk_Y", Type: TypeToolCallResult, Payload: big("event")})
+	require.NoError(t, err)
+	cp2, err := s.GetCheckpoint(ctx, "ns1/s2")
+	require.NoError(t, err)
+	require.NotNil(t, cp2)
+	var cp2Ref testPayloadRef
+	require.NoError(t, json.Unmarshal(cp2.State, &cp2Ref))
+	cp2Raw, err := objects.Get(ctx, cp2Ref.Ref)
+	require.NoError(t, err)
+	assert.Contains(t, string(cp2Raw), `"marker":"checkpoint"`, "later event append must not overwrite the checkpoint object")
 }
 
 // Regression (G3): non-JSON oversized state is offloaded as-is (no redaction),
