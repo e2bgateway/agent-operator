@@ -3,13 +3,16 @@
   "language": "en",
   "//": "ignorePaths excludes generated artifacts (bundle.yaml, config/crd, helm crds, Documentation/api-reference.md) to avoid dictionary bloat from CRD descriptions; patterns are **/-prefixed because cspell resolves them relative to this config file. Hidden dirs (.superpowers, .git) are not matched by the **/*.{md,yaml,yml} scan glob.",
   "ignorePaths": [
+    "**/Documentation/api-reference.md",
     "**/bin/**",
     "**/bundle.yaml",
     "**/config/crd/**",
-    "**/helm/agent-operator/crds/**",
-    "**/Documentation/api-reference.md",
     "**/cover.out",
-    "**/node_modules/**"
+    "**/helm/agent-operator/crds/**",
+    "**/node_modules/**",
+    "bin",
+    "cover.out",
+    "node_modules"
   ],
   "words": [
     "acmrt",
@@ -46,6 +49,7 @@
     "automounted",
     "backoff",
     "backoffs",
+    "bgateway",
     "checkpointed",
     "ckpt",
     "clientset",
