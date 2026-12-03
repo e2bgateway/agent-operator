@@ -40,6 +40,10 @@ type AgentTaskSpecApplyConfiguration struct {
 	Retry *RetryPolicyApplyConfiguration `json:"retry,omitempty"`
 	// callback optionally posts the result to an external URL.
 	Callback *CallbackSpecApplyConfiguration `json:"callback,omitempty"`
+	// environmentRef overrides the sandbox environment for this task.
+	EnvironmentRef *v1.LocalObjectReference `json:"environmentRef,omitempty"`
+	// execution selects the task execution mode.
+	Execution *TaskExecutionApplyConfiguration `json:"execution,omitempty"`
 }
 
 // AgentTaskSpecApplyConfiguration constructs a declarative configuration of the AgentTaskSpec type for use with
@@ -101,5 +105,21 @@ func (b *AgentTaskSpecApplyConfiguration) WithRetry(value *RetryPolicyApplyConfi
 // If called multiple times, the Callback field is set to the value of the last call.
 func (b *AgentTaskSpecApplyConfiguration) WithCallback(value *CallbackSpecApplyConfiguration) *AgentTaskSpecApplyConfiguration {
 	b.Callback = value
+	return b
+}
+
+// WithEnvironmentRef sets the EnvironmentRef field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the EnvironmentRef field is set to the value of the last call.
+func (b *AgentTaskSpecApplyConfiguration) WithEnvironmentRef(value v1.LocalObjectReference) *AgentTaskSpecApplyConfiguration {
+	b.EnvironmentRef = &value
+	return b
+}
+
+// WithExecution sets the Execution field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Execution field is set to the value of the last call.
+func (b *AgentTaskSpecApplyConfiguration) WithExecution(value *TaskExecutionApplyConfiguration) *AgentTaskSpecApplyConfiguration {
+	b.Execution = value
 	return b
 }

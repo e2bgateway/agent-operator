@@ -56,12 +56,39 @@ func SandboxCRDAvailable(mapper meta.RESTMapper) (bool, error) {
 	return false, err
 }
 
-// EnsureSandbox creates (once) the per-task Sandbox from the agent's template and
-// reports readiness + endpoint. Blueprint fields are copied from the SandboxTemplate.
+// sandboxReady reports whether the Sandbox's Ready condition is True. Shared
+// by provisioning (EnsureSandboxFromTemplate) and the dispatch reuse liveness
+// gate so both read readiness identically.
+func sandboxReady(sb *unstructured.Unstructured) bool {
+	conds, _, _ := unstructured.NestedSlice(sb.Object, "status", "conditions")
+	for _, cnd := range conds {
+		if m, ok := cnd.(map[string]any); ok && m["type"] == "Ready" && m["status"] == "True" {
+			return true
+		}
+	}
+	return false
+}
+
+// EnsureSandbox creates (once) the per-task Sandbox from the agent's template
+// and reports readiness + endpoint. Wrapper over EnsureSandboxFromTemplate
+// preserving the task-owned naming (<task>-sbx) and label-free metadata.
 func EnsureSandbox(ctx context.Context, c client.Client, mapper meta.RESTMapper, t *agentv1alpha1.AgentTask, a *agentv1alpha1.ManagedAgent) (string, bool, error) {
 	if a.Spec.Sandbox == nil {
 		return "", true, nil
 	}
+	return EnsureSandboxFromTemplate(ctx, c, mapper, t, t.Name+"-sbx", t.Namespace, a.Spec.Sandbox.TemplateRef.Name, nil)
+}
+
+// EnsureSandboxFromTemplate creates (once) the Sandbox name/ns from the
+// SandboxTemplate templateName, controller-owned by owner, and reports
+// readiness + endpoint. Blueprint fields are copied from the SandboxTemplate.
+// extraLabels are set on the created Sandbox's metadata AND merged into
+// spec.podTemplate.metadata.labels (e.g. the environment/session labels
+// NetworkPolicy selectors match): upstream agent-sandbox builds Pod labels
+// exclusively from the podTemplate, so CR-metadata labels alone never reach
+// the Pods. Existing podTemplate labels are never overwritten. nil adds no
+// labels key and leaves the copied podTemplate untouched (legacy shape).
+func EnsureSandboxFromTemplate(ctx context.Context, c client.Client, mapper meta.RESTMapper, owner client.Object, name, ns, templateName string, extraLabels map[string]string) (endpoint string, ready bool, err error) {
 	available, err := SandboxCRDAvailable(mapper)
 	if err != nil {
 		// Transient discovery error: non-sentinel so the controller
@@ -71,14 +98,13 @@ func EnsureSandbox(ctx context.Context, c client.Client, mapper meta.RESTMapper,
 	if !available {
 		return "", false, ErrSandboxCRDNotInstalled
 	}
-	name := t.Name + "-sbx"
 	sb := &unstructured.Unstructured{}
 	sb.SetGroupVersionKind(SandboxGVK)
-	err = c.Get(ctx, types.NamespacedName{Name: name, Namespace: t.Namespace}, sb)
+	err = c.Get(ctx, types.NamespacedName{Name: name, Namespace: ns}, sb)
 	if apierrors.IsNotFound(err) {
 		tmpl := &unstructured.Unstructured{}
 		tmpl.SetGroupVersionKind(SandboxTemplateGVK)
-		if err := c.Get(ctx, types.NamespacedName{Name: a.Spec.Sandbox.TemplateRef.Name, Namespace: t.Namespace}, tmpl); err != nil {
+		if err := c.Get(ctx, types.NamespacedName{Name: templateName, Namespace: ns}, tmpl); err != nil {
 			return "", false, err
 		}
 		spec, found, err := unstructured.NestedMap(tmpl.Object, "spec")
@@ -94,16 +120,49 @@ func EnsureSandbox(ctx context.Context, c client.Client, mapper meta.RESTMapper,
 		delete(spec, "networkPolicyManagement")
 		delete(spec, "envVarsInjectionPolicy")
 		delete(spec, "volumeClaimTemplatesPolicy")
+		metadata := map[string]any{
+			"name":      name,
+			"namespace": ns,
+		}
+		if extraLabels != nil {
+			labels := make(map[string]any, len(extraLabels))
+			for k, v := range extraLabels {
+				labels[k] = v
+			}
+			metadata["labels"] = labels
+			// Pod labels come exclusively from spec.podTemplate.metadata.labels
+			// upstream; merge extraLabels there too so NetworkPolicy podSelectors
+			// actually match the sandbox Pods. NestedMap returns deep copies, so
+			// each level is written back into spec.
+			podTemplate, _, _ := unstructured.NestedMap(spec, "podTemplate")
+			if podTemplate == nil {
+				podTemplate = map[string]any{}
+			}
+			ptMeta, _, _ := unstructured.NestedMap(podTemplate, "metadata")
+			if ptMeta == nil {
+				ptMeta = map[string]any{}
+			}
+			existing, _, _ := unstructured.NestedStringMap(ptMeta, "labels")
+			merged := make(map[string]any, len(existing)+len(extraLabels))
+			for k, v := range existing {
+				merged[k] = v
+			}
+			for k, v := range extraLabels {
+				if _, ok := merged[k]; !ok {
+					merged[k] = v // template labels win over extraLabels
+				}
+			}
+			ptMeta["labels"] = merged
+			podTemplate["metadata"] = ptMeta
+			spec["podTemplate"] = podTemplate
+		}
 		sb = &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": SandboxGVK.GroupVersion().String(),
 			"kind":       "Sandbox",
-			"metadata": map[string]any{
-				"name":      name,
-				"namespace": t.Namespace,
-			},
-			"spec": spec,
+			"metadata":   metadata,
+			"spec":       spec,
 		}}
-		if err := controllerutil.SetControllerReference(t, sb, c.Scheme()); err != nil {
+		if err := controllerutil.SetControllerReference(owner, sb, c.Scheme()); err != nil {
 			return "", false, err
 		}
 		if err := c.Create(ctx, sb); err != nil {
@@ -119,15 +178,7 @@ func EnsureSandbox(ctx context.Context, c client.Client, mapper meta.RESTMapper,
 	if err != nil {
 		return "", false, err
 	}
-	conds, _, _ := unstructured.NestedSlice(sb.Object, "status", "conditions")
-	ready := false
-	for _, cnd := range conds {
-		m, ok := cnd.(map[string]any)
-		if ok && m["type"] == "Ready" && m["status"] == "True" {
-			ready = true
-		}
-	}
-	if !ready {
+	if !sandboxReady(sb) {
 		return "", false, nil
 	}
 	ips, _, _ := unstructured.NestedStringSlice(sb.Object, "status", "podIPs")

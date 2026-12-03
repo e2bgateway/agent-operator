@@ -1,0 +1,413 @@
+# Claude Managed Agents Compatibility Spec — project-adapted
+
+This is the agent-operator compatibility specification for the Claude Managed
+Agents capability model, **adapted to what this project actually implements**
+on `agent.managed.io/v1alpha1`. It replaces the original aspirational spec
+and the Chinese gap-analysis/followups docs. Normative behavior descriptions
+cite the implementing source; anything not yet built is marked *reserved* or
+*future* and tracked in [unimplemented-features.md](unimplemented-features.md).
+Implementation detail lives in [architecture.md](architecture.md).
+
+## 1. Target capability model
+
+The Managed Agents model decomposes a managed agent platform into nine
+capabilities. This project maps them onto eight CRDs plus a data-plane
+service:
+
+| Capability | Meaning | Project carrier |
+| --- | --- | --- |
+| Agent | declarative agent definition: runtime, model, tools, defaults | `ManagedAgent` |
+| Harness | platform-managed agent loop (turns, context, recovery, streaming) | `ManagedAgent.spec.harness` (reserved, Phase 3); independent AgentHarness CRD future |
+| Environment | reusable execution boundary: sandbox blueprint, network, credentials, lifecycle | `AgentEnvironment` |
+| Session | long-lived, event-driven conversation/work context with declarative lifecycle | `AgentSession` (dual-track: legacy + event-mode) |
+| Events | durable, replayable transcript; append-only log + checkpoints + live stream | `pkg/events` + operator-managed `agent-event-api` (data plane) |
+| Tools | registered capabilities with policy gates | `AgentTool` + `agent-toolserver` |
+| Sandbox | isolated execution unit per task/session | upstream SIG Apps agent-sandbox (`Sandbox`/`SandboxTemplate`), provisioned by the operator |
+| Policy | governance constraints over selected agents | `AgentPolicy` |
+| Quota | namespace consumption budgets + admission | `AgentQuota` |
+| Runtime | pluggable agent implementation protocols | legacy-http today; `AgentRuntime` CRD + adapters future (Phase 2.5) |
+
+Design stance: the operator is a Kubernetes control plane, not an agent
+runtime. It renders desired state and drives contracts; agent code runs in
+user images (legacy-http) or, in future, a platform harness. Transcripts
+never live in CRD status — only pointers and summaries.
+
+## 2. Resource map (implemented vs reserved vs future)
+
+### ManagedAgent
+
+Implemented: image (required), replicas, model (endpoint/name/apiKeySecretRef),
+systemPrompt, tools (toolRef + required marker), sandbox.templateRef,
+policyRef, storage (session PVC), resources, revisionHistoryLimit;
+environmentRef (default environment for sessions); sessionDefaults
+(idleTimeoutSeconds consumed by session idle resolution); status
+phase/readyReplicas/currentRevision/conditions.
+
+Reserved: harness (inline platform-harness config), harness.ref, runtimeRef,
+systemPromptRef, quotaRef (admission reads the namespace `default` quota),
+model.provider/parameters, status.harness/environment/endpoints, conditions
+HarnessReady/EnvironmentReady/ToolsReady/PolicyAccepted.
+
+Future: harness-only agents without `spec.image` (Phase 3); AgentHarness CRD.
+
+### AgentEnvironment
+
+Implemented: sandbox.templateRef gate (CRD probe + existence), network
+boundary (allowedCIDRs → `<env>-egress` NetworkPolicy selecting
+`agent.managed.io/environment`-labeled sandbox Pods; policyRef existence
+gate), lifecycle (idleTimeoutSeconds as the session idle fallback,
+maxLifetimeSeconds → session expiry snapshot, cleanupPolicy delete|retain via
+the session cleanup finalizer), Ready/Degraded phases with 30s revalidation.
+
+Reserved: mode (self-hosted|platform — no behavioral difference),
+sandbox.provisioner/perSession/reuseWithinSession, resources,
+filesystem.workspace (PVC provisioning), credentials (projection),
+network.allowedDomains (egress gateway).
+
+### AgentSession
+
+Implemented: dual-track lifecycle (§4 below), desiredState
+Running/Paused/Cancelled, environmentRef, execution (presence opts into
+event-mode), sandbox status, event pointers, token usage aggregation,
+expiryTime snapshot, EventStoreReady condition, cleanup finalizer.
+
+Reserved: runtimeRef, input.initialMessage (recorded, not enqueued),
+execution sub-fields (mode sync/asynchronous, streamProtocol, interruptible,
+resumable, autoStart), retention, callback, status.lastCheckpointID, phases
+Completed (harness-driven) and Pausing (counted by quota, never published).
+
+Legacy contract (unchanged): sessions without environmentRef/execution keep
+Active/Idle + ContextPath/BoundPod/LastActiveTime PVC continuity.
+
+### AgentTask
+
+Implemented: legacy dispatch (opaque input, retry, timeout, callback,
+finalizer cancel, usage), sessionRef continuity, environmentRef sandbox
+override, execution modes legacy/append-to-session/create-session +
+interrupt (§7 below).
+
+Reserved: priority (no scheduling yet).
+
+### AgentTool
+
+Implemented: type mcp/http/shell/builtin, backend specs, inputSchema,
+authSecretRef, enabled (hot-reload withdrawal), approvalPolicy
+(always-allow; require-approval currently refuses with 403 — no approval
+workflow), builtin policy rendering to the toolserver.
+
+Reserved: version, capability (scopes/network/credentials), execution
+limits, audit. Future: mcpServerRef / MCP tunnel (Phase 4).
+
+### AgentRevision
+
+Implemented as-is: the snapshot is the whole ManagedAgentSpec JSON, so every
+additive field is covered automatically; fnv64a hash dedup against any
+retained revision; rollback annotation; pruning to revisionHistoryLimit.
+Pinned by snapshot-completeness regression tests.
+
+### AgentPolicy
+
+Implemented: selector, allowedTools whitelist, deniedTools blacklist
+(enforced in config rendering), CIDR egress → NetworkPolicies,
+resourceCaps overlay, outputFilter passthrough.
+
+Reserved: allowedEgressDomains, session/harness/credentials/approvals
+blocks. Deviation from the original spec YAML (additive principle wins):
+`spec.egress` stays `[]EgressRule` (CIDR); the domain whitelist is the new
+`allowedEgressDomains` field, not `egress.allowedDomains`.
+
+### AgentQuota
+
+Implemented: hard/used counters agents, concurrentTasks, tokensPerDay
+(rolling 24h), gpu, sessions, concurrentSessions; admission gates for agent
+creation, task dispatch, and session admission (gate-once, §4).
+
+Reserved: harnessPods (Phase 3), sandboxes (Phase 4), toolCallsPerHour,
+eventsPerSession, storageBytes, estimatedCostPerDay.
+
+### Not yet CRDs
+
+AgentRuntime (Phase 2.5), AgentHarness (post-Phase 3). The Event API is a
+service, not a CRD — deliberately, to keep the data plane stateless.
+
+## 3. Runtime selection principles
+
+The selection semantics are carried by additive fields; only one path is
+implemented today:
+
+1. **`runtimeRef` set** → resolve an AgentRuntime describing the
+   implementation protocol (A2A / AgentScope / custom / legacy-http).
+   *Reserved — Phase 2.5; the field validates but nothing resolves it.*
+2. **`harness` set (inline)** → platform-harness mode: the platform runs the
+   agent loop against the model API, consuming/producing session events.
+   *Reserved — Phase 3; `harness.ref` points at a future AgentHarness CRD.*
+3. **image only (today's behavior)** → legacy-http: the user image implements
+   the five-endpoint runtime contract (port 8080, config
+   `/etc/agent/config.yaml`, sessions `/data/sessions`):
+   `GET /healthz`, `POST /tasks` (idempotent), `GET /tasks/{id}`,
+   `GET /tasks` (in-flight), `DELETE /tasks/{id}`.
+   `pkg/runtime/client.go` is the operator client; `pkg/mockruntime` the
+   reference implementation.
+
+`spec.image` remains required in all phases implemented so far; the
+harness-only shape (no runtime image) is a Phase 3 additive change.
+
+## 4. Session state machine (as implemented)
+
+Source: `pkg/task/session_lifecycle.go`, `session_controller.go`,
+`session_cleanup.go`. Event-mode is opted into by `environmentRef` or
+`execution` (`IsEventMode()`); `spec.desiredState` (Running default / Paused /
+Cancelled) is the declarative control.
+
+```
+  create ─► Pending ─► Starting ─► Running
+                          │          │
+                          │          ├─ desiredState=Paused ─► Paused
+                          │          │                           │
+                          │          └─ idle timeout ────────────┤
+                          │                                      │
+                          │        desiredState=Running          │
+                          │   Running ◄── Resuming ◄─────────────┘
+                          ▼
+                        Failed (recoverable, 30s retry)
+
+  terminal: Cancelled (desiredState=Cancelled, bypasses all gates)
+            Expired (status.expiryTime passed)
+            Completed (reserved — harness-driven, Phase 3)
+```
+
+Binding rules (each pinned by envtest):
+
+- **Resolution order**: agent (sessionDefaults) then environment
+  (`session.environmentRef` > `agent.environmentRef`). No environment at all
+  → Pending (NoEnvironment). Missing agent/env or a non-Ready env keeps an
+  **admitted** session's phase (Starting/Running/Paused/Resuming/Failed) with
+  a condition + requeue; only ""/Pending demote. Env lost AND sandbox lost →
+  recoverable Failed.
+- **Quota gate-once**: `CheckSessionAdmission` runs only in ""/Pending; once
+  Starting, admission is kept even if the namespace later goes over quota
+  (re-gating would let competing sessions demote each other forever). The
+  check adds one concurrent slot for the not-yet-counted caller;
+  `hard.sessions` compares `used > hard` (the caller object already exists).
+- **Cancel is terminal and never starved** — it runs before any resolution
+  or quota. **Pause keeps the sandbox** and is reachable regardless of env
+  readiness.
+- **Idle wake**: idle auto-pause resolves session spec > agent
+  sessionDefaults > env lifecycle and applies on every Running path. An
+  idle-paused session (Paused, desiredState still Running) wakes on task
+  dispatch (the task controller refreshes lastActiveTime); leaving Paused —
+  wake or explicit resume — resets lastActiveTime so a stale timestamp
+  cannot immediately re-pause. Resuming is persisted but emits no event; the
+  following Running publish emits `session.resumed`.
+- **Expiry snapshot**: `status.expiryTime` = creationTimestamp +
+  env lifecycle.maxLifetimeSeconds, refreshed from a live env BEFORE the
+  Expired check (extensions honored); the snapshot survives env deletion.
+  Expiry wins over pause and reference loss.
+- **Sandbox**: `<session>-sbx` provisioned via `EnsureSandboxFromTemplate`
+  with environment + session labels merged into CR metadata AND podTemplate
+  (upstream builds Pod labels from the podTemplate only). Starting until
+  Ready; configuration failures are recoverable Failed, not terminal.
+- **Cleanup finalizer** (`agent.managed.io/session-cleanup`): env
+  `cleanupPolicy: delete` (default) removes the sandbox; `retain` strips
+  ownerReferences so it outlives the session. Absent Sandbox CRDs release the
+  finalizer; transient read errors keep it (never delete a possibly
+  retain-protected sandbox on a guess).
+- **Event integration**: lifecycle events are appended BEFORE the status
+  write on every phase change (§5); append failure → EventStoreReady=False +
+  recoverable Failed (30s retry), with a terminal exemption for
+  Cancelled/Expired (published best-effort, retried after store recovery).
+  Status pointers only advance.
+- **Watches**: ManagedAgent/AgentEnvironment changes map to referencing
+  event-mode sessions, so reference loss is observed immediately.
+
+Legacy track (unchanged): Active on task activity, Idle after
+`spec.idleTimeoutSeconds`, ContextPath `/data/sessions/<name>`, BoundPod soft
+affinity; any Pod can resume from the shared PVC.
+
+## 5. Event store design (as implemented)
+
+Source: `pkg/events` (model `event.go`, contract `store.go`, adapters
+`memory.go`/`postgres.go`, hardening `limits.go`/`redaction.go`/
+`objectstore.go`, client `httpstore.go`, handler `api.go`).
+
+- **Model**: Event{eventId, sessionId, sequence, type, timestamp,
+  producer, correlationId, idempotencyKey, payload, visibility(user|internal),
+  redaction.applied}; Checkpoint{checkpointId, sessionId, sequence, state,
+  createdAt}. Type constants (the minimal lifecycle/message/tool/sandbox/
+  harness set, plus session.expired) cover
+  session/user/assistant/tool/sandbox/harness events; assistant/tool/harness
+  production is Phase 3.
+- **Contract**: seven methods — Append, AppendIfAbsent, Read, Get,
+  CreateCheckpoint, GetCheckpoint, Subscribe. Sequences monotonic per session
+  from 1; a non-empty idempotencyKey makes Append idempotent too (hit →
+  existing EventID); caller-set EventID reuse → ErrDuplicateEventID; Read
+  defaults 100 / caps 1000; Get → ErrEventNotFound; checkpoints latest-wins,
+  absent → (nil,nil); Subscribe buffered 64, replay-then-live, skip-on-full
+  (backfill via Read/afterSequence), closed on ctx.Done. One shared contract
+  suite exercises every adapter.
+- **Backends**: memory (in-process, O(1) indexed, dev/e2e, volatile) and
+  postgres (lib/pq; advisory-locked sequence assignment, ON CONFLICT
+  idempotency, unique event_id index, 40001 retry ≤3; LISTEN/NOTIFY wake +
+  500ms fallback poll + drain-until-short-page; 1ms batch delivery grace then
+  skip-on-full; pool 10/5/5m; server-side statement_timeout 30s unless
+  caller-set; TIMESTAMPTZ microsecond precision). Factory: `NewStore(backend,
+  dsn)`, unknown backend rejected, postgres requires a DSN.
+- **Idempotency keys in use**: session lifecycle `<UID>:<phase>:<seq>`;
+  append-to-session `task:<UID>`; interrupt `interrupt:<UID>`. Retried
+  reconciles dedupe in the store.
+- **Redaction + offload** (LimitingStore, wraps either backend): sensitive
+  keys (api_key/token/secret/password/authorization, case-insensitive),
+  Bearer tokens and `sk-` style keys → `[REDACTED]` before storage; payloads
+  over 32 KiB (default) offloaded to an ObjectStore under
+  `<escaped session>/<escaped eventID>` (checkpoints: `<session>/chk/<id>`)
+  and stored as `{"$ref","size"}` stubs; idempotency-hit orphans cleaned;
+  filesystem adapter writes atomically (temp+rename) and validates keys
+  against traversal. Checkpoint State takes the same path.
+- **Stream keys**: `<k8s-namespace>/<sessionID>` where sessionID is
+  `sess_<UID>` (assigned on first publish). Controllers compose the
+  namespace (`sessionStreamKey`); HTTPStore splits on the first `/` into
+  `?namespace=` so streams never collapse across namespaces.
+- **SSE resume**: backlog drained via paged Read, then live Subscribe;
+  server-side gap self-heal backfills skipped sequences; frames carry
+  `id: <sequence>`; 15s `: ping` heartbeats; clients resume with
+  afterSequence. HTTPStore reconnects with 250ms→5s exponential half-jitter
+  backoff, reset by any frame (including heartbeats); unary calls bounded at
+  15s so a hung data plane cannot stall reconciliation.
+
+## 6. Event API surface (as implemented)
+
+Source: `pkg/events/api.go`; OpenAPI 3.0: `api/openapi/managed-agents.yaml`.
+Served by `cmd/event-api` (flags: --bind-address :8082, --store-backend,
+--store-dsn/--store-dsn-file, --objects-dir, --max-payload-bytes).
+
+```
+POST /v1/sessions/{session}/events            → 201 {eventId, sequence}
+GET  /v1/sessions/{session}/events            ?afterSequence=&limit= → {events}
+GET  /v1/sessions/{session}/events/{eventId}  → Event | 404
+GET  /v1/sessions/{session}/stream            ?afterSequence= → SSE
+POST /v1/sessions/{session}/checkpoint        → 201 stored checkpoint
+GET  /v1/sessions/{session}/checkpoint        → Checkpoint | 404
+GET  /healthz
+```
+
+- `?namespace=` (default `default`) + session path segment compose the stream
+  key. Namespace: strict DNS-1123 label; session: relaxed (≤253 bytes, no
+  traversal elements/control chars; `sess_<UID>` underscores and escaped
+  legacy names work).
+- Append body: {type, payload?, idempotencyKey?, producer?, correlationId?,
+  visibility?, eventId?}; server assigns sequence/timestamp; idempotent retry
+  returns the original event; eventId reuse → 409; bodies capped 8 MiB (413);
+  negative query values → 400; types extensible (non-empty, no whitespace).
+- Stateless: no Kubernetes API access, no session-existence checks — unknown
+  sessions create streams on demand.
+- No authentication until Phase 4; the ingress NetworkPolicy is the boundary.
+
+The broader platform REST API of the original Managed Agents spec (/v1/sessions CRUD as a
+Kubernetes-fronting platform API) is NOT implemented; the Kubernetes API
+remains the session control plane, and this Event API is the only HTTP
+surface beyond the runtime/tool contracts.
+
+## 7. Task execution modes (as implemented)
+
+Source: `pkg/task/session_mode.go`, `controller.go`; CEL on AgentTaskSpec.
+
+| Mode | Behavior | CEL rule |
+| --- | --- | --- |
+| `legacy` (default) | runtime dispatch: gates → sandbox → POST /tasks → poll → callback/finalizer | — |
+| `append-to-session` | append `user.message` (payload = opaque input, correlationId = task name) to the session stream; Succeeded once durably stored; output {eventId, sequence, sessionRef} | requires sessionRef |
+| `create-session` | provision `<task>-sess` (no ownerRef; task label + agentRef validated on reuse; >63-char names truncated + fnv hash; env from task > agent default; initialMessage from input.message), then append as above; output adds sessionName | must NOT set sessionRef |
+| `interrupt: true` | append `session.interrupted` + set desiredState=Paused (conflict-retried); output {interrupted: true}; Running/Paused gate (Paused → no-op success); legacy session refused ("session is not event-mode") | requires sessionRef and non-legacy mode |
+
+Session-mode activation requires a configured event store AND a non-legacy
+mode; with `--event-api-disabled` the task falls back to legacy dispatch.
+Session gate (Running or idle-wake), sessionID assignment, and quota
+admission apply exactly as to dispatch. No runtime submit and no per-task
+sandbox happen on the session-mode path. Interrupt semantics are limited to
+the declarative pause + event — there is no harness mid-run cancellation
+until Phase 3.
+
+## 8. Control/data plane split
+
+Decision (2026-12-02, Phase 2): the operator is the control plane; the Event
+API is a separate stateless data-plane process with its own image
+(`Dockerfile.eventapi`), rendered and owned by the operator:
+
+- `pkg/eventapi` leader-elected SSA Runnable renders the singleton
+  `agent-event-api` Deployment (replicas=1) + Service + ingress NetworkPolicy
+  in `--event-api-namespace` (default POD_NAMESPACE, fallback agent-system),
+  re-applied every 5 minutes for drift correction. No ownerRef
+  (cross-namespace); ownership = `app.kubernetes.io/name` label + SSA field
+  manager. Hardened pod: non-root 65532, read-only rootfs, dropped caps,
+  probes, no SA token.
+- Controllers use `events.HTTPStore` against
+  `http://agent-event-api.<ns>.svc:<port>`; tests inject a memory store.
+  `--event-api-disabled` → Events=nil everywhere, no data plane (legacy).
+- Ingress boundary: `agent-event-api-ingress` NP admits only pods with the
+  configured operator label (`--event-api-peer-label`, helm wires the name
+  helper so nameOverride stays consistent) in the operator's own namespace
+  (which may differ from the event-api namespace), on the listen port only.
+  kindnetd does not enforce NPs; port-forward bypasses via the kubelet.
+- Helm values `eventAPI.enabled/image/backend/dsnSecret/port` map 1:1 to
+  operator flags; the chart renders no data-plane objects itself.
+- Durability: memory backend + emptyDir offload = single-node, volatile;
+  postgres backend = durable events (offload still single-node until an
+  S3-compatible adapter lands).
+
+## 9. Compatibility guarantees (red lines)
+
+1. **Additive v1alpha1 only** — new optional fields / new CRDs; no removals,
+   no semantic changes. Reserved fields must not alter legacy behavior.
+2. **Legacy AgentSession semantics** — no new fields → Active/Idle +
+   ContextPath/BoundPod/LastActiveTime path unchanged.
+3. **Legacy AgentTask contract** — POST /tasks → poll → callback/finalizer/
+   retry/timeout unchanged; `spec.input` stays opaque RawExtension.
+4. **`ManagedAgent.spec.image` stays required** until Phase 3.
+5. **`AgentPolicy.spec.egress` stays `[]EgressRule`** (CIDR); domains via the
+   additive `allowedEgressDomains` field.
+6. **KAL conventions** — durations `*Seconds int64` (no metav1.Duration/"2h"
+   strings), temperature/cost decimal strings (no floats), no maps,
+   commentstart, jsontags, optionalorrequired, statusoptional; documented
+   nobools/nophase exemptions.
+7. **High-frequency events never in CRD status** — pointers/summaries only.
+8. **Revision snapshot completeness** — whole-spec JSON hashing covers every
+   additive field; pinned by tests (including legacy raw-JSON key absence).
+
+## 10. Completed phases (history)
+
+Condensed from the former `docs/managed-agents-gap-analysis.md` (baseline
+`9a02f48`, 7 CRDs, legacy-only sessions/tasks):
+
+- **Phase 0 (API + compatibility layer)** — ManagedAgent
+  harness/environment/sessionDefaults/model extensions; AgentSession
+  event-mode spec/status + IsEventMode; AgentTask execution modes + CEL;
+  AgentTool capability/execution/audit; AgentPolicy deniedTools (enforced) +
+  recorded blocks; AgentQuota session counters; apiscompat envtest schema
+  suites; revision snapshot completeness pinned.
+- **Phase 1 (AgentEnvironment + session state machine)** — AgentEnvironment
+  CRD + controller (template/network gates, egress NP); generalized
+  `EnsureSandboxFromTemplate`; event-mode session lifecycle (sandbox gate,
+  pause/resume/cancel, cleanup finalizer); task dispatch session gate +
+  session sandbox reuse + environmentRef override.
+- **Phase 1/2 review minors** — all completed; evidence summarized in
+  [unimplemented-features.md §4](unimplemented-features.md).
+- **Phase 2 (Event Store + Event API)** — pkg/events
+  (model, contract, memory+postgres, idempotency, replay, SSE, redaction,
+  offload); Event API data plane + operator rendering + HTTPStore; session
+  lifecycle events + pointers + EventStoreReady recovery; task session modes;
+  kind e2e event-mode scenarios + OpenAPI 3.0.
+
+## 11. Phased roadmap (forward)
+
+Detailed scope, reserved-field inventory and declared limitations:
+[unimplemented-features.md](unimplemented-features.md).
+
+- **Phase 2.5** — AgentRuntime CRD + A2A/AgentScope/custom adapters + SDK +
+  mock servers (`runtimeRef` becomes resolvable).
+- **Phase 3** — platform-harness (inline `spec.harness`), Anthropic model
+  adapter, assistant/tool event production, checkpoint-driven wake/recovery,
+  `Completed` phase, session input/retention/callback behavior.
+- **Phase 4** — capability tokens + Event API authentication, credential
+  projection enforcement, MCP tunnel, tool audit/approval state machine,
+  domain egress enforcement, sandboxes quota.
+- **Phase 5** — scheduling (priority), business metrics/OTel, cost
+  aggregation.

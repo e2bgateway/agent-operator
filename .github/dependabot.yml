@@ -39,6 +39,15 @@ updates:
           - "k8s.io/client-go"
           - "k8s.io/code-generator"
 
+  - package-ecosystem: gomod
+    directory: /scripts
+    schedule:
+      interval: daily
+    groups:
+      k8s-libs:
+        patterns:
+          - "k8s.io/code-generator"
+
   - package-ecosystem: github-actions
     directory: /
     schedule:

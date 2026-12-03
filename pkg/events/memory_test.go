@@ -1,0 +1,108 @@
+// Copyright e2bgateway
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package events
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// TestMemoryStoreContract runs the shared EventStore acceptance suite
+// (contract_test.go) against the memory adapter. The same suite runs against
+// PostgreSQL when EVENTS_POSTGRES_DSN is set (postgres_test.go).
+func TestMemoryStoreContract(t *testing.T) {
+	testStoreContract(t, NewMemoryStore())
+}
+
+// TestMemoryStoreReadSequenceBoundaries: Read slices the dense sequence
+// directly, so boundary inputs (after == len, after > len, negative after,
+// oversized limit, unknown session) must stay correct.
+func TestMemoryStoreReadSequenceBoundaries(t *testing.T) {
+	s := NewMemoryStore()
+	ctx := context.Background()
+	for range 5 {
+		_, err := s.Append(ctx, "s1", Event{Type: TypeUserMessage})
+		require.NoError(t, err)
+	}
+
+	for _, tc := range []struct {
+		Scenario string
+		Session  string
+		After    int64
+		Limit    int
+		WantSeqs []int64 // expected sequences in order; empty means no events.
+	}{
+		{Scenario: "after equals last sequence", Session: "s1", After: 5, WantSeqs: nil},
+		{Scenario: "after past last sequence", Session: "s1", After: 6, WantSeqs: nil},
+		{Scenario: "after far past last sequence", Session: "s1", After: 1 << 40, WantSeqs: nil},
+		{Scenario: "negative after behaves like zero", Session: "s1", After: -3, WantSeqs: []int64{1, 2, 3, 4, 5}},
+		{Scenario: "after with limit slices the window", Session: "s1", After: 2, Limit: 2, WantSeqs: []int64{3, 4}},
+		{Scenario: "limit must not read past the stored events", Session: "s1", After: 3, Limit: 10000, WantSeqs: []int64{4, 5}},
+		{Scenario: "unknown session reads empty", Session: "unknown", After: 0, WantSeqs: nil},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			got, err := s.Read(ctx, tc.Session, tc.After, tc.Limit)
+			require.NoError(t, err)
+			require.Len(t, got, len(tc.WantSeqs))
+			for i, ev := range got {
+				assert.Equal(t, tc.WantSeqs[i], ev.Sequence)
+			}
+		})
+	}
+}
+
+// Kept scenario test (multi-step index + clone regression): Get resolves
+// through the eventID index maintained on append; results stay correct and
+// cloned with many events stored, and IDs must not leak across sessions. The
+// 50-event setup and the mutate-then-reread clone check are sequential steps.
+func TestMemoryStoreGetByIDIndex(t *testing.T) {
+	s := NewMemoryStore()
+	ctx := context.Background()
+	ids := make([]string, 0, 50)
+	for i := range 50 {
+		id, err := s.Append(ctx, "s1", Event{
+			Type:    TypeUserMessage,
+			Payload: json.RawMessage(fmt.Sprintf(`{"i":%d}`, i)),
+		})
+		require.NoError(t, err)
+		ids = append(ids, id)
+	}
+
+	for i, id := range ids {
+		got, err := s.Get(ctx, "s1", id)
+		require.NoError(t, err)
+		assert.Equal(t, id, got.EventID)
+		assert.Equal(t, int64(i+1), got.Sequence)
+		assert.JSONEq(t, fmt.Sprintf(`{"i":%d}`, i), string(got.Payload))
+	}
+
+	_, err := s.Get(ctx, "s1", "evt_missing")
+	require.ErrorIs(t, err, ErrEventNotFound)
+	_, err = s.Get(ctx, "s2", ids[0])
+	require.ErrorIs(t, err, ErrEventNotFound, "IDs must not leak across sessions")
+
+	// Clone-on-read still holds through the indexed path.
+	got, err := s.Get(ctx, "s1", ids[0])
+	require.NoError(t, err)
+	got.Payload[0] = 'X'
+	got, err = s.Get(ctx, "s1", ids[0])
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"i":0}`, string(got.Payload))
+}

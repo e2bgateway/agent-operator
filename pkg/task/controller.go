@@ -24,14 +24,18 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	"github.com/e2bgateway/agent-operator/pkg/agent"
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
+	"github.com/e2bgateway/agent-operator/pkg/environment"
+	"github.com/e2bgateway/agent-operator/pkg/events"
 	"github.com/e2bgateway/agent-operator/pkg/governance"
 	pkgruntime "github.com/e2bgateway/agent-operator/pkg/runtime"
 )
@@ -44,7 +48,7 @@ const (
 	defaultBackoff  = int64(10)
 
 	// taskCleanupFinalizer holds a deleted AgentTask long enough to cancel
-	// its runtime task (spec §8.4).
+	// its runtime task.
 	taskCleanupFinalizer = "agent.managed.io/task-cleanup"
 
 	// sandboxWaitAnnotation records (RFC3339Nano) when the current attempt
@@ -60,6 +64,10 @@ type AgentTaskReconciler struct {
 	// RESTMapper probes agent-sandbox CRD presence; nil disables sandbox
 	// provisioning (tests that do not exercise sandboxes).
 	RESTMapper meta.RESTMapper
+	// Events is the session event store (production: events.HTTPStore against
+	// the operator-managed event-api data plane; tests: memory store). nil
+	// skips all event paths, preserving legacy behavior.
+	Events events.EventStore
 }
 
 // +kubebuilder:rbac:groups=agent.managed.io,resources=agenttasks,verbs=get;list;watch;create;update;patch;delete
@@ -131,6 +139,11 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		sess = &s
 	}
 
+	// Session-mode tasks execute through the event store instead of
+	// the runtime; with no store configured they fall back to legacy dispatch.
+	if r.sessionModeEnabled(&t) {
+		return r.reconcileSessionMode(ctx, &t, &a, sess)
+	}
 	return r.dispatch(ctx, &t, &a, sess)
 }
 
@@ -163,8 +176,8 @@ func (r *AgentTaskReconciler) reconcileRunning(ctx context.Context, t *agentv1al
 	return r.poll(ctx, t, sess)
 }
 
-// finalize best-effort cancels the runtime task before releasing the object
-// (spec §8.4): deleting an AgentTask must not leave the runtime running it.
+// finalize best-effort cancels the runtime task before releasing the object:
+// deleting an AgentTask must not leave the runtime running it.
 func (r *AgentTaskReconciler) finalize(ctx context.Context, t *agentv1alpha1.AgentTask) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(t, taskCleanupFinalizer) {
 		return ctrl.Result{}, nil
@@ -195,6 +208,19 @@ func (r *AgentTaskReconciler) conditionRequeue(ctx context.Context, t *agentv1al
 }
 
 func (r *AgentTaskReconciler) dispatch(ctx context.Context, t *agentv1alpha1.AgentTask, a *agentv1alpha1.ManagedAgent, sess *agentv1alpha1.AgentSession) (ctrl.Result, error) {
+	// Session gate: an event-mode session must be Running before work is
+	// dispatched into it (Paused/Starting/terminal sessions block).
+	// Exception (wake-on-task): an idle-paused session — phase Paused while
+	// desiredState is still Running — accepts dispatch; the binding write
+	// below refreshes LastActiveTime and the session controller resumes it.
+	// An explicit pause (desiredState=Paused) still blocks.
+	// Legacy sessions keep their Active/Idle semantics and are not gated.
+	if sessionBlocksDispatch(sess) {
+		return r.conditionRequeue(ctx, t, agentv1alpha1.ConditionSessionNotRunning,
+			"session phase is "+sess.Status.Phase, notReadyRequeue)
+	}
+	meta.RemoveStatusCondition(&t.Status.Conditions, agentv1alpha1.ConditionSessionNotRunning)
+
 	// Admission gate: a denied task stays Pending with QuotaExceeded and is
 	// retried on the not-ready cadence until budget frees up.
 	if allowed, reason, err := governance.CheckQuota(ctx, r.Client, t.Namespace, 0, 1); err != nil {
@@ -204,44 +230,102 @@ func (r *AgentTaskReconciler) dispatch(ctx context.Context, t *agentv1alpha1.Age
 	}
 	meta.RemoveStatusCondition(&t.Status.Conditions, agentv1alpha1.ConditionQuotaExceeded)
 
-	// Sandbox gate: provision the per-task Sandbox before selecting a runtime
-	// pod. A nil RESTMapper (sandbox-unaware registrations) skips the gate.
+	// Sandbox gate: resolve the sandbox endpoint before selecting a runtime
+	// pod. A Running event-mode session's Ready sandbox is reused as-is
+	// (reuseWithinSession); otherwise a per-task Sandbox is
+	// provisioned from the agent's template, overridden by the task's
+	// environmentRef. A nil RESTMapper (sandbox-unaware registrations)
+	// skips provisioning.
 	sandboxEndpoint := ""
-	if r.RESTMapper != nil && a.Spec.Sandbox != nil {
-		// poll() only enforces timeouts for Running tasks; a Pending task
-		// waiting on its sandbox has no StartTime, so bound the wait by a
-		// per-attempt baseline annotation.
-		timeout := defaultTimeout
-		if t.Spec.TimeoutSeconds != nil {
-			timeout = *t.Spec.TimeoutSeconds
+	// A removed environmentRef clears any stale EnvironmentNotReady;
+	// the resolution and reuse branches clear it too.
+	if t.Spec.EnvironmentRef == nil {
+		meta.RemoveStatusCondition(&t.Status.Conditions, agentv1alpha1.ConditionEnvironmentNotReady)
+	}
+	switch {
+	case sess != nil && sess.IsEventMode() && sess.Status.Sandbox != nil && sess.Status.Sandbox.Endpoint != "":
+		// Reuse the session-owned sandbox; no per-task sandbox is created.
+		// Clear any stale EnvironmentNotReady BEFORE the liveness gate
+		// (clear ordering): the reuse branch does not resolve an environment,
+		// so the condition must not linger even when the gate refuses.
+		meta.RemoveStatusCondition(&t.Status.Conditions, agentv1alpha1.ConditionEnvironmentNotReady)
+		// Liveness gate: status.sandbox.endpoint may be stale —
+		// never submit to a dead endpoint. The sandbox must still exist and
+		// be Ready; absent CRDs (NoMatch) count as lost too.
+		sb := &unstructured.Unstructured{}
+		sb.SetGroupVersionKind(SandboxGVK)
+		err := r.Client.Get(ctx, types.NamespacedName{Name: sess.Name + "-sbx", Namespace: t.Namespace}, sb)
+		if err != nil && !apierrors.IsNotFound(err) && !meta.IsNoMatchError(err) {
+			return ctrl.Result{}, err
 		}
-		start, ok := t.Annotations[sandboxWaitAnnotation]
-		startTs, perr := time.Parse(time.RFC3339Nano, start)
-		if !ok || perr != nil {
-			// First wait of this attempt (or a corrupt baseline): record now.
-			if err := r.setSandboxWaitStart(ctx, t); err != nil {
-				return ctrl.Result{}, client.IgnoreNotFound(err)
+		if err != nil || !sandboxReady(sb) {
+			return r.conditionRequeue(ctx, t, agentv1alpha1.ConditionSessionNotRunning, "session sandbox lost", notReadyRequeue)
+		}
+		sandboxEndpoint = sess.Status.Sandbox.Endpoint
+	case r.RESTMapper != nil && (a.Spec.Sandbox != nil || t.Spec.EnvironmentRef != nil):
+		templateName := ""
+		if a.Spec.Sandbox != nil {
+			templateName = a.Spec.Sandbox.TemplateRef.Name
+		}
+		var extraLabels map[string]string
+		if t.Spec.EnvironmentRef != nil {
+			var env agentv1alpha1.AgentEnvironment
+			if err := r.Client.Get(ctx, types.NamespacedName{Name: t.Spec.EnvironmentRef.Name, Namespace: t.Namespace}, &env); err != nil {
+				if apierrors.IsNotFound(err) {
+					return r.conditionRequeue(ctx, t, agentv1alpha1.ConditionEnvironmentNotReady, "environment not found", missingRequeue)
+				}
+				return ctrl.Result{}, err
 			}
-		} else if time.Since(startTs) > time.Duration(timeout)*time.Second {
-			// Provisioning failures consume the retry budget even though
-			// nothing was submitted; attempts=0 would otherwise retry forever.
-			t.Status.Attempts++
-			return r.finishOrRetry(ctx, t, sess, agentv1alpha1.TaskPhaseTimeout, agentv1alpha1.ConditionTaskTimedOut, "sandbox provisioning timed out")
+			// Consistency with the session path: only a Ready environment's
+			// template may be used; a degraded env is a requeue, not a
+			// terminal sandbox failure.
+			if env.Status.Phase != agentv1alpha1.PhaseReady {
+				return r.conditionRequeue(ctx, t, agentv1alpha1.ConditionEnvironmentNotReady, "environment phase is "+env.Status.Phase, notReadyRequeue)
+			}
+			meta.RemoveStatusCondition(&t.Status.Conditions, agentv1alpha1.ConditionEnvironmentNotReady)
+			if env.Spec.Sandbox != nil {
+				templateName = env.Spec.Sandbox.TemplateRef.Name
+			}
+			// The environment's egress NetworkPolicy selects on this label;
+			// it must reach the sandbox Pods (see EnsureSandboxFromTemplate).
+			extraLabels = map[string]string{environment.EnvironmentLabel: env.Name}
 		}
-		endpoint, ready, err := EnsureSandbox(ctx, r.Client, r.RESTMapper, t, a)
-		if err != nil {
-			// Configuration failures (missing template, absent CRDs) are
-			// terminal; transient API errors stay Pending and retry.
-			if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) || errors.Is(err, ErrSandboxCRDNotInstalled) {
+		if templateName != "" {
+			// poll() only enforces timeouts for Running tasks; a Pending task
+			// waiting on its sandbox has no StartTime, so bound the wait by a
+			// per-attempt baseline annotation.
+			timeout := defaultTimeout
+			if t.Spec.TimeoutSeconds != nil {
+				timeout = *t.Spec.TimeoutSeconds
+			}
+			start, ok := t.Annotations[sandboxWaitAnnotation]
+			startTs, perr := time.Parse(time.RFC3339Nano, start)
+			if !ok || perr != nil {
+				// First wait of this attempt (or a corrupt baseline): record now.
+				if err := r.setSandboxWaitStart(ctx, t); err != nil {
+					return ctrl.Result{}, client.IgnoreNotFound(err)
+				}
+			} else if time.Since(startTs) > time.Duration(timeout)*time.Second {
+				// Provisioning failures consume the retry budget even though
+				// nothing was submitted; attempts=0 would otherwise retry forever.
 				t.Status.Attempts++
-				return r.finishOrRetry(ctx, t, sess, agentv1alpha1.TaskPhaseFailed, agentv1alpha1.ConditionSandboxFailed, "sandbox: "+err.Error())
+				return r.finishOrRetry(ctx, t, sess, agentv1alpha1.TaskPhaseTimeout, agentv1alpha1.ConditionTaskTimedOut, "sandbox provisioning timed out")
 			}
-			return r.conditionRequeue(ctx, t, agentv1alpha1.ConditionSandboxFailed, "sandbox: "+err.Error(), notReadyRequeue)
+			endpoint, ready, err := EnsureSandboxFromTemplate(ctx, r.Client, r.RESTMapper, t, t.Name+"-sbx", t.Namespace, templateName, extraLabels)
+			if err != nil {
+				// Configuration failures (missing template, absent CRDs) are
+				// terminal; transient API errors stay Pending and retry.
+				if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) || errors.Is(err, ErrSandboxCRDNotInstalled) {
+					t.Status.Attempts++
+					return r.finishOrRetry(ctx, t, sess, agentv1alpha1.TaskPhaseFailed, agentv1alpha1.ConditionSandboxFailed, "sandbox: "+err.Error())
+				}
+				return r.conditionRequeue(ctx, t, agentv1alpha1.ConditionSandboxFailed, "sandbox: "+err.Error(), notReadyRequeue)
+			}
+			if !ready {
+				return ctrl.Result{RequeueAfter: pollInterval}, nil // sandbox provisioning
+			}
+			sandboxEndpoint = endpoint
 		}
-		if !ready {
-			return ctrl.Result{RequeueAfter: pollInterval}, nil // sandbox provisioning
-		}
-		sandboxEndpoint = endpoint
 	}
 
 	pods, err := ReadyPods(ctx, r.Client, t.Namespace, agent.Labels(a))
@@ -292,7 +376,11 @@ func (r *AgentTaskReconciler) dispatch(ctx context.Context, t *agentv1alpha1.Age
 	if sess != nil {
 		sess.Status.BoundPod = pod.Name
 		sess.Status.LastActiveTime = &now
-		sess.Status.Phase = agentv1alpha1.SessionPhaseActive
+		// Event-mode session phases are owned by the session controller;
+		// the task controller only touches activity/binding fields.
+		if !sess.IsEventMode() {
+			sess.Status.Phase = agentv1alpha1.SessionPhaseActive
+		}
 		sess.Status.ContextPath = SessionDirRoot + "/" + sess.Name
 		if err := r.Client.Status().Update(ctx, sess); err != nil {
 			return ctrl.Result{}, client.IgnoreNotFound(err)
@@ -308,7 +396,9 @@ func (r *AgentTaskReconciler) poll(ctx context.Context, t *agentv1alpha1.AgentTa
 		now := metav1.Now()
 		sess.Status.BoundPod = t.Status.AssignedPod
 		sess.Status.ContextPath = SessionDirRoot + "/" + sess.Name
-		sess.Status.Phase = agentv1alpha1.SessionPhaseActive
+		if !sess.IsEventMode() {
+			sess.Status.Phase = agentv1alpha1.SessionPhaseActive
+		}
 		sess.Status.LastActiveTime = &now
 		_ = r.Client.Status().Update(ctx, sess) // best-effort; rechecked next poll
 	}
@@ -355,7 +445,16 @@ func (r *AgentTaskReconciler) poll(ctx context.Context, t *agentv1alpha1.AgentTa
 			return ctrl.Result{}, client.IgnoreNotFound(err)
 		}
 		r.doCallback(ctx, t)
-		r.touchSession(ctx, sess)
+		// Usage aggregation: an event-mode session accumulates the
+		// token usage of its Succeeded tasks into status.usage (initialized
+		// on first use). Conflicts re-read and re-add so a racing
+		// session-controller write cannot lose the tokens; legacy sessions
+		// keep their Active/Idle semantics.
+		if sess != nil && sess.IsEventMode() && t.Status.Usage != nil {
+			r.aggregateSessionUsage(ctx, sess, t.Status.Usage)
+		} else {
+			r.touchSession(ctx, sess)
+		}
 		return ctrl.Result{}, nil
 	case pkgruntime.TaskFailed:
 		return r.finishOrRetry(ctx, t, sess, agentv1alpha1.TaskPhaseFailed, agentv1alpha1.ConditionTaskFailed, st.Error)
@@ -463,13 +562,42 @@ func (r *AgentTaskReconciler) clearSandboxWait(ctx context.Context, t *agentv1al
 	return nil
 }
 
+// aggregateSessionUsage adds a Succeeded task's token usage into the
+// event-mode session's status.usage with bounded conflict retries:
+// each retry re-reads the live session and re-adds the task's tokens, so a
+// concurrent session-controller status write cannot drop the aggregation.
+// Activity is touched in the same write (wake-on-task). On persistent
+// failure the activity touch falls back to best-effort.
+func (r *AgentTaskReconciler) aggregateSessionUsage(ctx context.Context, sess *agentv1alpha1.AgentSession, usage *agentv1alpha1.TaskUsage) {
+	nn := types.NamespacedName{Name: sess.Name, Namespace: sess.Namespace}
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var cur agentv1alpha1.AgentSession
+		if err := r.Client.Get(ctx, nn, &cur); err != nil {
+			return err
+		}
+		if cur.Status.Usage == nil {
+			cur.Status.Usage = &agentv1alpha1.SessionUsage{}
+		}
+		cur.Status.Usage.InputTokens += usage.InputTokens
+		cur.Status.Usage.OutputTokens += usage.OutputTokens
+		now := metav1.Now()
+		cur.Status.LastActiveTime = &now
+		return r.Client.Status().Update(ctx, &cur)
+	})
+	if err != nil {
+		r.touchSession(ctx, sess) // best-effort activity touch; usage is lost only after bounded retries
+	}
+}
+
 func (r *AgentTaskReconciler) touchSession(ctx context.Context, sess *agentv1alpha1.AgentSession) {
 	if sess == nil {
 		return
 	}
 	now := metav1.Now()
 	sess.Status.LastActiveTime = &now
-	sess.Status.Phase = agentv1alpha1.SessionPhaseActive
+	if !sess.IsEventMode() {
+		sess.Status.Phase = agentv1alpha1.SessionPhaseActive
+	}
 	_ = r.Client.Status().Update(ctx, sess) // best-effort; next task re-touches
 }
 

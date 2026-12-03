@@ -163,7 +163,7 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	ids := make([]string, 0, len(s.tasks))
 	for id, t := range s.tasks {
-		if t.Phase == "running" { // GET /tasks is the in-flight list (spec §5)
+		if t.Phase == "running" { // GET /tasks is the in-flight list
 			ids = append(ids, id)
 		}
 	}

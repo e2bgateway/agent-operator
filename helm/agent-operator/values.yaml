@@ -22,6 +22,27 @@ operator:
   tolerations: []
   affinity: {}
 
+# Event API data plane (Phase 2). The Deployment/Service are rendered by the
+# operator itself (leader-elected SSA); the chart only wires operator flags.
+eventAPI:
+  enabled: true
+  image:
+    repository: ghcr.io/e2bgateway/agent-event-api
+    # Pinned to the repo VERSION (guarded by pkg/eventapi tests); a mutable
+    # :latest tag strands stale data-plane images under PullIfNotPresent.
+    tag: "0.2.0"
+  # memory (dev; lost on Pod restart) or postgres (requires dsnSecret).
+  backend: memory
+  # Secret with key "dsn" holding the PostgreSQL DSN; mounted into event-api.
+  dsnSecret: ""
+  port: 8082
+  # Ingress NetworkPolicy peer: the operator deployment always passes
+  # --event-api-peer-label=app.kubernetes.io/name=<agent-operator.name helper>
+  # (the SAME helper that renders the operator pod labels, so nameOverride
+  # stays consistent), and the peer namespace defaults to POD_NAMESPACE.
+  # No value is needed here; override the flag in operator args only if the
+  # operator pod labels are customized outside this chart.
+
 toolserver:
   enabled: true
   # Empty means the release namespace. The e2e suite sets "default".

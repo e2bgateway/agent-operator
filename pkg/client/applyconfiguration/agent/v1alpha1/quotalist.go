@@ -31,6 +31,22 @@ type QuotaListApplyConfiguration struct {
 	TokensPerDay *int64 `json:"tokensPerDay,omitempty"`
 	// gpu limits total GPU requests across agents.
 	GPU *int64 `json:"gpu,omitempty"`
+	// sessions limits the number of AgentSessions.
+	Sessions *int64 `json:"sessions,omitempty"`
+	// concurrentSessions limits event-mode sessions in active phases.
+	ConcurrentSessions *int64 `json:"concurrentSessions,omitempty"`
+	// harnessPods limits harness Pods (enforcement arrives with phase 3).
+	HarnessPods *int64 `json:"harnessPods,omitempty"`
+	// sandboxes limits Sandbox objects (enforcement arrives with phase 4).
+	Sandboxes *int64 `json:"sandboxes,omitempty"`
+	// toolCallsPerHour limits tool invocations per rolling hour.
+	ToolCallsPerHour *int64 `json:"toolCallsPerHour,omitempty"`
+	// eventsPerSession limits events per session.
+	EventsPerSession *int64 `json:"eventsPerSession,omitempty"`
+	// storageBytes limits session/artifact storage.
+	StorageBytes *int64 `json:"storageBytes,omitempty"`
+	// estimatedCostPerDay caps daily cost as a decimal string.
+	EstimatedCostPerDay *string `json:"estimatedCostPerDay,omitempty"`
 }
 
 // QuotaListApplyConfiguration constructs a declarative configuration of the QuotaList type for use with
@@ -68,5 +84,69 @@ func (b *QuotaListApplyConfiguration) WithTokensPerDay(value int64) *QuotaListAp
 // If called multiple times, the GPU field is set to the value of the last call.
 func (b *QuotaListApplyConfiguration) WithGPU(value int64) *QuotaListApplyConfiguration {
 	b.GPU = &value
+	return b
+}
+
+// WithSessions sets the Sessions field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Sessions field is set to the value of the last call.
+func (b *QuotaListApplyConfiguration) WithSessions(value int64) *QuotaListApplyConfiguration {
+	b.Sessions = &value
+	return b
+}
+
+// WithConcurrentSessions sets the ConcurrentSessions field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ConcurrentSessions field is set to the value of the last call.
+func (b *QuotaListApplyConfiguration) WithConcurrentSessions(value int64) *QuotaListApplyConfiguration {
+	b.ConcurrentSessions = &value
+	return b
+}
+
+// WithHarnessPods sets the HarnessPods field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the HarnessPods field is set to the value of the last call.
+func (b *QuotaListApplyConfiguration) WithHarnessPods(value int64) *QuotaListApplyConfiguration {
+	b.HarnessPods = &value
+	return b
+}
+
+// WithSandboxes sets the Sandboxes field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Sandboxes field is set to the value of the last call.
+func (b *QuotaListApplyConfiguration) WithSandboxes(value int64) *QuotaListApplyConfiguration {
+	b.Sandboxes = &value
+	return b
+}
+
+// WithToolCallsPerHour sets the ToolCallsPerHour field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ToolCallsPerHour field is set to the value of the last call.
+func (b *QuotaListApplyConfiguration) WithToolCallsPerHour(value int64) *QuotaListApplyConfiguration {
+	b.ToolCallsPerHour = &value
+	return b
+}
+
+// WithEventsPerSession sets the EventsPerSession field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the EventsPerSession field is set to the value of the last call.
+func (b *QuotaListApplyConfiguration) WithEventsPerSession(value int64) *QuotaListApplyConfiguration {
+	b.EventsPerSession = &value
+	return b
+}
+
+// WithStorageBytes sets the StorageBytes field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the StorageBytes field is set to the value of the last call.
+func (b *QuotaListApplyConfiguration) WithStorageBytes(value int64) *QuotaListApplyConfiguration {
+	b.StorageBytes = &value
+	return b
+}
+
+// WithEstimatedCostPerDay sets the EstimatedCostPerDay field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the EstimatedCostPerDay field is set to the value of the last call.
+func (b *QuotaListApplyConfiguration) WithEstimatedCostPerDay(value string) *QuotaListApplyConfiguration {
+	b.EstimatedCostPerDay = &value
 	return b
 }

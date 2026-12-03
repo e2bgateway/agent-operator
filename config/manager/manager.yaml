@@ -17,7 +17,18 @@ spec:
         - name: manager
           image: agent-operator:dev
           imagePullPolicy: IfNotPresent
-          args: ["--metrics-bind-address=:8080", "--health-probe-bind-address=:8081", "--leader-elect=true"]
+          args:
+            - --metrics-bind-address=:8080
+            - --health-probe-bind-address=:8081
+            - --leader-elect=true
+            - --event-api-image=agent-event-api:dev
+            - --event-store-backend=memory
+          env:
+            # Default target namespace for the operator-managed event-api.
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
           ports:
             - {name: metrics, containerPort: 8080}
             - {name: probes, containerPort: 8081}

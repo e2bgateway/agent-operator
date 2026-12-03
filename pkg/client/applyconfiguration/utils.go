@@ -32,6 +32,14 @@ import (
 func ForKind(kind schema.GroupVersionKind) interface{} {
 	switch kind {
 	// Group=agent.managed.io, Version=v1alpha1
+	case v1alpha1.SchemeGroupVersion.WithKind("AgentEndpoints"):
+		return &agentv1alpha1.AgentEndpointsApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("AgentEnvironment"):
+		return &agentv1alpha1.AgentEnvironmentApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("AgentEnvironmentSpec"):
+		return &agentv1alpha1.AgentEnvironmentSpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("AgentEnvironmentStatus"):
+		return &agentv1alpha1.AgentEnvironmentStatusApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("AgentPolicy"):
 		return &agentv1alpha1.AgentPolicyApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("AgentPolicySpec"):
@@ -68,12 +76,44 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &agentv1alpha1.AgentToolSpecApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("AgentToolStatus"):
 		return &agentv1alpha1.AgentToolStatusApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("ApprovalPolicy"):
+		return &agentv1alpha1.ApprovalPolicyApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("ApprovalRequirement"):
+		return &agentv1alpha1.ApprovalRequirementApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("BuiltinToolSpec"):
 		return &agentv1alpha1.BuiltinToolSpecApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("CallbackSpec"):
 		return &agentv1alpha1.CallbackSpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("CredentialPolicy"):
+		return &agentv1alpha1.CredentialPolicyApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("CredentialSecretRef"):
+		return &agentv1alpha1.CredentialSecretRefApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("EgressRule"):
 		return &agentv1alpha1.EgressRuleApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("EnvironmentCredentials"):
+		return &agentv1alpha1.EnvironmentCredentialsApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("EnvironmentFilesystem"):
+		return &agentv1alpha1.EnvironmentFilesystemApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("EnvironmentLifecycle"):
+		return &agentv1alpha1.EnvironmentLifecycleApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("EnvironmentNetwork"):
+		return &agentv1alpha1.EnvironmentNetworkApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("EnvironmentSandbox"):
+		return &agentv1alpha1.EnvironmentSandboxApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("EnvironmentStatusSummary"):
+		return &agentv1alpha1.EnvironmentStatusSummaryApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("HarnessContext"):
+		return &agentv1alpha1.HarnessContextApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("HarnessPolicy"):
+		return &agentv1alpha1.HarnessPolicyApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("HarnessRecovery"):
+		return &agentv1alpha1.HarnessRecoveryApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("HarnessSpec"):
+		return &agentv1alpha1.HarnessSpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("HarnessStatusSummary"):
+		return &agentv1alpha1.HarnessStatusSummaryApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("HarnessStreaming"):
+		return &agentv1alpha1.HarnessStreamingApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("HTTPToolSpec"):
 		return &agentv1alpha1.HTTPToolSpecApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("ManagedAgent"):
@@ -84,6 +124,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &agentv1alpha1.ManagedAgentStatusApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("MCPToolSpec"):
 		return &agentv1alpha1.MCPToolSpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("ModelParameters"):
+		return &agentv1alpha1.ModelParametersApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("ModelSpec"):
 		return &agentv1alpha1.ModelSpecApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("QuotaList"):
@@ -92,12 +134,42 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &agentv1alpha1.RetryPolicyApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("SandboxSpec"):
 		return &agentv1alpha1.SandboxSpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("SessionCallback"):
+		return &agentv1alpha1.SessionCallbackApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("SessionDefaults"):
+		return &agentv1alpha1.SessionDefaultsApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("SessionExecution"):
+		return &agentv1alpha1.SessionExecutionApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("SessionInput"):
+		return &agentv1alpha1.SessionInputApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("SessionPolicy"):
+		return &agentv1alpha1.SessionPolicyApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("SessionRetention"):
+		return &agentv1alpha1.SessionRetentionApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("SessionSandboxStatus"):
+		return &agentv1alpha1.SessionSandboxStatusApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("SessionUsage"):
+		return &agentv1alpha1.SessionUsageApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("StorageSpec"):
 		return &agentv1alpha1.StorageSpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("TaskExecution"):
+		return &agentv1alpha1.TaskExecutionApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("TaskUsage"):
 		return &agentv1alpha1.TaskUsageApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("ToolAudit"):
+		return &agentv1alpha1.ToolAuditApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("ToolCapability"):
+		return &agentv1alpha1.ToolCapabilityApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("ToolCredentials"):
+		return &agentv1alpha1.ToolCredentialsApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("ToolExecution"):
+		return &agentv1alpha1.ToolExecutionApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("ToolNetwork"):
+		return &agentv1alpha1.ToolNetworkApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("ToolReference"):
 		return &agentv1alpha1.ToolReferenceApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("WorkspaceSpec"):
+		return &agentv1alpha1.WorkspaceSpecApplyConfiguration{}
 
 	}
 	return nil

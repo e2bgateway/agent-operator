@@ -1,0 +1,368 @@
+# Copyright e2bgateway
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# OpenAPI 3.0 description of the IMPLEMENTED Phase 2 Event API data plane
+# (cmd/event-api, handler in pkg/events/api.go, model in pkg/events/event.go).
+# The API is stateless: it never reads the Kubernetes API and does not check
+# session existence — unknown sessions create streams on demand. Streams are
+# keyed "<namespace>/<session>"; namespace comes from the ?namespace= query
+# parameter (default "default"). No authentication until Phase 4 (capability
+# tokens); deploy behind a network boundary.
+openapi: 3.0.3
+info:
+  title: Managed Agents Event API
+  description: >-
+    Session event store data plane for agent-operator: append/replay events,
+    SSE live stream with afterSequence resume, and harness checkpoints.
+    Served by the operator-managed agent-event-api Deployment (port 8082).
+  version: 0.2.0
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0
+servers:
+  - url: http://agent-event-api.agent-system.svc:8082
+    description: in-cluster operator-managed data plane
+paths:
+  /healthz:
+    get:
+      operationId: healthz
+      summary: Liveness probe
+      responses:
+        "200":
+          description: alive (empty body)
+  /v1/sessions/{session}/events:
+    parameters:
+      - $ref: "#/components/parameters/Session"
+      - $ref: "#/components/parameters/Namespace"
+    post:
+      operationId: appendEvent
+      summary: Append an event to the session stream
+      description: >-
+        The server assigns sequence and timestamp; visibility defaults to
+        "user". Idempotent for a non-empty idempotencyKey (a retried POST
+        returns the original event). A caller-set eventId is honored; reusing
+        an existing eventId without an idempotency hit returns 409. Payloads
+        are redacted (sensitive keys / bearer / sk- style secrets) and
+        payloads larger than the inline limit (default 32 KiB) are offloaded
+        to object storage and stored as {"$ref","size"} stubs. Request bodies
+        are capped at 8 MiB (413 above).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AppendRequest"
+      responses:
+        "201":
+          description: event stored
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppendResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "409":
+          description: caller-set eventId already exists (ErrDuplicateEventID)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          description: request body exceeds 8 MiB
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    get:
+      operationId: listEvents
+      summary: List events after a sequence number (replay)
+      parameters:
+        - $ref: "#/components/parameters/AfterSequence"
+        - name: limit
+          in: query
+          description: >-
+            page size; <=0 defaults to 100, values above 1000 are clamped
+            to 1000 (store Read contract).
+          schema:
+            type: integer
+            format: int64
+            default: 0
+      responses:
+        "200":
+          description: events in sequence order (empty array for unknown sessions)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EventList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /v1/sessions/{session}/events/{eventId}:
+    parameters:
+      - $ref: "#/components/parameters/Session"
+      - $ref: "#/components/parameters/Namespace"
+      - name: eventId
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: getEvent
+      summary: Fetch one event by ID
+      responses:
+        "200":
+          description: the stored event
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Event"
+        "404":
+          description: no such event in this session stream
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /v1/sessions/{session}/stream:
+    parameters:
+      - $ref: "#/components/parameters/Session"
+      - $ref: "#/components/parameters/Namespace"
+    get:
+      operationId: streamEvents
+      summary: SSE event stream (backlog replay + live delivery)
+      description: >-
+        Server-Sent Events. The backlog after afterSequence is drained via
+        paged reads first, then live events are delivered until the client
+        disconnects. Each frame is "id: <sequence>" followed by
+        "data: <Event JSON>"; clients resume with afterSequence set to the
+        last received id and backfill gaps via GET events. The connection
+        stays open — no terminating response body.
+      parameters:
+        - $ref: "#/components/parameters/AfterSequence"
+      responses:
+        "200":
+          description: SSE stream opened
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                description: 'frames: "id: <sequence>\ndata: <Event JSON>\n\n"'
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /v1/sessions/{session}/checkpoint:
+    parameters:
+      - $ref: "#/components/parameters/Session"
+      - $ref: "#/components/parameters/Namespace"
+    post:
+      operationId: createCheckpoint
+      summary: Store the latest harness checkpoint (replaces the previous one)
+      description: >-
+        The server sets sessionId to the stream key, generates checkpointId
+        ("ckpt_" + random hex) when omitted, and defaults createdAt to now.
+        sequence marks the event sequence the checkpoint covers.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Checkpoint"
+      responses:
+        "201":
+          description: checkpoint stored (returned as persisted)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Checkpoint"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    get:
+      operationId: getCheckpoint
+      summary: Fetch the latest checkpoint
+      responses:
+        "200":
+          description: latest checkpoint
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Checkpoint"
+        "404":
+          description: no checkpoint for session
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          $ref: "#/components/responses/InternalError"
+components:
+  parameters:
+    Session:
+      name: session
+      in: path
+      required: true
+      description: >-
+        session identifier (event-mode AgentSession status.sessionID,
+        "sess_<uid>"; the API also accepts arbitrary stream names).
+      schema:
+        type: string
+    Namespace:
+      name: namespace
+      in: query
+      description: stream namespace; must not contain "/". Defaults to "default".
+      schema:
+        type: string
+        default: default
+    AfterSequence:
+      name: afterSequence
+      in: query
+      description: only deliver events with sequence strictly greater than this value (0 = from the start).
+      schema:
+        type: integer
+        format: int64
+        default: 0
+  responses:
+    BadRequest:
+      description: invalid JSON body, event type, visibility, namespace or query parameter
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    InternalError:
+      description: store failure
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+  schemas:
+    AppendRequest:
+      type: object
+      required: [type]
+      properties:
+        eventId:
+          type: string
+          description: optional caller-set ID ("evt_" + hex when generated); reuse without idempotency hit is rejected with 409.
+        type:
+          type: string
+          description: >-
+            non-empty, no whitespace/control characters. Extensible set; the
+            minimal type set includes session.created/started/paused/
+            resumed/interrupted/completed/failed/cancelled/expired,
+            user.message, assistant.message, tool.call.started/result,
+            sandbox.provisioning/ready/failed, harness.started/checkpointed/
+            recovered.
+        payload:
+          description: arbitrary JSON; redacted and possibly offloaded server-side (see Event.payload).
+        idempotencyKey:
+          type: string
+          description: non-empty keys make the append idempotent (AppendIfAbsent semantics).
+        producer:
+          type: string
+        correlationId:
+          type: string
+        visibility:
+          type: string
+          enum: [user, internal]
+          description: defaults to "user" when omitted.
+    AppendResponse:
+      type: object
+      required: [eventId, sequence]
+      properties:
+        eventId:
+          type: string
+        sequence:
+          type: integer
+          format: int64
+    Event:
+      type: object
+      required: [eventId, sessionId, sequence, type, timestamp, redaction]
+      properties:
+        eventId:
+          type: string
+        sessionId:
+          type: string
+          description: stream key "<namespace>/<session>" as assigned by the store.
+        sequence:
+          type: integer
+          format: int64
+          description: per-stream monotonically increasing, server-assigned.
+        type:
+          type: string
+        timestamp:
+          type: string
+          format: date-time
+          description: server-assigned store time.
+        producer:
+          type: string
+        correlationId:
+          type: string
+        idempotencyKey:
+          type: string
+        payload:
+          description: >-
+            arbitrary JSON. Sensitive content is replaced with "[REDACTED]"
+            (redaction.applied=true). Payloads over the inline limit are
+            offloaded to object storage and replaced by a stub
+            {"$ref": "<sessionID>/<eventID>", "size": <original bytes>}.
+        visibility:
+          type: string
+          enum: [user, internal]
+        redaction:
+          $ref: "#/components/schemas/RedactionInfo"
+    RedactionInfo:
+      type: object
+      required: [applied]
+      properties:
+        applied:
+          type: boolean
+          description: true when payload redaction modified the event.
+    EventList:
+      type: object
+      required: [events]
+      properties:
+        events:
+          type: array
+          items:
+            $ref: "#/components/schemas/Event"
+    Checkpoint:
+      type: object
+      properties:
+        checkpointId:
+          type: string
+          description: server-generated ("ckpt_" + hex) when omitted on POST.
+        sessionId:
+          type: string
+          description: server-set to the stream key; ignored on POST input.
+        sequence:
+          type: integer
+          format: int64
+          description: event sequence covered by this checkpoint.
+        state:
+          description: arbitrary JSON snapshot of harness/session state.
+        createdAt:
+          type: string
+          format: date-time
+          description: server-defaulted to now when omitted on POST.
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string

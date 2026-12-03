@@ -31,6 +31,11 @@ type ModelSpecApplyConfiguration struct {
 	Name *string `json:"name,omitempty"`
 	// apiKeySecretRef references a Secret key holding the model API key.
 	APIKeySecretRef *v1.SecretKeySelector `json:"apiKeySecretRef,omitempty"`
+	// provider selects the model API family (e.g. anthropic, openai). Empty
+	// means the legacy OpenAI-compatible endpoint contract.
+	Provider *string `json:"provider,omitempty"`
+	// parameters carries optional model request parameters.
+	Parameters *ModelParametersApplyConfiguration `json:"parameters,omitempty"`
 }
 
 // ModelSpecApplyConfiguration constructs a declarative configuration of the ModelSpec type for use with
@@ -60,5 +65,21 @@ func (b *ModelSpecApplyConfiguration) WithName(value string) *ModelSpecApplyConf
 // If called multiple times, the APIKeySecretRef field is set to the value of the last call.
 func (b *ModelSpecApplyConfiguration) WithAPIKeySecretRef(value v1.SecretKeySelector) *ModelSpecApplyConfiguration {
 	b.APIKeySecretRef = &value
+	return b
+}
+
+// WithProvider sets the Provider field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Provider field is set to the value of the last call.
+func (b *ModelSpecApplyConfiguration) WithProvider(value string) *ModelSpecApplyConfiguration {
+	b.Provider = &value
+	return b
+}
+
+// WithParameters sets the Parameters field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Parameters field is set to the value of the last call.
+func (b *ModelSpecApplyConfiguration) WithParameters(value *ModelParametersApplyConfiguration) *ModelSpecApplyConfiguration {
+	b.Parameters = value
 	return b
 }

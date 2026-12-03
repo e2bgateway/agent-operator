@@ -16,8 +16,10 @@ package task
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,6 +36,8 @@ import (
 
 	agentctrl "github.com/e2bgateway/agent-operator/pkg/agent"
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
+	envctrl "github.com/e2bgateway/agent-operator/pkg/environment"
+	"github.com/e2bgateway/agent-operator/pkg/events"
 )
 
 var (
@@ -43,7 +47,72 @@ var (
 	ctx       context.Context
 	cancel    context.CancelFunc
 	mgrRef    ctrl.Manager
+
+	// suiteEvents is the shared in-memory event store for the suite; the
+	// session reconciler reaches it through suiteEventStore so acceptance
+	// tests can inject append failures.
+	suiteEvents     = events.NewMemoryStore()
+	suiteEventStore = &toggleEventStore{inner: suiteEvents}
 )
+
+// toggleEventStore wraps an EventStore with an atomic failure switch on
+// Append/AppendIfAbsent. Reads always delegate, so tests can inspect the
+// stream while appends are failing.
+type toggleEventStore struct {
+	inner      events.EventStore
+	failAppend atomic.Bool
+}
+
+var _ events.EventStore = (*toggleEventStore)(nil)
+
+var errStoreDown = errors.New("event store unavailable (test toggle)")
+
+func (s *toggleEventStore) Append(ctx context.Context, sessionID string, event events.Event) (string, error) {
+	if s.failAppend.Load() {
+		return "", errStoreDown
+	}
+	return s.inner.Append(ctx, sessionID, event)
+}
+
+func (s *toggleEventStore) AppendIfAbsent(ctx context.Context, sessionID, key string, event events.Event) (string, error) {
+	if s.failAppend.Load() {
+		return "", errStoreDown
+	}
+	return s.inner.AppendIfAbsent(ctx, sessionID, key, event)
+}
+
+func (s *toggleEventStore) Read(ctx context.Context, sessionID string, afterSequence int64, limit int) ([]events.Event, error) {
+	return s.inner.Read(ctx, sessionID, afterSequence, limit)
+}
+
+func (s *toggleEventStore) Get(ctx context.Context, sessionID, eventID string) (events.Event, error) {
+	return s.inner.Get(ctx, sessionID, eventID)
+}
+
+func (s *toggleEventStore) CreateCheckpoint(ctx context.Context, sessionID string, checkpoint events.Checkpoint) error {
+	return s.inner.CreateCheckpoint(ctx, sessionID, checkpoint)
+}
+
+func (s *toggleEventStore) GetCheckpoint(ctx context.Context, sessionID string) (*events.Checkpoint, error) {
+	return s.inner.GetCheckpoint(ctx, sessionID)
+}
+
+func (s *toggleEventStore) Subscribe(ctx context.Context, sessionID string, afterSequence int64) (<-chan events.Event, error) {
+	return s.inner.Subscribe(ctx, sessionID, afterSequence)
+}
+
+// newSuiteTaskReconciler builds a per-test AgentTaskReconciler wired to the
+// shared suite event store (existing tests register per-test controllers on
+// the shared manager; SkipNameValidation allows duplicates).
+func newSuiteTaskReconciler(d *Dispatcher) *AgentTaskReconciler {
+	return &AgentTaskReconciler{
+		Client:     k8sClient,
+		Scheme:     scheme.Scheme,
+		RESTMapper: mgrRef.GetRESTMapper(),
+		Dispatcher: d,
+		Events:     suiteEventStore,
+	}
+}
 
 func TestMain(m *testing.M) {
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
@@ -88,7 +157,11 @@ func TestMain(m *testing.M) {
 	if err := (&agentctrl.ManagedAgentReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme(), RESTMapper: mgr.GetRESTMapper()}).SetupWithManager(mgr); err != nil {
 		panic(err)
 	}
-	if err := (&AgentSessionReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme()}).SetupWithManager(mgr); err != nil {
+	if err := (&AgentSessionReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme(), RESTMapper: mgr.GetRESTMapper(), Events: suiteEventStore}).SetupWithManager(mgr); err != nil {
+		panic(err)
+	}
+	// Event-mode session tests need Ready AgentEnvironments.
+	if err := (&envctrl.AgentEnvironmentReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme(), RESTMapper: mgr.GetRESTMapper()}).SetupWithManager(mgr); err != nil {
 		panic(err)
 	}
 	ctx, cancel = context.WithCancel(context.Background())

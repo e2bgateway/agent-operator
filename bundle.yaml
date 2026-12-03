@@ -8,6 +8,356 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.22.0
+  name: agentenvironments.agent.managed.io
+spec:
+  group: agent.managed.io
+  names:
+    kind: AgentEnvironment
+    listKind: AgentEnvironmentList
+    plural: agentenvironments
+    singular: agentenvironment
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec defines the desired environment configuration.
+            properties:
+              credentials:
+                description: credentials configures credential projection.
+                properties:
+                  provider:
+                    default: projected
+                    description: provider selects the credential projection mechanism.
+                    enum:
+                    - projected
+                    - none
+                    type: string
+                  secretRefs:
+                    description: secretRefs lists credentials and their projection
+                      targets.
+                    items:
+                      description: CredentialSecretRef names a credential Secret and
+                        its projection target.
+                      properties:
+                        name:
+                          description: name is the Secret name in the environment's
+                            namespace.
+                          type: string
+                        target:
+                          description: target restricts where the credential may be
+                            projected.
+                          enum:
+                          - harness-only
+                          - tool-gateway-only
+                          type: string
+                      required:
+                      - name
+                      - target
+                      type: object
+                    type: array
+                type: object
+              filesystem:
+                description: filesystem configures workspace and artifact storage.
+                properties:
+                  workspace:
+                    description: workspace configures the session workspace volume.
+                    properties:
+                      accessMode:
+                        default: ReadWriteOnce
+                        description: accessMode selects the PVC access mode.
+                        enum:
+                        - ReadWriteOnce
+                        - ReadWriteMany
+                        type: string
+                      persistent:
+                        description: persistent keeps the workspace on a PVC across
+                          restarts.
+                        type: boolean
+                      size:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: size is the workspace capacity.
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      storageClassName:
+                        description: storageClassName selects the StorageClass for
+                          the workspace PVC.
+                        type: string
+                    type: object
+                type: object
+              lifecycle:
+                description: lifecycle configures lifetime and cleanup.
+                properties:
+                  cleanupPolicy:
+                    default: delete
+                    description: cleanupPolicy controls sandbox cleanup on session
+                      deletion.
+                    enum:
+                    - delete
+                    - retain
+                    type: string
+                  idleTimeoutSeconds:
+                    description: idleTimeoutSeconds is the inactivity window before
+                      sessions auto-pause.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  maxLifetimeSeconds:
+                    description: maxLifetimeSeconds bounds a session's total lifetime.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                type: object
+              mode:
+                default: platform
+                description: mode selects the hosting mode.
+                enum:
+                - self-hosted
+                - platform
+                type: string
+              network:
+                description: network configures the network boundary.
+                properties:
+                  allowedCIDRs:
+                    description: allowedCIDRs lists permitted egress CIDRs (rendered
+                      as NetworkPolicy).
+                    items:
+                      type: string
+                    type: array
+                  allowedDomains:
+                    description: |-
+                      allowedDomains lists permitted egress domains (recorded for runtime
+                      enforcement; domain-based egress arrives with the egress gateway).
+                    items:
+                      type: string
+                    type: array
+                  policyRef:
+                    description: policyRef references an existing NetworkPolicy applied
+                      to sandboxes.
+                    properties:
+                      name:
+                        default: ""
+                        description: |-
+                          Name of the referent.
+                          This field is effectively required, but due to backwards compatibility is
+                          allowed to be empty. Instances of this type with an empty value here are
+                          almost certainly wrong.
+                          More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                        type: string
+                    type: object
+                    x-kubernetes-map-type: atomic
+                type: object
+              resources:
+                description: resources bounds sandbox compute requirements.
+                properties:
+                  claims:
+                    description: |-
+                      Claims lists the names of resources, defined in spec.resourceClaims,
+                      that are used by this container.
+
+                      This field depends on the
+                      DynamicResourceAllocation feature gate.
+
+                      This field is immutable. It can only be set for containers.
+                    items:
+                      description: ResourceClaim references one entry in PodSpec.ResourceClaims.
+                      properties:
+                        name:
+                          description: |-
+                            Name must match the name of one entry in pod.spec.resourceClaims of
+                            the Pod where this field is used. It makes that resource available
+                            inside a container.
+                          type: string
+                        request:
+                          description: |-
+                            Request is the name chosen for a request in the referenced claim.
+                            If empty, everything from the claim is made available, otherwise
+                            only the result of this request.
+                          type: string
+                      required:
+                      - name
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                  limits:
+                    additionalProperties:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    description: |-
+                      Limits describes the maximum amount of compute resources allowed.
+                      More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                    type: object
+                  requests:
+                    additionalProperties:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    description: |-
+                      Requests describes the minimum amount of compute resources required.
+                      If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
+                      otherwise to an implementation-defined value. Requests cannot exceed Limits.
+                      More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                    type: object
+                type: object
+              sandbox:
+                description: sandbox configures the sandbox blueprint.
+                properties:
+                  perSession:
+                    default: true
+                    description: perSession provisions one sandbox per session.
+                    type: boolean
+                  provisioner:
+                    default: agent-sandbox
+                    description: provisioner names the sandbox provisioner.
+                    type: string
+                  reuseWithinSession:
+                    default: true
+                    description: reuseWithinSession lets tasks in a session share
+                      its sandbox.
+                    type: boolean
+                  templateRef:
+                    description: templateRef references the agent-sandbox SandboxTemplate.
+                    properties:
+                      name:
+                        default: ""
+                        description: |-
+                          Name of the referent.
+                          This field is effectively required, but due to backwards compatibility is
+                          allowed to be empty. Instances of this type with an empty value here are
+                          almost certainly wrong.
+                          More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                        type: string
+                    type: object
+                    x-kubernetes-map-type: atomic
+                required:
+                - templateRef
+                type: object
+            type: object
+          status:
+            description: status reports the observed environment state.
+            properties:
+              conditions:
+                description: conditions represent the latest available observations.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              networkPolicyReady:
+                description: networkPolicyReady reports whether the network boundary
+                  is in place.
+                type: boolean
+              observedGeneration:
+                description: observedGeneration is the spec generation last reconciled.
+                format: int64
+                type: integer
+              phase:
+                description: phase is the coarse environment lifecycle state.
+                type: string
+              sandboxTemplateReady:
+                description: sandboxTemplateReady reports whether the referenced template
+                  exists.
+                type: boolean
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.22.0
   name: agentpolicies.agent.managed.io
 spec:
   group: agent.managed.io
@@ -46,9 +396,59 @@ spec:
           spec:
             description: spec defines the policy constraints.
             properties:
+              allowedEgressDomains:
+                description: |-
+                  allowedEgressDomains lists permitted outbound domains (additive to the
+                  CIDR-based egress rules; enforcement arrives with the egress gateway).
+                items:
+                  type: string
+                type: array
               allowedTools:
                 description: allowedTools whitelists tool names; empty means all tools
                   allowed.
+                items:
+                  type: string
+                type: array
+              approvals:
+                description: approvals declares operations requiring human approval.
+                properties:
+                  requiredFor:
+                    description: requiredFor lists the operations gated by approval.
+                    items:
+                      description: ApprovalRequirement names one approval-gated operation
+                        dimension.
+                      properties:
+                        credential:
+                          description: credential gates use of the named credential
+                            class (e.g. write).
+                          type: string
+                        network:
+                          description: network gates access to the named network class
+                            (e.g. private).
+                          type: string
+                        tool:
+                          description: tool gates invocations of the named tool.
+                          type: string
+                      type: object
+                    type: array
+                type: object
+              credentials:
+                description: credentials bounds credential providers and projection.
+                properties:
+                  allowSandboxAccess:
+                    description: allowSandboxAccess permits credentials to be projected
+                      into sandboxes.
+                    type: boolean
+                  allowedProviders:
+                    description: allowedProviders whitelists model/credential providers.
+                    items:
+                      type: string
+                    type: array
+                type: object
+              deniedTools:
+                description: |-
+                  deniedTools blacklists tool names; denied tools are never rendered into
+                  runtime config, even when allowedTools is empty.
                 items:
                   type: string
                 type: array
@@ -71,6 +471,25 @@ spec:
                   - cidr
                   type: object
                 type: array
+              harness:
+                description: harness bounds platform-harness behavior.
+                properties:
+                  allowedImages:
+                    description: allowedImages whitelists harness image prefixes.
+                    items:
+                      type: string
+                    type: array
+                  maxToolCalls:
+                    description: maxToolCalls caps tool invocations per wake.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  maxTurns:
+                    description: maxTurns caps model turns per wake.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                type: object
               outputFilter:
                 description: outputFilter is passed to the runtime for output filtering.
                 type: string
@@ -129,6 +548,27 @@ spec:
                     type: object
                 type: object
                 x-kubernetes-map-type: atomic
+              session:
+                description: session bounds session lifecycle behavior.
+                properties:
+                  allowExternalEvents:
+                    description: allowExternalEvents permits external event injection.
+                    type: boolean
+                  allowInterrupt:
+                    description: allowInterrupt permits interrupting running sessions.
+                    type: boolean
+                  maxConcurrent:
+                    description: maxConcurrent bounds concurrently running sessions
+                      per agent.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  maxDurationSeconds:
+                    description: maxDurationSeconds bounds a session's lifetime.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                type: object
             required:
             - selector
             type: object
@@ -197,6 +637,9 @@ spec:
                   - type
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
             type: object
         type: object
     served: true
@@ -262,17 +705,53 @@ spec:
                     description: agents limits the number of ManagedAgents.
                     format: int64
                     type: integer
+                  concurrentSessions:
+                    description: concurrentSessions limits event-mode sessions in
+                      active phases.
+                    format: int64
+                    type: integer
                   concurrentTasks:
                     description: concurrentTasks limits Running AgentTasks.
+                    format: int64
+                    type: integer
+                  estimatedCostPerDay:
+                    description: estimatedCostPerDay caps daily cost as a decimal
+                      string.
+                    type: string
+                  eventsPerSession:
+                    description: eventsPerSession limits events per session.
                     format: int64
                     type: integer
                   gpu:
                     description: gpu limits total GPU requests across agents.
                     format: int64
                     type: integer
+                  harnessPods:
+                    description: harnessPods limits harness Pods (enforcement arrives
+                      with phase 3).
+                    format: int64
+                    type: integer
+                  sandboxes:
+                    description: sandboxes limits Sandbox objects (enforcement arrives
+                      with phase 4).
+                    format: int64
+                    type: integer
+                  sessions:
+                    description: sessions limits the number of AgentSessions.
+                    format: int64
+                    type: integer
+                  storageBytes:
+                    description: storageBytes limits session/artifact storage.
+                    format: int64
+                    type: integer
                   tokensPerDay:
                     description: tokensPerDay limits model tokens consumed in a rolling
                       24h window.
+                    format: int64
+                    type: integer
+                  toolCallsPerHour:
+                    description: toolCallsPerHour limits tool invocations per rolling
+                      hour.
                     format: int64
                     type: integer
                 type: object
@@ -339,6 +818,9 @@ spec:
                   - type
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
               used:
                 description: used lists the currently consumed amounts.
                 properties:
@@ -346,17 +828,53 @@ spec:
                     description: agents limits the number of ManagedAgents.
                     format: int64
                     type: integer
+                  concurrentSessions:
+                    description: concurrentSessions limits event-mode sessions in
+                      active phases.
+                    format: int64
+                    type: integer
                   concurrentTasks:
                     description: concurrentTasks limits Running AgentTasks.
+                    format: int64
+                    type: integer
+                  estimatedCostPerDay:
+                    description: estimatedCostPerDay caps daily cost as a decimal
+                      string.
+                    type: string
+                  eventsPerSession:
+                    description: eventsPerSession limits events per session.
                     format: int64
                     type: integer
                   gpu:
                     description: gpu limits total GPU requests across agents.
                     format: int64
                     type: integer
+                  harnessPods:
+                    description: harnessPods limits harness Pods (enforcement arrives
+                      with phase 3).
+                    format: int64
+                    type: integer
+                  sandboxes:
+                    description: sandboxes limits Sandbox objects (enforcement arrives
+                      with phase 4).
+                    format: int64
+                    type: integer
+                  sessions:
+                    description: sessions limits the number of AgentSessions.
+                    format: int64
+                    type: integer
+                  storageBytes:
+                    description: storageBytes limits session/artifact storage.
+                    format: int64
+                    type: integer
                   tokensPerDay:
                     description: tokensPerDay limits model tokens consumed in a rolling
                       24h window.
+                    format: int64
+                    type: integer
+                  toolCallsPerHour:
+                    description: toolCallsPerHour limits tool invocations per rolling
+                      hour.
                     format: int64
                     type: integer
                 type: object
@@ -508,6 +1026,9 @@ spec:
                   - type
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
               phase:
                 description: phase is the revision state (Active or Superseded).
                 type: string
@@ -581,11 +1102,145 @@ spec:
                     type: string
                 type: object
                 x-kubernetes-map-type: atomic
+              callback:
+                description: callback posts terminal session events to an external
+                  URL.
+                properties:
+                  events:
+                    description: events lists the event types to deliver (e.g. session.completed).
+                    items:
+                      type: string
+                    type: array
+                  secretRef:
+                    description: secretRef references a Secret key holding the callback
+                      bearer token.
+                    properties:
+                      key:
+                        description: The key of the secret to select from.  Must be
+                          a valid secret key.
+                        type: string
+                      name:
+                        default: ""
+                        description: |-
+                          Name of the referent.
+                          This field is effectively required, but due to backwards compatibility is
+                          allowed to be empty. Instances of this type with an empty value here are
+                          almost certainly wrong.
+                          More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                        type: string
+                      optional:
+                        description: Specify whether the Secret or its key must be
+                          defined
+                        type: boolean
+                    required:
+                    - key
+                    type: object
+                    x-kubernetes-map-type: atomic
+                  url:
+                    description: url receives session lifecycle events via HTTP POST.
+                    type: string
+                type: object
+              desiredState:
+                default: Running
+                description: |-
+                  desiredState is the declarative lifecycle control: Running (default),
+                  Paused, or Cancelled.
+                enum:
+                - Running
+                - Paused
+                - Cancelled
+                type: string
+              environmentRef:
+                description: |-
+                  environmentRef references the AgentEnvironment this session runs in.
+                  Setting it (or execution) opts the session into the event-mode lifecycle.
+                properties:
+                  name:
+                    default: ""
+                    description: |-
+                      Name of the referent.
+                      This field is effectively required, but due to backwards compatibility is
+                      allowed to be empty. Instances of this type with an empty value here are
+                      almost certainly wrong.
+                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                    type: string
+                type: object
+                x-kubernetes-map-type: atomic
+              execution:
+                description: execution configures event-mode execution behavior.
+                properties:
+                  autoStart:
+                    default: true
+                    description: autoStart starts processing as soon as the session
+                      is Running.
+                    type: boolean
+                  interruptible:
+                    default: true
+                    description: interruptible allows the session to be interrupted
+                      mid-run.
+                    type: boolean
+                  mode:
+                    default: asynchronous
+                    description: mode selects the execution mode.
+                    enum:
+                    - asynchronous
+                    - sync
+                    type: string
+                  resumable:
+                    default: true
+                    description: resumable allows the session to resume from checkpoint.
+                    type: boolean
+                  streamProtocol:
+                    default: sse
+                    description: streamProtocol selects the event stream protocol.
+                    enum:
+                    - sse
+                    type: string
+                type: object
               idleTimeoutSeconds:
                 description: idleTimeoutSeconds is the inactivity window after which
                   the session idles.
                 format: int64
                 type: integer
+              input:
+                description: input carries the initial user message.
+                properties:
+                  initialMessage:
+                    description: initialMessage is the first user message enqueued
+                      at session start.
+                    type: string
+                type: object
+              retention:
+                description: retention configures event and artifact retention windows.
+                properties:
+                  artifactRetentionSeconds:
+                    description: artifactRetentionSeconds bounds how long artifacts
+                      are kept.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  eventRetentionSeconds:
+                    description: eventRetentionSeconds bounds how long events are
+                      kept.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                type: object
+              runtimeRef:
+                description: runtimeRef references an AgentRuntime (reserved for phase
+                  2.5).
+                properties:
+                  name:
+                    default: ""
+                    description: |-
+                      Name of the referent.
+                      This field is effectively required, but due to backwards compatibility is
+                      allowed to be empty. Instances of this type with an empty value here are
+                      almost certainly wrong.
+                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                    type: string
+                type: object
+                x-kubernetes-map-type: atomic
             required:
             - agentRef
             type: object
@@ -654,13 +1309,35 @@ spec:
                   - type
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
               contextPath:
                 description: contextPath is the session directory on the shared PVC.
+                type: string
+              eventSequence:
+                description: eventSequence is the last appended event sequence number.
+                format: int64
+                type: integer
+              expiryTime:
+                description: |-
+                  expiryTime is the snapshot of creationTimestamp plus the environment's
+                  lifecycle.maxLifetimeSeconds, taken when the environment resolves. It
+                  outlives the environment so lifetime expiry still fires after the
+                  referenced AgentEnvironment is deleted.
+                format: date-time
                 type: string
               lastActiveTime:
                 description: lastActiveTime is the last observed task activity in
                   this session.
                 format: date-time
+                type: string
+              lastCheckpointID:
+                description: lastCheckpointID points at the most recent harness checkpoint.
+                type: string
+              lastEventID:
+                description: lastEventID points at the most recent event in the event
+                  store.
                 type: string
               observedGeneration:
                 description: observedGeneration is the spec generation last reconciled.
@@ -670,6 +1347,44 @@ spec:
                 description: phase is the coarse session lifecycle state (Active or
                   Idle).
                 type: string
+              sandbox:
+                description: sandbox reports the session-owned sandbox state.
+                properties:
+                  endpoint:
+                    description: endpoint is the sandbox address once Ready.
+                    type: string
+                  name:
+                    description: name is the Sandbox object name.
+                    type: string
+                  phase:
+                    description: phase is the sandbox lifecycle state (Provisioning,
+                      Ready, Failed).
+                    type: string
+                type: object
+              sessionID:
+                description: sessionID is the platform session identifier (event-mode
+                  sessions).
+                type: string
+              usage:
+                description: usage aggregates session consumption.
+                properties:
+                  estimatedCost:
+                    description: estimatedCost is the cumulative cost as a decimal
+                      string.
+                    type: string
+                  inputTokens:
+                    description: inputTokens is the cumulative prompt token count.
+                    format: int64
+                    type: integer
+                  outputTokens:
+                    description: outputTokens is the cumulative completion token count.
+                    format: int64
+                    type: integer
+                  toolCalls:
+                    description: toolCalls is the cumulative tool invocation count.
+                    format: int64
+                    type: integer
+                type: object
             type: object
         type: object
     served: true
@@ -777,6 +1492,41 @@ spec:
                 required:
                 - url
                 type: object
+              environmentRef:
+                description: environmentRef overrides the sandbox environment for
+                  this task.
+                properties:
+                  name:
+                    default: ""
+                    description: |-
+                      Name of the referent.
+                      This field is effectively required, but due to backwards compatibility is
+                      allowed to be empty. Instances of this type with an empty value here are
+                      almost certainly wrong.
+                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                    type: string
+                type: object
+                x-kubernetes-map-type: atomic
+              execution:
+                description: execution selects the task execution mode.
+                properties:
+                  interrupt:
+                    description: |-
+                      interrupt requests interrupting the session's current run instead of
+                      appending new work.
+                    type: boolean
+                  mode:
+                    default: legacy
+                    description: |-
+                      mode selects legacy dispatch, appending to a session event log, or
+                      creating a new session. append-to-session and create-session behavior
+                      arrives with the event store (phase 2); the fields validate now.
+                    enum:
+                    - legacy
+                    - append-to-session
+                    - create-session
+                    type: string
+                type: object
               input:
                 description: input is the opaque task payload forwarded to the runtime.
                 type: object
@@ -825,6 +1575,17 @@ spec:
             - agentRef
             - input
             type: object
+            x-kubernetes-validations:
+            - message: execution.mode append-to-session requires sessionRef
+              rule: '!has(self.execution) || self.execution.mode != ''append-to-session''
+                || has(self.sessionRef)'
+            - message: interrupt requires sessionRef and a session execution mode
+              rule: '!has(self.execution) || !has(self.execution.interrupt) || self.execution.interrupt
+                == false || (has(self.sessionRef) && self.execution.mode != ''legacy'')'
+            - message: execution.mode create-session must not set sessionRef; it provisions
+                its own session
+              rule: '!has(self.execution) || self.execution.mode != ''create-session''
+                || !has(self.sessionRef)'
           status:
             description: status reports the observed task state.
             properties:
@@ -902,6 +1663,9 @@ spec:
                   - type
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
               observedGeneration:
                 description: observedGeneration is the spec generation last reconciled.
                 format: int64
@@ -931,9 +1695,6 @@ spec:
                       count.
                     format: int64
                     type: integer
-                required:
-                - inputTokens
-                - outputTokens
                 type: object
             type: object
         type: object
@@ -996,6 +1757,18 @@ spec:
                 - always-allow
                 - require-approval
                 type: string
+              audit:
+                description: audit configures tool call audit behavior.
+                properties:
+                  enabled:
+                    default: true
+                    description: enabled gates audit recording of invocations.
+                    type: boolean
+                  redactSecrets:
+                    default: true
+                    description: redactSecrets gates secret redaction in audit records.
+                    type: boolean
+                type: object
               authSecretRef:
                 description: authSecretRef references a Secret key holding the backend
                   auth token.
@@ -1040,11 +1813,87 @@ spec:
                 required:
                 - name
                 type: object
+              capability:
+                description: capability describes the tool's permission and network
+                  boundary.
+                properties:
+                  credentials:
+                    description: |-
+                      credentials declares which credential the tool may use and where it
+                      is projected.
+                    properties:
+                      accessRef:
+                        description: accessRef references the Secret holding the credential.
+                        properties:
+                          name:
+                            default: ""
+                            description: |-
+                              Name of the referent.
+                              This field is effectively required, but due to backwards compatibility is
+                              allowed to be empty. Instances of this type with an empty value here are
+                              almost certainly wrong.
+                              More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                            type: string
+                        type: object
+                        x-kubernetes-map-type: atomic
+                      target:
+                        default: tool-gateway-only
+                        description: target restricts where the credential may be
+                          projected.
+                        enum:
+                        - harness-only
+                        - tool-gateway-only
+                        - sandbox
+                        type: string
+                    type: object
+                  network:
+                    description: network bounds the tool's outbound access.
+                    properties:
+                      allowedDomains:
+                        description: allowedDomains lists permitted destination domains.
+                        items:
+                          type: string
+                        type: array
+                    type: object
+                  scopes:
+                    description: scopes lists the capability scopes granted to the
+                      tool.
+                    items:
+                      type: string
+                    type: array
+                type: object
               enabled:
                 default: true
                 description: enabled gates whether the tool is exposed to agents;
                   defaults to true.
                 type: boolean
+              execution:
+                description: execution bounds tool invocation resources.
+                properties:
+                  idempotency:
+                    default: optional
+                    description: idempotency declares the tool's idempotency guarantee.
+                    enum:
+                    - required
+                    - optional
+                    - none
+                    type: string
+                  maxInputBytes:
+                    description: maxInputBytes caps the invocation input size.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  maxOutputBytes:
+                    description: maxOutputBytes caps the invocation output size.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  timeoutSeconds:
+                    default: 30
+                    description: timeoutSeconds bounds a single invocation.
+                    format: int64
+                    type: integer
+                type: object
               http:
                 description: http configures an HTTP backend (type=http).
                 properties:
@@ -1086,6 +1935,11 @@ spec:
                 - http
                 - shell
                 - builtin
+                type: string
+              version:
+                description: |-
+                  version labels the tool implementation version (snapshotted into
+                  AgentRevision via the agent spec).
                 type: string
             required:
             - type
@@ -1151,6 +2005,9 @@ spec:
                   - type
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
               observedGeneration:
                 description: observedGeneration is the spec generation last reconciled.
                 format: int64
@@ -1214,6 +2071,112 @@ spec:
           spec:
             description: spec defines the desired agent configuration.
             properties:
+              environmentRef:
+                description: environmentRef references the default AgentEnvironment
+                  for sessions.
+                properties:
+                  name:
+                    default: ""
+                    description: |-
+                      Name of the referent.
+                      This field is effectively required, but due to backwards compatibility is
+                      allowed to be empty. Instances of this type with an empty value here are
+                      almost certainly wrong.
+                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                    type: string
+                type: object
+                x-kubernetes-map-type: atomic
+              harness:
+                description: harness opts the agent into platform-harness Session/Event
+                  mode.
+                properties:
+                  context:
+                    description: context configures context-window management.
+                    properties:
+                      checkpointEveryTurns:
+                        description: checkpointEveryTurns sets the checkpoint cadence
+                          in model turns.
+                        format: int32
+                        minimum: 1
+                        type: integer
+                      compaction:
+                        default: automatic
+                        description: compaction selects the context compaction strategy.
+                        enum:
+                        - automatic
+                        - manual
+                        - "off"
+                        type: string
+                    type: object
+                  image:
+                    description: image is the harness container image.
+                    type: string
+                  maxDurationSeconds:
+                    description: maxDurationSeconds bounds a single harness wake window.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  maxTurns:
+                    description: maxTurns bounds model turns per session wake.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  recovery:
+                    description: recovery configures restart-from-checkpoint behavior.
+                    properties:
+                      backoff:
+                        default: exponential
+                        description: backoff selects the retry backoff curve.
+                        enum:
+                        - exponential
+                        - linear
+                        type: string
+                      enabled:
+                        default: true
+                        description: enabled gates checkpoint-based recovery after
+                          harness failure.
+                        type: boolean
+                      maxAttempts:
+                        default: 5
+                        description: maxAttempts bounds recovery retries.
+                        format: int32
+                        minimum: 1
+                        type: integer
+                    type: object
+                  ref:
+                    description: |-
+                      ref references a reusable AgentHarness (reserved; the AgentHarness CRD
+                      arrives in a later phase). Inline fields below are the phase-1 path.
+                    properties:
+                      name:
+                        default: ""
+                        description: |-
+                          Name of the referent.
+                          This field is effectively required, but due to backwards compatibility is
+                          allowed to be empty. Instances of this type with an empty value here are
+                          almost certainly wrong.
+                          More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                        type: string
+                    type: object
+                    x-kubernetes-map-type: atomic
+                  streaming:
+                    description: streaming configures event streaming.
+                    properties:
+                      enabled:
+                        default: true
+                        description: enabled gates streaming output.
+                        type: boolean
+                      protocol:
+                        default: sse
+                        description: protocol selects the stream protocol.
+                        enum:
+                        - sse
+                        type: string
+                    type: object
+                  version:
+                    description: version labels the harness configuration version.
+                    type: string
+                type: object
               image:
                 description: image is the agent runtime container image.
                 type: string
@@ -1252,12 +2215,46 @@ spec:
                   name:
                     description: name is the model identifier passed to the runtime.
                     type: string
+                  parameters:
+                    description: parameters carries optional model request parameters.
+                    properties:
+                      maxOutputTokens:
+                        description: maxOutputTokens bounds the model response length.
+                        format: int32
+                        type: integer
+                      temperature:
+                        description: temperature is the sampling temperature as a
+                          decimal string, e.g. "0.2".
+                        pattern: ^\d+(\.\d+)?$
+                        type: string
+                    type: object
+                  provider:
+                    description: |-
+                      provider selects the model API family (e.g. anthropic, openai). Empty
+                      means the legacy OpenAI-compatible endpoint contract.
+                    type: string
                 required:
                 - endpoint
                 - name
                 type: object
               policyRef:
                 description: policyRef references an execution policy for tool invocations.
+                properties:
+                  name:
+                    default: ""
+                    description: |-
+                      Name of the referent.
+                      This field is effectively required, but due to backwards compatibility is
+                      allowed to be empty. Instances of this type with an empty value here are
+                      almost certainly wrong.
+                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                    type: string
+                type: object
+                x-kubernetes-map-type: atomic
+              quotaRef:
+                description: |-
+                  quotaRef references the AgentQuota governing this agent (admission still
+                  reads the namespace "default" quota; the ref is recorded for governance).
                 properties:
                   name:
                     default: ""
@@ -1339,8 +2336,24 @@ spec:
                 description: revisionHistoryLimit bounds retained controller revisions.
                 format: int32
                 type: integer
+              runtimeRef:
+                description: |-
+                  runtimeRef references an AgentRuntime describing the agent implementation
+                  (reserved; the AgentRuntime CRD arrives in phase 2.5).
+                properties:
+                  name:
+                    default: ""
+                    description: |-
+                      Name of the referent.
+                      This field is effectively required, but due to backwards compatibility is
+                      allowed to be empty. Instances of this type with an empty value here are
+                      almost certainly wrong.
+                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                    type: string
+                type: object
+                x-kubernetes-map-type: atomic
               sandbox:
-                description: sandbox optionally configures sandboxed execution (M3).
+                description: sandbox optionally configures sandboxed execution.
                 properties:
                   templateRef:
                     description: |-
@@ -1361,12 +2374,36 @@ spec:
                 required:
                 - templateRef
                 type: object
+              sessionDefaults:
+                description: sessionDefaults sets default session behavior.
+                properties:
+                  idleTimeoutSeconds:
+                    description: idleTimeoutSeconds is the default inactivity window
+                      before auto-pause.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  interruptible:
+                    default: true
+                    description: interruptible allows sessions to be interrupted.
+                    type: boolean
+                  resumable:
+                    default: true
+                    description: resumable allows sessions to resume from checkpoint.
+                    type: boolean
+                  retentionSeconds:
+                    description: retentionSeconds is the default event/session retention
+                      window.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                type: object
               storage:
                 description: storage configures the shared session PVC.
                 properties:
                   retainOnDelete:
                     description: |-
-                      retainOnDelete is inert until M3: the session PVC currently always carries
+                      retainOnDelete is inert: the session PVC currently always carries
                       a controller ownerReference and is garbage-collected with the agent.
                     type: boolean
                   sessionSize:
@@ -1386,10 +2423,30 @@ spec:
               systemPrompt:
                 description: systemPrompt is prepended to every task's runtime configuration.
                 type: string
+              systemPromptRef:
+                description: |-
+                  systemPromptRef references a ConfigMap holding the system prompt under
+                  key "system-prompt"; used when systemPrompt is empty.
+                properties:
+                  name:
+                    default: ""
+                    description: |-
+                      Name of the referent.
+                      This field is effectively required, but due to backwards compatibility is
+                      allowed to be empty. Instances of this type with an empty value here are
+                      almost certainly wrong.
+                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                    type: string
+                type: object
+                x-kubernetes-map-type: atomic
               tools:
                 description: tools lists the AgentTools exposed to this agent's runtime.
                 items:
                   properties:
+                    required:
+                      description: required marks the tool as mandatory for the agent
+                        to become Ready.
+                      type: boolean
                     toolRef:
                       description: toolRef references an AgentTool in the same namespace.
                       properties:
@@ -1473,11 +2530,46 @@ spec:
                   - type
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
               currentRevision:
                 description: currentRevision is the controller revision currently
                   rolled out.
                 format: int64
                 type: integer
+              endpoints:
+                description: endpoints exposes platform API entrypoints.
+                properties:
+                  sessionAPI:
+                    description: sessionAPI is the relative path of the session API
+                      for this agent.
+                    type: string
+                type: object
+              environment:
+                description: environment reports the resolved default environment
+                  state.
+                properties:
+                  name:
+                    description: name is the resolved AgentEnvironment name.
+                    type: string
+                  ready:
+                    description: ready reports whether the referenced environment
+                      is Ready.
+                    type: boolean
+                type: object
+              harness:
+                description: harness reports observed harness readiness (platform-harness
+                  mode).
+                properties:
+                  ready:
+                    description: ready reports whether the harness configuration is
+                      usable.
+                    type: boolean
+                  version:
+                    description: version is the observed harness configuration version.
+                    type: string
+                type: object
               observedGeneration:
                 description: observedGeneration is the spec generation last reconciled.
                 format: int64
@@ -1533,6 +2625,7 @@ rules:
 - apiGroups:
   - agent.managed.io
   resources:
+  - agentenvironments
   - agentpolicies
   - agentquotas
   - agentrevisions
@@ -1551,6 +2644,7 @@ rules:
 - apiGroups:
   - agent.managed.io
   resources:
+  - agentenvironments/status
   - agentpolicies/status
   - agentquotas/status
   - agentrevisions/status
@@ -1568,6 +2662,18 @@ rules:
   - sandboxes
   verbs:
   - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - apps
+  resources:
+  - deployments
+  verbs:
+  - create
   - get
   - list
   - patch
@@ -1577,6 +2683,18 @@ rules:
   - apps
   resources:
   - statefulsets
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - coordination.k8s.io
+  resources:
+  - leases
   verbs:
   - create
   - delete
@@ -1665,6 +2783,14 @@ spec:
       - args:
         - --metrics-bind-address=:8080
         - --health-probe-bind-address=:8081
+        - --leader-elect=true
+        - --event-api-image=agent-event-api:dev
+        - --event-store-backend=memory
+        env:
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
         image: agent-operator:dev
         imagePullPolicy: IfNotPresent
         livenessProbe:

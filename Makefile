@@ -19,8 +19,10 @@ ROOT_DIR ?= $(shell pwd)
 TOOLS_BIN_DIR ?= $(CURDIR)/bin
 export PATH := $(TOOLS_BIN_DIR):$(PATH)
 
-# Tool versions are pinned in go.mod via scripts/tools.go (prom-op pattern);
-# `go install` without @version resolves them from the main module.
+# Tool versions are pinned in the standalone scripts/ module (scripts/go.mod
+# via scripts/tools.go, prom-op pattern); `go install` without @version runs
+# from scripts/ so tool deps stay out of the main module. TOOLS_BIN_DIR is
+# absolute, so the cd does not affect the install destination.
 CONTROLLER_GEN := $(TOOLS_BIN_DIR)/controller-gen
 SETUP_ENVTEST := $(TOOLS_BIN_DIR)/setup-envtest
 GOLANGCI_LINT := $(TOOLS_BIN_DIR)/golangci-lint
@@ -50,10 +52,11 @@ build: generate manifests ## Build all packages.
 	go build ./...
 
 .PHONY: image-build
-image-build: ## Build all container images (operator, mock-runtime, toolserver).
+image-build: ## Build all container images (operator, mock-runtime, toolserver, event-api).
 	$(CONTAINER_CLI) build --build-arg GOPROXY=$(GOPROXY) -t agent-operator:dev .
 	$(CONTAINER_CLI) build --build-arg GOPROXY=$(GOPROXY) -f Dockerfile.mock -t mock-runtime:dev .
 	$(CONTAINER_CLI) build --build-arg GOPROXY=$(GOPROXY) -f Dockerfile.toolserver -t agent-toolserver:dev .
+	$(CONTAINER_CLI) build --build-arg GOPROXY=$(GOPROXY) -f Dockerfile.eventapi -t agent-event-api:dev .
 
 .PHONY: docker-build
 docker-build: image-build ## Alias for image-build (kept for existing workflows).
@@ -72,7 +75,7 @@ K8S_GEN_BINS := $(addprefix $(TOOLS_BIN_DIR)/,$(K8S_GEN_BINARIES))
 K8S_GEN_ARGS := --go-header-file $(ROOT_DIR)/hack/boilerplate.go.txt --v=1 --logtostderr
 
 $(K8S_GEN_BINS): $(TOOLS_BIN_DIR)/%:
-	GOBIN=$(TOOLS_BIN_DIR) go install k8s.io/code-generator/cmd/$*
+	cd scripts && GOBIN=$(TOOLS_BIN_DIR) go install k8s.io/code-generator/cmd/$*
 
 .PHONY: client
 client: $(K8S_GEN_BINS) ## Generate typed clientset, informers, listers, applyconfigurations (prom-op pkg/client pattern).
@@ -117,8 +120,12 @@ bundle: manifests ## Generate the deployment bundle.
 ##########
 
 .PHONY: helm-sync
-helm-sync: ## Sync CRDs and RBAC rules from config/ into the helm chart.
+helm-sync: ## Sync CRDs/RBAC from config/ into the helm chart and regenerate bundle.yaml.
 	hack/helm-sync.sh
+	# Bundle drift guard: regenerating here lets the acceptance drift check
+	# (git diff --exit-code helm/ bundle.yaml) catch a stale kustomize bundle,
+	# e.g. a new CRD missing from config/crd/bases/kustomization.yaml.
+	scripts/generate-bundle.sh
 
 .PHONY: helm-lint
 helm-lint: helm-sync ## Lint and render the helm chart.
@@ -166,7 +173,7 @@ test-unit: generate manifests ## Run unit tests with coverage.
 .PHONY: test-envtest
 test-envtest: generate manifests $(SETUP_ENVTEST) ## Run envtest integration tests.
 	$(SETUP_ENVTEST) use $(ENVTEST_K8S_VERSION) || $(SETUP_ENVTEST) use -i $(ENVTEST_K8S_VERSION)
-	KUBEBUILDER_ASSETS=$$($(SETUP_ENVTEST) use -i $(ENVTEST_K8S_VERSION) -p path) go test ./pkg/agent/... ./pkg/tool/... ./pkg/task/... ./pkg/governance/... -count=1
+	KUBEBUILDER_ASSETS=$$($(SETUP_ENVTEST) use -i $(ENVTEST_K8S_VERSION) -p path) go test ./pkg/agent/... ./pkg/tool/... ./pkg/task/... ./pkg/governance/... ./pkg/apiscompat/... ./pkg/environment/... ./pkg/eventapi/... -count=1
 
 .PHONY: envtest
 envtest: test-envtest ## Alias for test-envtest (kept for existing workflows).
@@ -187,13 +194,13 @@ $(TOOLS_BIN_DIR): ## Create tools binary directory.
 	mkdir -p $(TOOLS_BIN_DIR)
 
 $(CONTROLLER_GEN): | $(TOOLS_BIN_DIR)
-	GOBIN=$(TOOLS_BIN_DIR) go install sigs.k8s.io/controller-tools/cmd/controller-gen
+	cd scripts && GOBIN=$(TOOLS_BIN_DIR) go install sigs.k8s.io/controller-tools/cmd/controller-gen
 
 $(SETUP_ENVTEST): | $(TOOLS_BIN_DIR)
-	GOBIN=$(TOOLS_BIN_DIR) go install sigs.k8s.io/controller-runtime/tools/setup-envtest
+	cd scripts && GOBIN=$(TOOLS_BIN_DIR) go install sigs.k8s.io/controller-runtime/tools/setup-envtest
 
 $(GOLANGCI_LINT): | $(TOOLS_BIN_DIR)
-	GOBIN=$(TOOLS_BIN_DIR) go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint
+	cd scripts && GOBIN=$(TOOLS_BIN_DIR) go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint
 
 $(GOLANGCI_KAL): $(GOLANGCI_LINT)
 	# `custom` reads .custom-gcl.yml from the working directory (no -c flag in v2).

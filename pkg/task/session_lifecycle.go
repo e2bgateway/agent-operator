@@ -1,0 +1,529 @@
+// Copyright e2bgateway
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package task
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+
+	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
+	"github.com/e2bgateway/agent-operator/pkg/environment"
+	"github.com/e2bgateway/agent-operator/pkg/events"
+	"github.com/e2bgateway/agent-operator/pkg/governance"
+)
+
+// sessionCleanupFinalizer gates session deletion on sandbox cleanup per the
+// environment's cleanupPolicy (see finalizeSession).
+const sessionCleanupFinalizer = "agent.managed.io/session-cleanup"
+
+// reconcileEventMode drives the event-driven session lifecycle:
+// Pending → Starting → Running, with Paused/Resuming, terminal
+// Cancelled/Completed/Expired, and recoverable Failed. Legacy sessions
+// (IsEventMode()==false) never enter this path.
+func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agentv1alpha1.AgentSession) (ctrl.Result, error) {
+	if controllerutil.AddFinalizer(s, sessionCleanupFinalizer) {
+		if err := r.Client.Update(ctx, s); err != nil {
+			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+	}
+	switch s.Status.Phase {
+	case agentv1alpha1.SessionPhaseCancelled, agentv1alpha1.SessionPhaseCompleted, agentv1alpha1.SessionPhaseExpired:
+		// Terminal — but a lifecycle append that failed on the way in gets
+		// retried here once the store recovers (the publish's 30s requeue
+		// lands in this short-circuit; without the retry it would be dead
+		// code and the terminal event lost forever).
+		return r.retryTerminalAppend(ctx, s)
+	}
+
+	setCond := func(condType, reason, msg string) {
+		meta.SetStatusCondition(&s.Status.Conditions, metav1.Condition{
+			Type: condType, Status: metav1.ConditionTrue, Reason: reason, Message: msg,
+			ObservedGeneration: s.Generation, LastTransitionTime: metav1.Now(),
+		})
+	}
+	setEventStoreCond := func(status metav1.ConditionStatus, reason, msg string) {
+		meta.SetStatusCondition(&s.Status.Conditions, metav1.Condition{
+			Type: agentv1alpha1.ConditionEventStoreReady, Status: status, Reason: reason, Message: msg,
+			ObservedGeneration: s.Generation, LastTransitionTime: metav1.Now(),
+		})
+	}
+	// pendingRequeue carries an intermediate publish's requeue (the Resuming
+	// wake) into the pass's final result — smallest positive wins.
+	var pendingRequeue time.Duration
+	// publish persists a phase for this pass. Intermediate states (e.g.
+	// Resuming) may be published before the pass's final phase so they are
+	// observable even if the pass is interrupted.
+	//
+	// Event integration: on a phase change with a configured store,
+	// publish appends the lifecycle event(s) BEFORE the status write and
+	// advances status.eventSequence/lastEventID. An append failure demotes
+	// the session to a recoverable Failed with EventStoreReady=False (30s
+	// requeue) — except for the terminal targets Cancelled/Expired, which
+	// are published best-effort with the failure carried by the condition
+	// (terminal exemption); the terminal short-circuit retries that
+	// append after store recovery (retryTerminalAppend). Events==nil skips
+	// the event path entirely (legacy behavior).
+	publish := func(phase string, after time.Duration) (ctrl.Result, error) {
+		oldPhase := s.Status.Phase
+		s.Status.Phase = phase
+		s.Status.ObservedGeneration = s.Generation
+		s.Status.ContextPath = SessionDirRoot + "/" + s.Name
+		// SessionID must be assigned before any append: it keys the stream.
+		if s.Status.SessionID == "" {
+			s.Status.SessionID = "sess_" + string(s.UID)
+		}
+		if r.Events != nil && oldPhase != phase {
+			var appendErr error
+			appended := false
+			// Bootstrap: the first publish records session.created before the
+			// phase event. Also covers a recovery pass that never managed to
+			// append anything (store down since creation); the idempotency
+			// key dedupes if a created event already exists.
+			if oldPhase == "" || (s.Status.EventSequence == 0 && s.Status.LastEventID == "") {
+				appendErr = r.appendLifecycleEvent(ctx, s, events.TypeSessionCreated, "created")
+				appended = appendErr == nil
+			}
+			if appendErr == nil {
+				if et := phaseToEventType(oldPhase, phase); et != "" {
+					appendErr = r.appendLifecycleEvent(ctx, s, et, phase)
+					appended = appendErr == nil
+				}
+			}
+			switch {
+			case appendErr != nil:
+				setEventStoreCond(metav1.ConditionFalse, "EventAppendFailed", appendErr.Error())
+				switch phase {
+				case agentv1alpha1.SessionPhaseCancelled, agentv1alpha1.SessionPhaseExpired:
+					// Terminal exemption: the target phase is published
+					// anyway — the event is best-effort and the condition
+					// carries the failure. Demoting a terminal transition to
+					// Failed would strand the session short of its terminal
+					// phase while the store is down.
+				case agentv1alpha1.SessionPhaseFailed:
+					// Already Failed: no recursive failure publishing.
+				default:
+					s.Status.Phase = agentv1alpha1.SessionPhaseFailed
+					// Best-effort session.failed. If this append fails too,
+					// the condition stays False and the 30s requeue retries
+					// the transition.
+					_ = r.appendLifecycleEvent(ctx, s, events.TypeSessionFailed, agentv1alpha1.SessionPhaseFailed)
+				}
+				after = 30 * time.Second
+			case appended:
+				setEventStoreCond(metav1.ConditionTrue, "EventStoreReady", "lifecycle events appended")
+			}
+		}
+		if err := r.Client.Status().Update(ctx, s); err != nil {
+			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		after = mergeRequeue(after, pendingRequeue)
+		pendingRequeue = 0
+		return ctrl.Result{RequeueAfter: after}, nil
+	}
+
+	// Cancel is terminal and needs no agent/env resolution: it must never be
+	// starved by quota admission or missing/degraded references.
+	if s.Spec.DesiredState == agentv1alpha1.DesiredStateCancelled {
+		return publish(agentv1alpha1.SessionPhaseCancelled, 0)
+	}
+
+	// Resolve agent (for sessionDefaults) and environment up front so the
+	// expiry snapshot can be refreshed from a live env BEFORE the terminal
+	// Expired check (extension refresh). Reference loss is handled after
+	// the expiry check: terminal expiry wins over pause and reference loss.
+	var a agentv1alpha1.ManagedAgent
+	agentNotFound := false
+	if err := r.Client.Get(ctx, types.NamespacedName{Name: s.Spec.AgentRef.Name, Namespace: s.Namespace}, &a); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return ctrl.Result{}, err
+		}
+		agentNotFound = true
+	}
+	envName := ""
+	if s.Spec.EnvironmentRef != nil {
+		envName = s.Spec.EnvironmentRef.Name
+	} else if !agentNotFound && a.Spec.EnvironmentRef != nil {
+		envName = a.Spec.EnvironmentRef.Name
+	}
+	var env agentv1alpha1.AgentEnvironment
+	envNotFound := false
+	if envName != "" {
+		if err := r.Client.Get(ctx, types.NamespacedName{Name: envName, Namespace: s.Namespace}, &env); err != nil {
+			if !apierrors.IsNotFound(err) {
+				return ctrl.Result{}, err
+			}
+			envNotFound = true
+		}
+	}
+	// Lifetime expiry: snapshot creationTimestamp + maxLifetimeSeconds into
+	// status.expiryTime so expiry survives env deletion; only
+	// write when unset or changed. The refresh runs BEFORE the Expired check
+	// so an extended maxLifetime is honored instead of expiring the session
+	// on a stale snapshot; the persisted snapshot is the fallback when the
+	// env is missing. The env object exists here, so expiry is reachable
+	// even while the env is not Ready.
+	if envName != "" && !envNotFound && env.Spec.Lifecycle != nil && env.Spec.Lifecycle.MaxLifetimeSeconds != nil {
+		expiry := metav1.NewTime(s.CreationTimestamp.Add(time.Duration(*env.Spec.Lifecycle.MaxLifetimeSeconds) * time.Second))
+		if s.Status.ExpiryTime == nil || !s.Status.ExpiryTime.Equal(&expiry) {
+			s.Status.ExpiryTime = &expiry
+		}
+	}
+	if s.Status.ExpiryTime != nil && time.Now().After(s.Status.ExpiryTime.Time) {
+		return publish(agentv1alpha1.SessionPhaseExpired, 0)
+	}
+
+	if agentNotFound {
+		setCond(agentv1alpha1.ConditionAgentNotReady, "AgentNotFound", "referenced ManagedAgent "+s.Spec.AgentRef.Name+" not found")
+		// Reference loss keeps an admitted session's phase;
+		// only the admission stage (""/Pending) stays Pending.
+		if sessionAdmitted(s.Status.Phase) {
+			return publish(s.Status.Phase, 30*time.Second)
+		}
+		return publish(agentv1alpha1.SessionPhasePending, 30*time.Second)
+	}
+	meta.RemoveStatusCondition(&s.Status.Conditions, agentv1alpha1.ConditionAgentNotReady)
+
+	if envName == "" {
+		setCond(agentv1alpha1.ConditionEnvironmentNotReady, "NoEnvironment", "no environmentRef on session or agent")
+		return publish(agentv1alpha1.SessionPhasePending, 30*time.Second)
+	}
+	if envNotFound {
+		setCond(agentv1alpha1.ConditionEnvironmentNotReady, "EnvironmentNotFound", "referenced AgentEnvironment "+envName+" not found")
+		if !sessionAdmitted(s.Status.Phase) {
+			return publish(agentv1alpha1.SessionPhasePending, 30*time.Second)
+		}
+		// Admitted session, env lost: keep the phase while the
+		// session sandbox is still around — EnsureSandboxFromTemplate only
+		// needs the template at create time. Sandbox lost AND env lost is a
+		// recoverable Failed, not a Pending demotion.
+		if s.Status.Sandbox != nil && r.RESTMapper != nil {
+			sb := &unstructured.Unstructured{}
+			sb.SetGroupVersionKind(SandboxGVK)
+			err := r.Client.Get(ctx, types.NamespacedName{Name: s.Name + "-sbx", Namespace: s.Namespace}, sb)
+			if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+				setCond(agentv1alpha1.ConditionSandboxFailed, "SandboxLost", "session sandbox "+s.Name+"-sbx lost while environment "+envName+" is missing")
+				s.Status.Sandbox = &agentv1alpha1.SessionSandboxStatus{Phase: "Failed", Name: s.Name + "-sbx"}
+				return publish(agentv1alpha1.SessionPhaseFailed, 30*time.Second)
+			}
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		return publish(s.Status.Phase, 30*time.Second)
+	}
+	// Pause keeps sandbox and event state; reachable regardless of env
+	// readiness or quota.
+	if s.Spec.DesiredState == agentv1alpha1.DesiredStatePaused {
+		return publish(agentv1alpha1.SessionPhasePaused, 0)
+	}
+	// Leaving Paused with desiredState=Running happens two ways:
+	//   - wake-on-task: the task controller refreshed LastActiveTime, so the
+	//     idle deadline is in the future again;
+	//   - explicit resume: spec.desiredState changed back to Running, bumping
+	//     generation past the observed one.
+	// Reset activity in both cases so a stale timestamp cannot immediately
+	// re-pause the session. An idle pause whose spec did not change and whose
+	// activity is still stale stays Paused (the idle check below re-publishes
+	// it); otherwise the pause's own status write would wake it instantly.
+	waking := false
+	if s.Status.Phase == agentv1alpha1.SessionPhasePaused {
+		freshActivity := s.Status.LastActiveTime != nil && !idleExpired(s, &a, &env)
+		explicitResume := s.Generation > s.Status.ObservedGeneration
+		if freshActivity || explicitResume {
+			now := metav1.Now()
+			s.Status.LastActiveTime = &now
+			waking = true
+		}
+	}
+	if env.Status.Phase != agentv1alpha1.PhaseReady {
+		setCond(agentv1alpha1.ConditionEnvironmentNotReady, "EnvironmentNotReady", "environment phase is "+env.Status.Phase)
+		// An env that exists but is not Ready keeps an admitted session's
+		// phase (aligning with the NotFound stance): the sandbox may
+		// still be alive and the degradation is usually transient. Only the
+		// admission stage (""/Pending) demotes to Pending.
+		if sessionAdmitted(s.Status.Phase) {
+			return publish(s.Status.Phase, 10*time.Second)
+		}
+		return publish(agentv1alpha1.SessionPhasePending, 10*time.Second)
+	}
+	meta.RemoveStatusCondition(&s.Status.Conditions, agentv1alpha1.ConditionEnvironmentNotReady)
+
+	// Quota admission gates only sessions not yet admitted (phase empty or
+	// Pending). Once a session reaches Starting its admission is kept:
+	// re-checking Starting sessions lets two competing sessions demote each
+	// other forever (admission oscillation). CheckSessionAdmission counts the
+	// not-yet-Starting caller against hard.concurrentSessions.
+	switch s.Status.Phase {
+	case "", agentv1alpha1.SessionPhasePending:
+		if allowed, reason, err := governance.CheckSessionAdmission(ctx, r.Client, s.Namespace); err != nil {
+			return ctrl.Result{}, err
+		} else if !allowed {
+			setCond(agentv1alpha1.ConditionQuotaExceeded, "QuotaExceeded", reason)
+			return publish(agentv1alpha1.SessionPhasePending, 10*time.Second)
+		}
+		meta.RemoveStatusCondition(&s.Status.Conditions, agentv1alpha1.ConditionQuotaExceeded)
+	}
+
+	// Desired Running: provision/verify the session sandbox.
+	if env.Spec.Sandbox == nil || r.RESTMapper == nil {
+		// No sandbox gate (no env sandbox, or sandbox-unaware registration):
+		// the same idle deadline semantics as the sandbox path apply.
+		if idleExpired(s, &a, &env) {
+			return publish(agentv1alpha1.SessionPhasePaused, 0)
+		}
+		return publish(agentv1alpha1.SessionPhaseRunning, idleRequeue(s, &a, &env))
+	}
+	// Resume: persist Resuming before sandbox verification so
+	// a resume waiting on its sandbox stays observably Resuming. A stale
+	// idle pause without a wake is NOT a resume: publishing Resuming there
+	// would flap Paused↔Resuming on every watch event.
+	resuming := waking || s.Status.Phase == agentv1alpha1.SessionPhaseResuming
+	if waking {
+		res, err := publish(agentv1alpha1.SessionPhaseResuming, 0)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		// The intermediate result is not discarded: a failed Resuming
+		// publish schedules a 30s retry that must merge into this pass's
+		// final result.
+		pendingRequeue = res.RequeueAfter
+	}
+	endpoint, ready, err := EnsureSandboxFromTemplate(ctx, r.Client, r.RESTMapper, s,
+		s.Name+"-sbx", s.Namespace, env.Spec.Sandbox.TemplateRef.Name,
+		map[string]string{environment.EnvironmentLabel: env.Name, environment.SessionLabel: s.Name})
+	if err != nil {
+		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) || errors.Is(err, ErrSandboxCRDNotInstalled) {
+			// Configuration failure: recoverable Failed state, retried on cadence.
+			setCond(agentv1alpha1.ConditionSandboxFailed, "SandboxFailed", "sandbox: "+err.Error())
+			s.Status.Sandbox = &agentv1alpha1.SessionSandboxStatus{Phase: "Failed", Name: s.Name + "-sbx"}
+			return publish(agentv1alpha1.SessionPhaseFailed, 30*time.Second)
+		}
+		return ctrl.Result{}, err
+	}
+	if !ready {
+		s.Status.Sandbox = &agentv1alpha1.SessionSandboxStatus{Phase: "Provisioning", Name: s.Name + "-sbx"}
+		if resuming {
+			// A resume in progress stays Resuming while its sandbox is not
+			// Ready; a fresh start stays Starting.
+			return publish(agentv1alpha1.SessionPhaseResuming, pollInterval)
+		}
+		return publish(agentv1alpha1.SessionPhaseStarting, pollInterval)
+	}
+	meta.RemoveStatusCondition(&s.Status.Conditions, agentv1alpha1.ConditionSandboxFailed)
+	s.Status.Sandbox = &agentv1alpha1.SessionSandboxStatus{Phase: agentv1alpha1.PhaseReady, Name: s.Name + "-sbx", Endpoint: endpoint}
+
+	// Idle auto-pause (session spec > agent sessionDefaults > env lifecycle).
+	if idleExpired(s, &a, &env) {
+		return publish(agentv1alpha1.SessionPhasePaused, 0)
+	}
+	return publish(agentv1alpha1.SessionPhaseRunning, idleRequeue(s, &a, &env))
+}
+
+// retryTerminalAppend gives a terminal session whose lifecycle append failed
+// (EventStoreReady=False, reason EventAppendFailed) another chance once the
+// store recovers: the terminal short-circuit never re-runs publish, so without
+// this retry the publish's 30s requeue would be dead code and the terminal
+// event lost forever. The idempotency keys are unchanged from the failed pass
+// (pointers only advance on success), so a retry dedupes any append that
+// actually landed. On success the condition flips to True, the pointers
+// advance (monotonic guard), and the session stops requeueing; on failure the
+// condition stays False and the 30s cadence continues. Events==nil or a
+// True/absent condition keeps the plain terminal short-circuit.
+func (r *AgentSessionReconciler) retryTerminalAppend(ctx context.Context, s *agentv1alpha1.AgentSession) (ctrl.Result, error) {
+	if r.Events == nil {
+		return ctrl.Result{}, nil
+	}
+	cond := meta.FindStatusCondition(s.Status.Conditions, agentv1alpha1.ConditionEventStoreReady)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "EventAppendFailed" {
+		return ctrl.Result{}, nil
+	}
+	et := phaseToEventType(s.Status.Phase, s.Status.Phase)
+	if et == "" {
+		return ctrl.Result{}, nil // Completed emits no lifecycle event
+	}
+	var appendErr error
+	// Mirror publish's bootstrap: a store down since creation may have lost
+	// session.created too; the idempotency key dedupes if it already exists.
+	if s.Status.EventSequence == 0 && s.Status.LastEventID == "" {
+		appendErr = r.appendLifecycleEvent(ctx, s, events.TypeSessionCreated, "created")
+	}
+	if appendErr == nil {
+		appendErr = r.appendLifecycleEvent(ctx, s, et, s.Status.Phase)
+	}
+	if appendErr != nil {
+		// Still down: keep False (no status churn) and retry on cadence.
+		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+	}
+	meta.SetStatusCondition(&s.Status.Conditions, metav1.Condition{
+		Type: agentv1alpha1.ConditionEventStoreReady, Status: metav1.ConditionTrue,
+		Reason: "EventStoreReady", Message: "lifecycle events appended",
+		ObservedGeneration: s.Generation, LastTransitionTime: metav1.Now(),
+	})
+	if err := r.Client.Status().Update(ctx, s); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	return ctrl.Result{}, nil
+}
+
+// sessionAdmitted reports whether the session passed quota admission and
+// owns lifecycle state worth preserving across reference loss. Only
+// ""/Pending are still in the admission stage.
+func sessionAdmitted(phase string) bool {
+	switch phase {
+	case agentv1alpha1.SessionPhaseStarting, agentv1alpha1.SessionPhaseRunning,
+		agentv1alpha1.SessionPhasePaused, agentv1alpha1.SessionPhaseResuming,
+		agentv1alpha1.SessionPhaseFailed:
+		return true
+	}
+	return false
+}
+
+// idleExpired reports whether the idle deadline has passed. Shared by every
+// Running path (sandbox, no-sandbox, sandbox-unaware) so idle semantics are
+// consistent regardless of sandbox gating.
+func idleExpired(s *agentv1alpha1.AgentSession, a *agentv1alpha1.ManagedAgent, env *agentv1alpha1.AgentEnvironment) bool {
+	idle := idleTimeoutSeconds(s, a, env)
+	return idle > 0 && s.Status.LastActiveTime != nil &&
+		time.Now().After(s.Status.LastActiveTime.Add(time.Duration(idle)*time.Second))
+}
+
+// idleTimeoutSeconds resolves the auto-pause window with precedence
+// session spec > agent sessionDefaults > environment lifecycle.
+func idleTimeoutSeconds(s *agentv1alpha1.AgentSession, a *agentv1alpha1.ManagedAgent, env *agentv1alpha1.AgentEnvironment) int64 {
+	if s.Spec.IdleTimeoutSeconds != nil {
+		return *s.Spec.IdleTimeoutSeconds
+	}
+	if a.Spec.SessionDefaults != nil && a.Spec.SessionDefaults.IdleTimeoutSeconds != nil {
+		return *a.Spec.SessionDefaults.IdleTimeoutSeconds
+	}
+	if env.Spec.Lifecycle != nil && env.Spec.Lifecycle.IdleTimeoutSeconds != nil {
+		return *env.Spec.Lifecycle.IdleTimeoutSeconds
+	}
+	return 0
+}
+
+// idleRequeue schedules the next pass at the idle deadline (0 = no requeue).
+func idleRequeue(s *agentv1alpha1.AgentSession, a *agentv1alpha1.ManagedAgent, env *agentv1alpha1.AgentEnvironment) time.Duration {
+	idle := idleTimeoutSeconds(s, a, env)
+	if idle <= 0 || s.Status.LastActiveTime == nil {
+		return 0
+	}
+	d := time.Until(s.Status.LastActiveTime.Add(time.Duration(idle) * time.Second))
+	if d < 0 {
+		return 0
+	}
+	return d
+}
+
+// phaseToEventType maps a phase transition to its lifecycle event type
+// Resuming is an intermediate state and deliberately emits no
+// event: the subsequent Running publish emits session.resumed, so a resume
+// waiting on its sandbox does not double-report. Pending and Completed emit
+// no lifecycle event either (admission/retention are not stream milestones;
+// session.created is appended separately by publish on the first pass).
+func phaseToEventType(oldPhase, newPhase string) string {
+	switch newPhase {
+	case agentv1alpha1.SessionPhaseRunning:
+		if oldPhase == agentv1alpha1.SessionPhasePaused || oldPhase == agentv1alpha1.SessionPhaseResuming {
+			return events.TypeSessionResumed
+		}
+		return events.TypeSessionStarted
+	case agentv1alpha1.SessionPhaseStarting:
+		return events.TypeSandboxProvisioning
+	case agentv1alpha1.SessionPhasePaused:
+		return events.TypeSessionPaused
+	case agentv1alpha1.SessionPhaseCancelled:
+		return events.TypeSessionCancelled
+	case agentv1alpha1.SessionPhaseFailed:
+		return events.TypeSessionFailed
+	case agentv1alpha1.SessionPhaseExpired:
+		return events.TypeSessionExpired
+	}
+	return ""
+}
+
+// sessionStreamKey composes the event-stream key "<k8s-namespace>/<sessionID>"
+// HTTPStore splits it on the first "/" into the data-plane
+// ?namespace= parameter, isolating streams per Kubernetes namespace; a bare
+// sessionID would collapse every operator stream into the data-plane
+// "default" namespace. An empty namespace (unit fixtures) falls back to
+// "default", matching the store-side splitSession semantics.
+func sessionStreamKey(s *agentv1alpha1.AgentSession) string {
+	ns := s.Namespace
+	if ns == "" {
+		ns = "default"
+	}
+	return ns + "/" + s.Status.SessionID
+}
+
+// appendLifecycleEvent appends one lifecycle event to the session's stream.
+// The idempotency key scopes (UID, phase, last appended sequence): repeated
+// reconciles at the same phase never reach this helper (publish guards on
+// phase change), and a retried transition at the same sequence dedupes in
+// the store. On success the status pointers advance to the stored event.
+func (r *AgentSessionReconciler) appendLifecycleEvent(ctx context.Context, s *agentv1alpha1.AgentSession, eventType, phase string) error {
+	key := fmt.Sprintf("%s:%s:%d", s.UID, phase, s.Status.EventSequence)
+	payload, err := json.Marshal(map[string]string{"phase": phase})
+	if err != nil {
+		return err
+	}
+	eventID, err := r.Events.AppendIfAbsent(ctx, sessionStreamKey(s), key, events.Event{
+		Type:     eventType,
+		Producer: "agent-operator",
+		Payload:  payload,
+	})
+	if err != nil {
+		return err
+	}
+	// Append only returns the EventID; fetch the stored event for its
+	// authoritative sequence (store contract).
+	ev, err := r.Events.Get(ctx, sessionStreamKey(s), eventID)
+	if err != nil {
+		return err
+	}
+	// Pointers only advance: a stale Get (e.g. read lag returning an
+	// older event) must never regress EventSequence/LastEventID. From empty
+	// pointers the first fetched event always assigns.
+	if ev.Sequence > s.Status.EventSequence || (s.Status.EventSequence == 0 && s.Status.LastEventID == "") {
+		s.Status.EventSequence = ev.Sequence
+		s.Status.LastEventID = ev.EventID
+	}
+	return nil
+}
+
+// mergeRequeue combines two requeue delays: the smallest positive wins
+// (0 means "no requeue"). Used to fold an intermediate publish's requeue
+// into the pass's final result.
+func mergeRequeue(a, b time.Duration) time.Duration {
+	if a <= 0 {
+		return b
+	}
+	if b <= 0 || a < b {
+		return a
+	}
+	return b
+}

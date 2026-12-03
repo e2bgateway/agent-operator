@@ -46,6 +46,89 @@ type AgentPolicySpec struct {
 	// outputFilter is passed to the runtime for output filtering.
 	// +optional
 	OutputFilter string `json:"outputFilter,omitempty"`
+	// deniedTools blacklists tool names; denied tools are never rendered into
+	// runtime config, even when allowedTools is empty.
+	// +optional
+	DeniedTools []string `json:"deniedTools,omitempty"`
+	// allowedEgressDomains lists permitted outbound domains (additive to the
+	// CIDR-based egress rules; enforcement arrives with the egress gateway).
+	// +optional
+	AllowedEgressDomains []string `json:"allowedEgressDomains,omitempty"`
+	// session bounds session lifecycle behavior.
+	// +optional
+	Session *SessionPolicy `json:"session,omitempty"`
+	// harness bounds platform-harness behavior.
+	// +optional
+	Harness *HarnessPolicy `json:"harness,omitempty"`
+	// credentials bounds credential providers and projection.
+	// +optional
+	Credentials *CredentialPolicy `json:"credentials,omitempty"`
+	// approvals declares operations requiring human approval.
+	// +optional
+	Approvals *ApprovalPolicy `json:"approvals,omitempty"`
+}
+
+// SessionPolicy bounds session lifecycle behavior.
+type SessionPolicy struct {
+	// maxDurationSeconds bounds a session's lifetime.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	MaxDurationSeconds *int64 `json:"maxDurationSeconds,omitempty"`
+	// maxConcurrent bounds concurrently running sessions per agent.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	MaxConcurrent *int32 `json:"maxConcurrent,omitempty"`
+	// allowInterrupt permits interrupting running sessions.
+	// +optional
+	AllowInterrupt *bool `json:"allowInterrupt,omitempty"`
+	// allowExternalEvents permits external event injection.
+	// +optional
+	AllowExternalEvents *bool `json:"allowExternalEvents,omitempty"`
+}
+
+// HarnessPolicy bounds platform-harness behavior.
+type HarnessPolicy struct {
+	// allowedImages whitelists harness image prefixes.
+	// +optional
+	AllowedImages []string `json:"allowedImages,omitempty"`
+	// maxTurns caps model turns per wake.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	MaxTurns *int32 `json:"maxTurns,omitempty"`
+	// maxToolCalls caps tool invocations per wake.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	MaxToolCalls *int32 `json:"maxToolCalls,omitempty"`
+}
+
+// CredentialPolicy bounds credential usage.
+type CredentialPolicy struct {
+	// allowedProviders whitelists model/credential providers.
+	// +optional
+	AllowedProviders []string `json:"allowedProviders,omitempty"`
+	// allowSandboxAccess permits credentials to be projected into sandboxes.
+	// +optional
+	AllowSandboxAccess *bool `json:"allowSandboxAccess,omitempty"`
+}
+
+// ApprovalPolicy declares operations requiring human approval.
+type ApprovalPolicy struct {
+	// requiredFor lists the operations gated by approval.
+	// +optional
+	RequiredFor []ApprovalRequirement `json:"requiredFor,omitempty"`
+}
+
+// ApprovalRequirement names one approval-gated operation dimension.
+type ApprovalRequirement struct {
+	// tool gates invocations of the named tool.
+	// +optional
+	Tool string `json:"tool,omitempty"`
+	// network gates access to the named network class (e.g. private).
+	// +optional
+	Network string `json:"network,omitempty"`
+	// credential gates use of the named credential class (e.g. write).
+	// +optional
+	Credential string `json:"credential,omitempty"`
 }
 
 // AgentPolicyStatus reports policy application state.
@@ -54,6 +137,8 @@ type AgentPolicyStatus struct {
 	// +optional
 	AppliedAgents int32 `json:"appliedAgents,omitempty"`
 	// conditions represent the latest available observations.
+	// +listType=map
+	// +listMapKey=type
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }

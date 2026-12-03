@@ -30,6 +30,30 @@ type QuotaList struct {
 	// gpu limits total GPU requests across agents.
 	// +optional
 	GPU int64 `json:"gpu,omitempty"`
+	// sessions limits the number of AgentSessions.
+	// +optional
+	Sessions int64 `json:"sessions,omitempty"`
+	// concurrentSessions limits event-mode sessions in active phases.
+	// +optional
+	ConcurrentSessions int64 `json:"concurrentSessions,omitempty"`
+	// harnessPods limits harness Pods (enforcement arrives with phase 3).
+	// +optional
+	HarnessPods int64 `json:"harnessPods,omitempty"`
+	// sandboxes limits Sandbox objects (enforcement arrives with phase 4).
+	// +optional
+	Sandboxes int64 `json:"sandboxes,omitempty"`
+	// toolCallsPerHour limits tool invocations per rolling hour.
+	// +optional
+	ToolCallsPerHour int64 `json:"toolCallsPerHour,omitempty"`
+	// eventsPerSession limits events per session.
+	// +optional
+	EventsPerSession int64 `json:"eventsPerSession,omitempty"`
+	// storageBytes limits session/artifact storage.
+	// +optional
+	StorageBytes int64 `json:"storageBytes,omitempty"`
+	// estimatedCostPerDay caps daily cost as a decimal string.
+	// +optional
+	EstimatedCostPerDay string `json:"estimatedCostPerDay,omitempty"`
 }
 
 // AgentQuotaSpec defines namespace quota hard limits.
@@ -45,6 +69,8 @@ type AgentQuotaStatus struct {
 	// +optional
 	Used QuotaList `json:"used,omitempty"`
 	// conditions represent the latest available observations.
+	// +listType=map
+	// +listMapKey=type
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }

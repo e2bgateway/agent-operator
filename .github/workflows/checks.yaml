@@ -15,15 +15,18 @@ jobs:
         run: go test ./pkg/... ./internal/...
       - name: envtest
         run: |
-          GOBIN=$PWD/bin go install sigs.k8s.io/controller-runtime/tools/setup-envtest
-          KUBEBUILDER_ASSETS=$(bin/setup-envtest use 1.37.x -p path) go test ./pkg/agent/... ./pkg/tool/... ./pkg/task/... -count=1
+          # Tools are pinned in the standalone scripts/ module (scripts/go.mod).
+          mkdir -p bin
+          (cd scripts && GOBIN=$PWD/../bin go install sigs.k8s.io/controller-runtime/tools/setup-envtest)
+          # Keep this package list in sync with Makefile test-envtest (all 7 suites).
+          KUBEBUILDER_ASSETS=$(bin/setup-envtest use 1.37.x -p path) go test ./pkg/agent/... ./pkg/tool/... ./pkg/task/... ./pkg/governance/... ./pkg/apiscompat/... ./pkg/environment/... ./pkg/eventapi/... -count=1
       - name: Helm chart
         run: |
           make manifests
           git diff --exit-code config/
           make helm-sync
           git add -N helm/
-          git diff --exit-code helm/
+          git diff --exit-code helm/ bundle.yaml
           helm lint helm/agent-operator
           helm template agent-operator helm/agent-operator >/dev/null
       - name: Lint

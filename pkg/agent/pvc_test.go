@@ -23,10 +23,30 @@ import (
 )
 
 func TestBuildPVC(t *testing.T) {
-	a := testAgent()
-	a.Spec.Storage.SessionSize = resource.MustParse("5Gi")
-	pvc := BuildPVC(a)
-	require.Equal(t, "demo-sessions", pvc.Name)
-	require.Equal(t, resource.MustParse("5Gi"), pvc.Spec.Resources.Requests[corev1.ResourceStorage])
-	require.Equal(t, []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, pvc.Spec.AccessModes)
+	for _, tc := range []struct {
+		Scenario    string
+		SessionSize string
+		ExpectSize  string
+	}{
+		{
+			Scenario:    "explicit session size",
+			SessionSize: "5Gi",
+			ExpectSize:  "5Gi",
+		},
+		{
+			Scenario:   "unset session size falls back to default",
+			ExpectSize: "10Gi",
+		},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			a := testAgent()
+			if tc.SessionSize != "" {
+				a.Spec.Storage.SessionSize = resource.MustParse(tc.SessionSize)
+			}
+			pvc := BuildPVC(a)
+			require.Equal(t, "demo-sessions", pvc.Name)
+			require.Equal(t, resource.MustParse(tc.ExpectSize), pvc.Spec.Resources.Requests[corev1.ResourceStorage])
+			require.Equal(t, []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, pvc.Spec.AccessModes)
+		})
+	}
 }

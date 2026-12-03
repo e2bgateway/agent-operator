@@ -42,9 +42,59 @@ spec:
           spec:
             description: spec defines the policy constraints.
             properties:
+              allowedEgressDomains:
+                description: |-
+                  allowedEgressDomains lists permitted outbound domains (additive to the
+                  CIDR-based egress rules; enforcement arrives with the egress gateway).
+                items:
+                  type: string
+                type: array
               allowedTools:
                 description: allowedTools whitelists tool names; empty means all tools
                   allowed.
+                items:
+                  type: string
+                type: array
+              approvals:
+                description: approvals declares operations requiring human approval.
+                properties:
+                  requiredFor:
+                    description: requiredFor lists the operations gated by approval.
+                    items:
+                      description: ApprovalRequirement names one approval-gated operation
+                        dimension.
+                      properties:
+                        credential:
+                          description: credential gates use of the named credential
+                            class (e.g. write).
+                          type: string
+                        network:
+                          description: network gates access to the named network class
+                            (e.g. private).
+                          type: string
+                        tool:
+                          description: tool gates invocations of the named tool.
+                          type: string
+                      type: object
+                    type: array
+                type: object
+              credentials:
+                description: credentials bounds credential providers and projection.
+                properties:
+                  allowSandboxAccess:
+                    description: allowSandboxAccess permits credentials to be projected
+                      into sandboxes.
+                    type: boolean
+                  allowedProviders:
+                    description: allowedProviders whitelists model/credential providers.
+                    items:
+                      type: string
+                    type: array
+                type: object
+              deniedTools:
+                description: |-
+                  deniedTools blacklists tool names; denied tools are never rendered into
+                  runtime config, even when allowedTools is empty.
                 items:
                   type: string
                 type: array
@@ -67,6 +117,25 @@ spec:
                   - cidr
                   type: object
                 type: array
+              harness:
+                description: harness bounds platform-harness behavior.
+                properties:
+                  allowedImages:
+                    description: allowedImages whitelists harness image prefixes.
+                    items:
+                      type: string
+                    type: array
+                  maxToolCalls:
+                    description: maxToolCalls caps tool invocations per wake.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  maxTurns:
+                    description: maxTurns caps model turns per wake.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                type: object
               outputFilter:
                 description: outputFilter is passed to the runtime for output filtering.
                 type: string
@@ -125,6 +194,27 @@ spec:
                     type: object
                 type: object
                 x-kubernetes-map-type: atomic
+              session:
+                description: session bounds session lifecycle behavior.
+                properties:
+                  allowExternalEvents:
+                    description: allowExternalEvents permits external event injection.
+                    type: boolean
+                  allowInterrupt:
+                    description: allowInterrupt permits interrupting running sessions.
+                    type: boolean
+                  maxConcurrent:
+                    description: maxConcurrent bounds concurrently running sessions
+                      per agent.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  maxDurationSeconds:
+                    description: maxDurationSeconds bounds a session's lifetime.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                type: object
             required:
             - selector
             type: object
@@ -193,6 +283,9 @@ spec:
                   - type
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
             type: object
         type: object
     served: true

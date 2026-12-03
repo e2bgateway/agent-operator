@@ -14,6 +14,7 @@ kind create cluster --name "$CLUSTER" --wait 120s
 kind load docker-image agent-operator:dev --name "$CLUSTER"
 kind load docker-image mock-runtime:dev --name "$CLUSTER"
 kind load docker-image agent-toolserver:dev --name "$CLUSTER"
+kind load docker-image agent-event-api:dev --name "$CLUSTER"
 
 # Helm install path (mirrors CI). Release name agent-operator keeps resource
 # names identical to the kustomize manifests; toolserver stays in default ns
@@ -21,7 +22,9 @@ kind load docker-image agent-toolserver:dev --name "$CLUSTER"
 helm install agent-operator ./helm/agent-operator \
   -n agent-system --create-namespace \
   --set toolserver.namespace=default \
-  --set toolserver.persistence.accessMode=ReadWriteOnce
+  --set toolserver.persistence.accessMode=ReadWriteOnce \
+  --set eventAPI.image.repository=agent-event-api \
+  --set eventAPI.image.tag=dev
 kubectl -n agent-system rollout status deployment/agent-operator --timeout=180s
 # The tool server's workspace PVC can take ~1m to provision; without this gate
 # the first builtin-tool task races pod startup and gets connection refused.
@@ -38,13 +41,15 @@ kubectl apply -f example/agenttool.yaml
 kubectl apply -f example/managedagent.yaml
 kubectl apply -f example/builtin-tools/
 
-# M3: sandboxed-task tests need the agent-sandbox CRDs + controller.
+# Sandboxed-task tests need the agent-sandbox CRDs + controller.
 # Policy/quota examples stay unapplied: tests create their own so the demo
 # agent is not restricted by default.
 AGENT_SANDBOX_CLUSTER="$CLUSTER" hack/install-agent-sandbox.sh
 
 KC=$(mktemp)
 kind get kubeconfig --name "$CLUSTER" > "$KC"
-E2E_KUBECONFIG="$KC" go test ./test/e2e/... -count=1 -timeout 10m -v
+# 15m: the legacy suite plus phase-2 event-mode scenarios (real sandbox
+# provisioning + event-api assertions) can exceed the old 10m budget.
+E2E_KUBECONFIG="$KC" go test ./test/e2e/... -count=1 -timeout 15m -v
 rm -f "$KC"
-echo "M2 E2E OK"
+echo "E2E OK"

@@ -57,17 +57,53 @@ spec:
                     description: agents limits the number of ManagedAgents.
                     format: int64
                     type: integer
+                  concurrentSessions:
+                    description: concurrentSessions limits event-mode sessions in
+                      active phases.
+                    format: int64
+                    type: integer
                   concurrentTasks:
                     description: concurrentTasks limits Running AgentTasks.
+                    format: int64
+                    type: integer
+                  estimatedCostPerDay:
+                    description: estimatedCostPerDay caps daily cost as a decimal
+                      string.
+                    type: string
+                  eventsPerSession:
+                    description: eventsPerSession limits events per session.
                     format: int64
                     type: integer
                   gpu:
                     description: gpu limits total GPU requests across agents.
                     format: int64
                     type: integer
+                  harnessPods:
+                    description: harnessPods limits harness Pods (enforcement arrives
+                      with phase 3).
+                    format: int64
+                    type: integer
+                  sandboxes:
+                    description: sandboxes limits Sandbox objects (enforcement arrives
+                      with phase 4).
+                    format: int64
+                    type: integer
+                  sessions:
+                    description: sessions limits the number of AgentSessions.
+                    format: int64
+                    type: integer
+                  storageBytes:
+                    description: storageBytes limits session/artifact storage.
+                    format: int64
+                    type: integer
                   tokensPerDay:
                     description: tokensPerDay limits model tokens consumed in a rolling
                       24h window.
+                    format: int64
+                    type: integer
+                  toolCallsPerHour:
+                    description: toolCallsPerHour limits tool invocations per rolling
+                      hour.
                     format: int64
                     type: integer
                 type: object
@@ -134,6 +170,9 @@ spec:
                   - type
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
               used:
                 description: used lists the currently consumed amounts.
                 properties:
@@ -141,17 +180,53 @@ spec:
                     description: agents limits the number of ManagedAgents.
                     format: int64
                     type: integer
+                  concurrentSessions:
+                    description: concurrentSessions limits event-mode sessions in
+                      active phases.
+                    format: int64
+                    type: integer
                   concurrentTasks:
                     description: concurrentTasks limits Running AgentTasks.
+                    format: int64
+                    type: integer
+                  estimatedCostPerDay:
+                    description: estimatedCostPerDay caps daily cost as a decimal
+                      string.
+                    type: string
+                  eventsPerSession:
+                    description: eventsPerSession limits events per session.
                     format: int64
                     type: integer
                   gpu:
                     description: gpu limits total GPU requests across agents.
                     format: int64
                     type: integer
+                  harnessPods:
+                    description: harnessPods limits harness Pods (enforcement arrives
+                      with phase 3).
+                    format: int64
+                    type: integer
+                  sandboxes:
+                    description: sandboxes limits Sandbox objects (enforcement arrives
+                      with phase 4).
+                    format: int64
+                    type: integer
+                  sessions:
+                    description: sessions limits the number of AgentSessions.
+                    format: int64
+                    type: integer
+                  storageBytes:
+                    description: storageBytes limits session/artifact storage.
+                    format: int64
+                    type: integer
                   tokensPerDay:
                     description: tokensPerDay limits model tokens consumed in a rolling
                       24h window.
+                    format: int64
+                    type: integer
+                  toolCallsPerHour:
+                    description: toolCallsPerHour limits tool invocations per rolling
+                      hour.
                     format: int64
                     type: integer
                 type: object

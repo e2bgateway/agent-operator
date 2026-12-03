@@ -23,82 +23,175 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestConfigStoreDefaultsAndReload(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.yaml")
-	s := NewConfigStore(path)
-	// absent file → default allow
-	p := s.Policy("bash")
-	require.True(t, p.Enabled)
-	require.Equal(t, "always-allow", p.ApprovalPolicy)
-
-	require.NoError(t, os.WriteFile(path, []byte("tools:\n  bash:\n    enabled: false\n    approvalPolicy: require-approval\n"), 0o644))
-	require.NoError(t, s.Reload())
-	p = s.Policy("bash")
-	require.False(t, p.Enabled)
-	require.Equal(t, "require-approval", p.ApprovalPolicy)
-	// Fail-closed: once a config file exists, unlisted tools are disabled
-	// (intentional M3.5 behavior change; defaults only apply when the file
-	// is absent).
-	require.False(t, s.Policy("grep").Enabled)
+// wantPolicy is the inline expectation for one tool's resolved policy;
+// ApprovalPolicy "" means the field is not asserted.
+type wantPolicy struct {
+	Enabled        bool
+	ApprovalPolicy string
 }
 
-func TestPolicyFailClosedWhenConfigExists(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.yaml")
-	require.NoError(t, os.WriteFile(path, []byte("tools:\n  bash:\n    enabled: true\n"), 0o644))
-	s := NewConfigStore(path)
-	require.True(t, s.Policy("bash").Enabled)
-	require.False(t, s.Policy("grep").Enabled, "missing key must be disabled once config exists")
-	// absent file → default allow
-	s2 := NewConfigStore(filepath.Join(dir, "absent.yaml"))
-	require.True(t, s2.Policy("grep").Enabled)
+func requirePolicies(t *testing.T, s *ConfigStore, want map[string]wantPolicy) {
+	t.Helper()
+	for tool, w := range want {
+		p := s.Policy(tool)
+		require.Equal(t, w.Enabled, p.Enabled, "tool %q enabled", tool)
+		if w.ApprovalPolicy != "" {
+			require.Equal(t, w.ApprovalPolicy, p.ApprovalPolicy, "tool %q approvalPolicy", tool)
+		}
+	}
 }
 
-// A present-but-malformed config must fail closed: STAT presence alone makes
-// it an explicit allowlist, so an unreadable/unparseable initial config
-// disables every tool instead of falling back to default-allow.
-func TestConfigStoreMalformedInitialFailsClosed(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.yaml")
-	require.NoError(t, os.WriteFile(path, []byte("tools: not-a-map\n"), 0o644))
-	s := NewConfigStore(path)
-	require.False(t, s.Policy("bash").Enabled, "corrupt initial config must not default-allow")
-	require.False(t, s.Policy("grep").Enabled)
+func TestConfigStorePolicy(t *testing.T) {
+	tests := []struct {
+		Scenario     string
+		ConfigYAML   string // "" = config file absent
+		WantPolicies map[string]wantPolicy
+	}{
+		{
+			Scenario:   "present config enables listed tool and fails closed for unlisted",
+			ConfigYAML: "tools:\n  bash:\n    enabled: true\n",
+			WantPolicies: map[string]wantPolicy{
+				"bash": {Enabled: true},
+				// missing key must be disabled once config exists
+				"grep": {Enabled: false},
+			},
+		},
+		{
+			Scenario: "absent file defaults to allow",
+			WantPolicies: map[string]wantPolicy{
+				"grep": {Enabled: true},
+			},
+		},
+		{
+			// A present-but-malformed config must fail closed: STAT presence
+			// alone makes it an explicit allowlist, so an unreadable/unparseable
+			// initial config disables every tool instead of falling back to
+			// default-allow.
+			Scenario:   "malformed initial config fails closed",
+			ConfigYAML: "tools: not-a-map\n",
+			WantPolicies: map[string]wantPolicy{
+				"bash": {Enabled: false},
+				"grep": {Enabled: false},
+			},
+		},
+		{
+			// operator keys policies by canonical builtin name (underscores);
+			// dispatch/listTools query by hyphenated handler/URL name.
+			Scenario:   "hyphenated handler name maps to underscore config key",
+			ConfigYAML: "tools:\n  web_fetch:\n    enabled: false\n    approvalPolicy: require-approval\n",
+			WantPolicies: map[string]wantPolicy{
+				"web-fetch": {Enabled: false, ApprovalPolicy: "require-approval"},
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.yaml")
+			if tc.ConfigYAML != "" {
+				require.NoError(t, os.WriteFile(path, []byte(tc.ConfigYAML), 0o644))
+			}
+			s := NewConfigStore(path)
+			requirePolicies(t, s, tc.WantPolicies)
+		})
+	}
 }
 
-// A corrupt reload keeps the last-good config (still fail-closed for
-// unlisted tools) and recovers once the file is valid again.
-func TestConfigStoreCorruptReloadKeepsLastGood(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.yaml")
-	require.NoError(t, os.WriteFile(path, []byte("tools:\n  bash:\n    enabled: true\n"), 0o644))
-	s := NewConfigStore(path)
-	require.True(t, s.Policy("bash").Enabled)
-
-	require.NoError(t, os.WriteFile(path, []byte("tools: not-a-map\n"), 0o644))
-	// Force a distinct mtime so Reload re-reads regardless of timestamp granularity.
-	future := time.Now().Add(2 * time.Second)
-	require.NoError(t, os.Chtimes(path, future, future))
-	require.Error(t, s.Reload())
-	require.True(t, s.Policy("bash").Enabled, "corrupt reload must keep last-good policy")
-	require.False(t, s.Policy("grep").Enabled, "config presence still fail-closed for unlisted tools")
-
-	require.NoError(t, os.WriteFile(path, []byte("tools:\n  bash:\n    enabled: false\n"), 0o644))
-	future = future.Add(2 * time.Second)
-	require.NoError(t, os.Chtimes(path, future, future))
-	require.NoError(t, s.Reload())
-	require.False(t, s.Policy("bash").Enabled, "valid rewrite must be picked up")
+// configReloadStep is one mutation + observation in a reload scenario.
+type configReloadStep struct {
+	Write           string // YAML rewrite; "" = leave file unchanged
+	BumpMtime       bool   // force a distinct mtime so Reload re-reads regardless of timestamp granularity
+	Reload          bool
+	WantReloadError bool
+	WantPolicies    map[string]wantPolicy
 }
 
-func TestConfigStoreHyphenNameMapsToBuiltinKey(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.yaml")
-	// operator keys policies by canonical builtin name (underscores)
-	require.NoError(t, os.WriteFile(path, []byte("tools:\n  web_fetch:\n    enabled: false\n    approvalPolicy: require-approval\n"), 0o644))
-	s := NewConfigStore(path)
-	// dispatch/listTools query by hyphenated handler/URL name
-	p := s.Policy("web-fetch")
-	require.False(t, p.Enabled)
-	require.Equal(t, "require-approval", p.ApprovalPolicy)
+func TestConfigStoreReload(t *testing.T) {
+	tests := []struct {
+		Scenario    string
+		InitialYAML string // written before NewConfigStore; "" = absent file
+		Steps       []configReloadStep
+	}{
+		{
+			Scenario: "absent file defaults allow then reload applies config and fails closed",
+			Steps: []configReloadStep{
+				{
+					// absent file → default allow
+					WantPolicies: map[string]wantPolicy{
+						"bash": {Enabled: true, ApprovalPolicy: "always-allow"},
+					},
+				},
+				{
+					Write:  "tools:\n  bash:\n    enabled: false\n    approvalPolicy: require-approval\n",
+					Reload: true,
+					WantPolicies: map[string]wantPolicy{
+						"bash": {Enabled: false, ApprovalPolicy: "require-approval"},
+						// Fail-closed: once a config file exists, unlisted tools
+						// are disabled (intentional behavior change; defaults
+						// only apply when the file is absent).
+						"grep": {Enabled: false},
+					},
+				},
+			},
+		},
+		{
+			// A corrupt reload keeps the last-good config (still fail-closed
+			// for unlisted tools) and recovers once the file is valid again.
+			Scenario:    "corrupt reload keeps last-good config and valid rewrite recovers",
+			InitialYAML: "tools:\n  bash:\n    enabled: true\n",
+			Steps: []configReloadStep{
+				{
+					WantPolicies: map[string]wantPolicy{"bash": {Enabled: true}},
+				},
+				{
+					Write:           "tools: not-a-map\n",
+					BumpMtime:       true,
+					Reload:          true,
+					WantReloadError: true,
+					WantPolicies: map[string]wantPolicy{
+						// corrupt reload must keep last-good policy
+						"bash": {Enabled: true},
+						// config presence still fail-closed for unlisted tools
+						"grep": {Enabled: false},
+					},
+				},
+				{
+					Write:     "tools:\n  bash:\n    enabled: false\n",
+					BumpMtime: true,
+					Reload:    true,
+					// valid rewrite must be picked up
+					WantPolicies: map[string]wantPolicy{"bash": {Enabled: false}},
+				},
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.yaml")
+			if tc.InitialYAML != "" {
+				require.NoError(t, os.WriteFile(path, []byte(tc.InitialYAML), 0o644))
+			}
+			s := NewConfigStore(path)
+			future := time.Now()
+			for i, step := range tc.Steps {
+				if step.Write != "" {
+					require.NoError(t, os.WriteFile(path, []byte(step.Write), 0o644))
+				}
+				if step.BumpMtime {
+					future = future.Add(2 * time.Second)
+					require.NoError(t, os.Chtimes(path, future, future))
+				}
+				if step.Reload {
+					err := s.Reload()
+					if step.WantReloadError {
+						require.Error(t, err, "step %d", i)
+					} else {
+						require.NoError(t, err, "step %d", i)
+					}
+				}
+				requirePolicies(t, s, step.WantPolicies)
+			}
+		})
+	}
 }

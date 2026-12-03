@@ -58,6 +58,7 @@ type runtimeConfig struct {
 // The zero value imposes no constraints.
 type RenderOptions struct {
 	AllowedTools []string
+	DeniedTools  []string
 	OutputFilter string
 }
 
@@ -69,6 +70,9 @@ func BuildConfigMap(a *agentv1alpha1.ManagedAgent, tools []*agentv1alpha1.AgentT
 			continue
 		}
 		if len(opts.AllowedTools) > 0 && !slices.Contains(opts.AllowedTools, t.Name) {
+			continue
+		}
+		if slices.Contains(opts.DeniedTools, t.Name) {
 			continue
 		}
 		e := toolEntry{Name: t.Name, Type: t.Spec.Type}
@@ -94,7 +98,7 @@ func BuildConfigMap(a *agentv1alpha1.ManagedAgent, tools []*agentv1alpha1.AgentT
 			e.InputSchema = t.Spec.InputSchema.Raw
 		} else if t.Spec.Builtin != nil {
 			// Fall back to the builtin catalog so the runtime always gets an
-			// inputSchema (spec §3.3/§4); endpoint keys use hyphens.
+			// inputSchema; endpoint keys use hyphens.
 			e.InputSchema = toolserver.BuiltinSchemas[strings.ReplaceAll(t.Spec.Builtin.Name, "_", "-")]
 		}
 		cfg.Tools = append(cfg.Tools, e)

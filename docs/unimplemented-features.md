@@ -1,0 +1,232 @@
+# Unimplemented Features and Declared Limitations
+
+Everything known-but-not-yet-implemented in agent-operator, in one place.
+Companion documents: [architecture.md](architecture.md) (what exists) and
+[managed-agents-spec.md](managed-agents-spec.md) (the compatibility spec
+adapted to the project's actual state).
+
+Status legend: **reserved** = the API field exists, validates, and is
+snapshotted into AgentRevisions, but no controller reads it; **future** = no
+API surface yet; **limitation** = implemented behavior with a declared
+boundary.
+
+## 1. Phased roadmap (not yet implemented)
+
+### Phase 2.5 — AgentRuntime + runtime adapters
+
+- **AgentRuntime CRD + controller**: a reusable description of an agent
+  implementation (protocol, endpoint, adapter). `ManagedAgent.spec.runtimeRef`
+  and `AgentSession.spec.runtimeRef` are reserved placeholders; nothing
+  resolves them today. The only runtime path is legacy-http (§5 of the
+  architecture doc).
+- **Adapter registry**: A2A, AgentScope, and custom-protocol adapters mapping
+  their task/message contracts onto the operator's dispatch + event model.
+- **SDK**: client SDK for the platform API surface (sessions/events) beyond
+  the raw Event API.
+- **Mock servers**: protocol-faithful mock A2A/AgentScope servers for
+  envtest/e2e, analogous to `pkg/mockruntime` for legacy-http.
+
+### Phase 3 — platform-harness
+
+- **platform-harness mode**: `ManagedAgent.spec.harness` (inline image,
+  maxTurns, maxDurationSeconds, context compaction, recovery, streaming) is
+  fully reserved — the agent controller ignores it, `status.harness` /
+  `HarnessReady` are never populated, and `spec.image` remains required
+  (harness-only agents without a runtime image arrive with this phase).
+  `harness.ref` (a reusable AgentHarness CRD) is a later-phase placeholder.
+- **Anthropic model adapter**: `model.provider` (e.g. `anthropic`) and
+  `model.parameters` are recorded and rendered into snapshots but the runtime
+  config still carries only the model name; provider-specific request
+  handling belongs to the harness/model adapter.
+- **Harness event production + consumption**: assistant.message /
+  assistant.thinking.* / tool.call.* / harness.* event type constants exist
+  in `pkg/events` but nothing produces them; the harness consuming
+  user.message events and driving the session is Phase 3.
+- **Checkpoint-driven wake/recovery**: checkpoint store/API exists and is
+  hardened (redaction + offload), but no component creates checkpoints from
+  agent state, `status.lastCheckpointID` is never set, and
+  `harness.recovery` (restart-from-checkpoint) is inert.
+- **`Completed` session phase**: reserved terminal phase; only a harness can
+  drive a session to Completed. The constant exists and the terminal
+  short-circuit handles it, but no transition produces it today.
+- **Session input/retention/callback behavior**: `input.initialMessage` is
+  recorded (create-session fills it) but never enqueued as an event;
+  `retention.eventRetentionSeconds`/`artifactRetentionSeconds` and
+  `callback` (terminal-event POST) are reserved; `execution` sub-fields
+  (mode sync vs asynchronous, streamProtocol, interruptible, resumable,
+  autoStart) do not change behavior — only the presence of `execution` opts
+  a session into event-mode.
+
+### Phase 4 — security enforcement
+
+- **Capability tokens + Event API authentication**: the Event API has no
+  authentication today; the rendered `agent-event-api-ingress` NetworkPolicy
+  is the only boundary (see limitations below).
+- **Credential projection enforcement**: `AgentEnvironment.spec.credentials`
+  (provider projected|none, secretRefs with harness-only/tool-gateway-only
+  targets) and `AgentTool.spec.capability.credentials` (accessRef + target)
+  are recorded, never projected or enforced.
+- **MCP tunnel**: no `mcpServerRef` field exists yet; MCP tools are configured
+  inline (`AgentTool.spec.mcp.endpoint`). A managed MCP tunnel/gateway is
+  future work.
+- **Tool audit / approval state machine**: `AgentTool.spec.audit`
+  (enabled/redactSecrets) and `capability.scopes`/`capability.network` are
+  recorded, not enforced. `approvalPolicy: require-approval` currently makes
+  the toolserver refuse the call with 403 "approval required (workflow not
+  implemented)" — there is no approval request/approve/reject flow
+  (tool.call.approval_required/approved/rejected event constants exist but
+  are never produced). `AgentPolicy.spec.approvals` is likewise recorded only.
+- **Tool execution limits**: `AgentTool.spec.execution`
+  (timeoutSeconds/maxInputBytes/maxOutputBytes/idempotency) validates and
+  defaults but the toolserver does not read it (bash has its own hardcoded
+  30s/120s bounds; the body cap is a fixed 2 MiB).
+- **Domain egress enforcement**: `allowedEgressDomains` (AgentPolicy) and
+  `network.allowedDomains` (AgentEnvironment) are recorded; enforcement
+  arrives with an egress gateway. Only CIDR-based NetworkPolicies are
+  rendered today.
+- **Remaining quota counters**: `sandboxes` enforcement is slated for this
+  phase (see reserved fields below).
+
+### Phase 5 — platform operations
+
+- **Scheduling**: `AgentTask.spec.priority` is recorded but tasks are not
+  ordered by it; no queue/scheduler beyond the current admission gates.
+- **Metrics / OpenTelemetry**: only controller-runtime metrics + build info
+  exist; no per-agent/per-session business metrics, tracing, or OTel export.
+- **Cost aggregation**: `usage.estimatedCost`, `estimatedCostPerDay` and
+  token/cost rollups beyond the current token aggregation are future work.
+
+## 2. Reserved-but-inert API fields (verified against source)
+
+No controller reads these fields today; they validate, default, and enter
+AgentRevision snapshots (whole-spec JSON hash), so enabling them later is
+additive.
+
+| Field | State |
+| --- | --- |
+| `ManagedAgent.spec.runtimeRef` | reserved (AgentRuntime CRD, Phase 2.5) |
+| `ManagedAgent.spec.harness` (incl. `harness.ref`) | reserved (platform-harness, Phase 3); inline fields are the intended first path, `ref` a later CRD |
+| `ManagedAgent.spec.systemPromptRef` | reserved — config rendering reads only `spec.systemPrompt` |
+| `ManagedAgent.spec.quotaRef` | recorded for governance; admission always reads the namespace's `default` AgentQuota |
+| `ManagedAgent.status.harness` / `.environment` / `.endpoints` | never populated |
+| Conditions `HarnessReady` / `EnvironmentReady` / `ToolsReady` / `PolicyAccepted` | constants declared, never set |
+| `ManagedAgent.spec.model.provider` / `.parameters` | recorded + snapshotted; runtime config carries only the model name |
+| `ManagedAgent.spec.storage.retainOnDelete` | inert: the session PVC always carries a controller ownerReference and is garbage-collected with the agent |
+| `AgentSession.spec.runtimeRef` | reserved (Phase 2.5) |
+| `AgentSession.spec.input.initialMessage` | recorded (create-session fills it from the task input) but never enqueued into the event stream |
+| `AgentSession.spec.execution` sub-fields | presence opts into event-mode; mode/streamProtocol/interruptible/resumable/autoStart do not change behavior |
+| `AgentSession.spec.retention`, `.callback` | reserved (Phase 3) |
+| `AgentSession.status.lastCheckpointID` | never set (no checkpoint producer) |
+| `AgentSession` phase `Completed`, `Pausing` | Completed is harness-driven (Phase 3); Pausing is counted by quota aggregation but the state machine pauses directly (no intermediate publish) |
+| `AgentTask.spec.priority` | recorded, not used for ordering (Phase 5) |
+| `AgentTask.spec.execution.interrupt` | implemented with limits: appends `session.interrupted` + sets desiredState=Paused; there is no harness mid-run cancellation to perform (Phase 3); interrupting a Paused session is a no-op success; legacy sessions are refused |
+| `AgentTool.spec.version` | recorded/snapshotted only |
+| `AgentTool.spec.capability` (scopes/network/credentials) | recorded, not enforced (Phase 4) |
+| `AgentTool.spec.execution` | defaults validate; toolserver does not consume it (Phase 4) |
+| `AgentTool.spec.audit` | recorded, not enforced (Phase 4) |
+| `mcpServerRef` | absent — no such field exists yet; MCP endpoints are inline (Phase 4 MCP tunnel) |
+| `AgentEnvironment.spec.mode` (self-hosted/platform) | recorded; no behavioral difference |
+| `AgentEnvironment.spec.sandbox.provisioner` / `.perSession` / `.reuseWithinSession` | recorded; provisioning always uses agent-sandbox, one sandbox per session, and event-mode session sandboxes are always reused by tasks (not gated on the flag) |
+| `AgentEnvironment.spec.resources` | recorded; not applied to sandbox Pods (the template's own resources apply) |
+| `AgentEnvironment.spec.filesystem.workspace` | reserved — no workspace PVC provisioning |
+| `AgentEnvironment.spec.credentials` | reserved — no projection (Phase 4) |
+| `AgentEnvironment.spec.network.allowedDomains` | recorded, not enforced (egress gateway) |
+| `AgentPolicy.spec.allowedEgressDomains` | recorded, not enforced (egress gateway) |
+| `AgentPolicy.spec.session` / `.harness` / `.credentials` / `.approvals` | recorded, not enforced |
+| `AgentQuota.spec.hard.harnessPods` | reserved (Phase 3) |
+| `AgentQuota.spec.hard.sandboxes` | reserved (Phase 4) |
+| `AgentQuota.spec.hard.toolCallsPerHour` / `.eventsPerSession` / `.storageBytes` / `.estimatedCostPerDay` | reserved — not aggregated, not enforced |
+
+Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
+(rolling 24h), `gpu`, `sessions`, `concurrentSessions`
+(`pkg/governance/quota_controller.go`).
+
+## 3. Declared limitations (implemented behavior, bounded)
+
+- **Filesystem object store is single-node**: the only ObjectStore adapter is
+  filesystem; the rendered event-api Deployment is replicas=1 with an
+  emptyDir objects volume. Offloaded payloads do not survive Pod rescheduling
+  to another node and cannot be shared across replicas. An S3-compatible
+  adapter is a follow-up; until then durable deployments use postgres for
+  events and accept the single-node offload boundary.
+- **Memory backend volatility**: `backend: memory` keeps events in-process —
+  a Pod restart loses all events. Dev/e2e only; use postgres for anything
+  durable.
+- **Postgres Subscribe delivery semantics**: LISTEN/NOTIFY is the primary
+  wake path with a 500ms fallback poll (listener disconnects or lost
+  notifications never stop delivery); each wake drains Read pages until a
+  short page. Slow consumers: batch deliveries get a 1ms deliver-with-grace
+  retry window, then skip-on-full applies — skipped events are recoverable
+  via afterSequence replay, never silently lost from the store. Timestamps
+  round-trip at microsecond (TIMESTAMPTZ) precision.
+- **kindnetd does not enforce NetworkPolicies**: in kind e2e the event-api
+  ingress boundary (and any egress NP) is not actually enforced.
+  kubectl/client-go port-forward traverses the kubelet and is unaffected by
+  the ingress NP anywhere.
+- **External Event API clients need port-forward until Phase 4**: the ingress
+  NP admits only the configured operator pods; there is no authentication
+  story for external clients yet, so no external ingress is rendered.
+- **AgentPolicy NP cleanup is single-policy scoped**: the policy controller
+  deletes any unmatched `*-egress` NetworkPolicy in the namespace
+  (environment-labeled NPs exempt). Multiple policies per namespace can
+  fight; this is documented demo scope, not a general multi-policy design.
+- **Toolserver trust boundary**: a shared service for mutually trusting users
+  in its namespace — sessions isolate workspace directories, not security
+  principals. bash is hardened but is not a sandbox; use agent-sandbox
+  isolation for untrusted code.
+- **Usage is token-only**: session usage aggregates input/output tokens from
+  Succeeded tasks; toolCalls/estimatedCost stay zero until Phase 3/5.
+- **`--event-api-disabled` falls back to legacy dispatch for session-mode
+  tasks**: with no store configured, `execution.mode` is ignored and the task
+  dispatches to the runtime (the mode fields still validate).
+
+## 4. Open review minors
+
+Migrated from the former `docs/managed-agents-followups.md` (Chinese). All
+Phase 0/1/2 review minors are **completed** — see the
+completed-history summary below. Still open:
+
+1. **S3-compatible ObjectStore adapter** (see limitations above) — required
+   before event-api can run multi-replica.
+2. **Egress gateway for domain whitelists** — enforcement path for
+   `allowedEgressDomains` / `network.allowedDomains` (Phase 4).
+3. **Event API capability tokens** (Phase 4) — replaces the NP-only boundary.
+
+### Completed history (summary)
+
+- **Phase 0/1 minors (10/10)**: CI bundle drift gate; example
+  newline; CheckSessionQuota merged into CheckSessionAdmission (+1 concurrent
+  slot semantics pinned); NP-delete ownerRef verification; ConditionReady
+  constant; session-sandbox reuse liveness gate; EnvironmentNotReady
+  clearing; Resuming persistence + expiry snapshot + reference-loss phase
+  retention; API hardening (Temperature pattern, Minimum=1, interrupt CEL,
+  conditions listType=map on all 8 kinds); test reinforcement (env defaults,
+  out-of-enum rejection, legacy snapshot key-absence, t.Cleanup).
+- **Phase 1 review additions (all complete)**: NP-delete UID precondition
+  (TOCTOU); expiry-snapshot extension refresh before the Expired check; env
+  not-Ready phase retention; EnvironmentNotReady clear ordering; snapshot
+  update-path tests; agent/env cross-resource watches for reference loss.
+- **Phase 2 (all complete)**: events model + 7-method contract +
+  memory/postgres adapters; redaction/limits/offload; Event API + operator
+  rendering + HTTPStore; session lifecycle events + pointers +
+  EventStoreReady recovery; task session modes; kind e2e event-mode +
+  OpenAPI.
+- **Phase 2 review minors (all complete)**: memory O(1) indexing;
+  LimitingStore orphan cleanup / PathEscape keys / no HTML re-escape / atomic
+  filesystem Put; postgres LISTEN/NOTIFY + pool tuning + rate-limited error
+  logs + token-aware statement_timeout; SSE gap self-heal + heartbeat +
+  query validation + checkpoint redaction/offload; HTTPStore shared wire
+  schema + multi-line data + reconnect backoff; session terminal exemption +
+  pointer monotonicity + usage conflict retry + terminal append retry; task
+  interrupt diagnostics + create-session CEL/reuse-mismatch/name truncation;
+  chart appVersion pinning; e2e framework port-forward hardening; event-api
+  ingress NetworkPolicy.
+- **Later hardening fixes (complete)**: configurable ingress NP peer label/namespace
+  (nameOverride-safe); checkpoint offload key namespace (`/chk/`);
+  LimitingStore contract-suite coverage; heartbeat frames reset SSE
+  reconnect backoff (liveness).
+- **Final polish (complete)**: CI envtest suite-list parity (all 7 suites,
+  `./pkg/eventapi/...` added to checks.yaml); English ASCII architecture
+  diagram in architecture.md replacing the Chinese-labeled
+  `docs/architecture.png` (removed); regression-test comment readability;
+  trailing newlines on docs.

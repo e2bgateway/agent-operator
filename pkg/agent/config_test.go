@@ -37,134 +37,190 @@ func testAgent() *agentv1alpha1.ManagedAgent {
 	}
 }
 
+func httpTool(name, namespace, url, method string) *agentv1alpha1.AgentTool {
+	return &agentv1alpha1.AgentTool{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Spec: agentv1alpha1.AgentToolSpec{
+			Type: "http",
+			HTTP: &agentv1alpha1.HTTPToolSpec{URL: url, Method: method},
+		},
+	}
+}
+
+func builtinTool(name, namespace, builtin string) *agentv1alpha1.AgentTool {
+	return &agentv1alpha1.AgentTool{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Spec: agentv1alpha1.AgentToolSpec{
+			Type:    "builtin",
+			Builtin: &agentv1alpha1.BuiltinToolSpec{Name: builtin},
+		},
+	}
+}
+
+// TestBuildConfigMap covers config rendering for every tool type and
+// RenderOptions constraint in one table.
 func TestBuildConfigMap(t *testing.T) {
-	a := testAgent()
-	tool := &agentv1alpha1.AgentTool{
-		ObjectMeta: metav1.ObjectMeta{Name: "echo", Namespace: "default"},
-		Spec: agentv1alpha1.AgentToolSpec{
-			Type: "http",
-			HTTP: &agentv1alpha1.HTTPToolSpec{URL: "http://echo:9000", Method: "POST"},
-		},
-	}
-	cm, err := BuildConfigMap(a, []*agentv1alpha1.AgentTool{tool}, RenderOptions{})
-	require.NoError(t, err)
-	require.Equal(t, "demo-config", cm.Name)
-	require.Equal(t, "default", cm.Namespace)
-
-	var parsed struct {
-		SystemPrompt string `json:"systemPrompt"`
-		Model        string `json:"model"`
-		Tools        []struct {
-			Name     string `json:"name"`
-			Type     string `json:"type"`
-			Endpoint string `json:"endpoint"`
-		} `json:"tools"`
-	}
-	require.NoError(t, yaml.Unmarshal([]byte(cm.Data["config.yaml"]), &parsed))
-	require.Equal(t, "You are helpful.", parsed.SystemPrompt)
-	require.Equal(t, "test-model", parsed.Model)
-	require.Len(t, parsed.Tools, 1)
-	require.Equal(t, "echo", parsed.Tools[0].Name)
-	require.Equal(t, "http://echo:9000", parsed.Tools[0].Endpoint)
-}
-
-func TestBuildConfigMapMCPTool(t *testing.T) {
-	a := testAgent()
-	tool := &agentv1alpha1.AgentTool{
-		ObjectMeta: metav1.ObjectMeta{Name: "echo"},
-		Spec: agentv1alpha1.AgentToolSpec{
-			Type: "mcp",
-			MCP:  &agentv1alpha1.MCPToolSpec{Endpoint: "http://mcp:3000", Transport: "http"},
-		},
-	}
-	cm, err := BuildConfigMap(a, []*agentv1alpha1.AgentTool{tool}, RenderOptions{})
-	require.NoError(t, err)
-	require.Contains(t, cm.Data["config.yaml"], "http://mcp:3000")
-}
-
-func TestBuildConfigMapLabelsAndHTTPDetail(t *testing.T) {
-	a := testAgent()
-	tool := &agentv1alpha1.AgentTool{
-		ObjectMeta: metav1.ObjectMeta{Name: "echo", Namespace: "default"},
-		Spec: agentv1alpha1.AgentToolSpec{
-			Type: "http",
-			HTTP: &agentv1alpha1.HTTPToolSpec{URL: "http://echo:9000", Method: "GET"},
-			AuthSecretRef: &corev1.SecretKeySelector{
-				LocalObjectReference: corev1.LocalObjectReference{Name: "echo-auth"},
-				Key:                  "token",
-			},
-		},
-	}
-	cm, err := BuildConfigMap(a, []*agentv1alpha1.AgentTool{tool}, RenderOptions{})
-	require.NoError(t, err)
-	require.Equal(t, Labels(a), cm.Labels)
-	require.Contains(t, cm.Data["config.yaml"], "method: GET")
-	require.Contains(t, cm.Data["config.yaml"], "secretName: echo-auth")
-}
-
-func TestBuildConfigMapBuiltinAndDisabled(t *testing.T) {
-	a := testAgent()
 	enabled := true
 	disabled := false
-	builtin := &agentv1alpha1.AgentTool{
-		ObjectMeta: metav1.ObjectMeta{Name: "bash", Namespace: "default"},
-		Spec: agentv1alpha1.AgentToolSpec{
-			Type: "builtin", Builtin: &agentv1alpha1.BuiltinToolSpec{Name: "web_fetch"},
-			Enabled: &enabled, ApprovalPolicy: "always-allow",
-		},
-	}
-	off := &agentv1alpha1.AgentTool{
-		ObjectMeta: metav1.ObjectMeta{Name: "off-tool", Namespace: "default"},
-		Spec: agentv1alpha1.AgentToolSpec{
-			Type: "http", HTTP: &agentv1alpha1.HTTPToolSpec{URL: "http://off:9000"},
-			Enabled: &disabled,
-		},
-	}
-	cm, err := BuildConfigMap(a, []*agentv1alpha1.AgentTool{builtin, off}, RenderOptions{})
-	require.NoError(t, err)
-	require.Contains(t, cm.Data["config.yaml"], "http://agent-toolserver.default.svc:8090/tools/web-fetch")
-	// runtime-facing name is the canonical builtin name, not the K8s resource name
-	require.Contains(t, cm.Data["config.yaml"], "name: web_fetch")
-	require.Contains(t, cm.Data["config.yaml"], "method: POST")
-	require.NotContains(t, cm.Data["config.yaml"], "off-tool")
-}
 
-func TestBuildConfigMapBuiltinDefaultSchema(t *testing.T) {
-	a := testAgent()
-	tool := &agentv1alpha1.AgentTool{
-		ObjectMeta: metav1.ObjectMeta{Name: "bash", Namespace: "default"},
-		Spec: agentv1alpha1.AgentToolSpec{
-			Type: "builtin", Builtin: &agentv1alpha1.BuiltinToolSpec{Name: "bash"},
+	for _, tc := range []struct {
+		Scenario           string
+		Agent              *agentv1alpha1.ManagedAgent
+		Tools              []*agentv1alpha1.AgentTool
+		Options            RenderOptions
+		ExpectError        bool
+		ExpectSystemPrompt string
+		ExpectModel        string
+		ExpectToolNames    []string
+		ExpectToolEndpoint string
+		ExpectSchemaProps  []string
+		ExpectContains     []string
+		ExpectNotContains  []string
+	}{
+		{
+			Scenario:           "http tool renders prompt model and endpoint",
+			Agent:              testAgent(),
+			Tools:              []*agentv1alpha1.AgentTool{httpTool("echo", "default", "http://echo:9000", "POST")},
+			ExpectSystemPrompt: "You are helpful.",
+			ExpectModel:        "test-model",
+			ExpectToolNames:    []string{"echo"},
+			ExpectToolEndpoint: "http://echo:9000",
 		},
-	}
-	cm, err := BuildConfigMap(a, []*agentv1alpha1.AgentTool{tool}, RenderOptions{})
-	require.NoError(t, err)
-	var parsed struct {
-		Tools []struct {
-			Name        string         `json:"name"`
-			InputSchema map[string]any `json:"inputSchema"`
-		} `json:"tools"`
-	}
-	require.NoError(t, yaml.Unmarshal([]byte(cm.Data["config.yaml"]), &parsed))
-	require.Len(t, parsed.Tools, 1)
-	props, ok := parsed.Tools[0].InputSchema["properties"].(map[string]any)
-	require.True(t, ok, "builtin entry must carry a default inputSchema")
-	require.Contains(t, props, "command")
-}
+		{
+			Scenario: "mcp tool renders endpoint",
+			Agent:    testAgent(),
+			Tools: []*agentv1alpha1.AgentTool{{
+				ObjectMeta: metav1.ObjectMeta{Name: "echo"},
+				Spec: agentv1alpha1.AgentToolSpec{
+					Type: "mcp",
+					MCP:  &agentv1alpha1.MCPToolSpec{Endpoint: "http://mcp:3000", Transport: "http"},
+				},
+			}},
+			ExpectContains: []string{"http://mcp:3000"},
+		},
+		{
+			Scenario: "http GET method and auth secret are rendered",
+			Agent:    testAgent(),
+			Tools: func() []*agentv1alpha1.AgentTool {
+				tool := httpTool("echo", "default", "http://echo:9000", "GET")
+				tool.Spec.AuthSecretRef = &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: "echo-auth"},
+					Key:                  "token",
+				}
+				return []*agentv1alpha1.AgentTool{tool}
+			}(),
+			ExpectContains: []string{"method: GET", "secretName: echo-auth"},
+		},
+		{
+			Scenario: "builtin uses canonical name and disabled tool is skipped",
+			Agent:    testAgent(),
+			Tools: func() []*agentv1alpha1.AgentTool {
+				builtin := builtinTool("bash", "default", "web_fetch")
+				builtin.Spec.Enabled = &enabled
+				builtin.Spec.ApprovalPolicy = "always-allow"
+				off := httpTool("off-tool", "default", "http://off:9000", "")
+				off.Spec.Enabled = &disabled
+				return []*agentv1alpha1.AgentTool{builtin, off}
+			}(),
+			ExpectContains: []string{
+				"http://agent-toolserver.default.svc:8090/tools/web-fetch",
+				// Runtime-facing name is the canonical builtin name, not the K8s resource name.
+				"name: web_fetch",
+				"method: POST",
+			},
+			ExpectNotContains: []string{"off-tool"},
+		},
+		{
+			Scenario:          "builtin falls back to catalog inputSchema",
+			Agent:             testAgent(),
+			Tools:             []*agentv1alpha1.AgentTool{builtinTool("bash", "default", "bash")},
+			ExpectToolNames:   []string{"bash"},
+			ExpectSchemaProps: []string{"command"},
+		},
+		{
+			Scenario:          "allowedTools whitelist filters non-listed tool",
+			Agent:             testAgent(),
+			Tools:             []*agentv1alpha1.AgentTool{httpTool("echo", "", "http://echo:9000", "")},
+			Options:           RenderOptions{AllowedTools: []string{"other"}, OutputFilter: "redact-secrets"},
+			ExpectNotContains: []string{"echo"},
+			ExpectContains:    []string{"outputFilter: redact-secrets"},
+		},
+		{
+			Scenario:       "zero RenderOptions keeps tool",
+			Agent:          testAgent(),
+			Tools:          []*agentv1alpha1.AgentTool{httpTool("echo", "", "http://echo:9000", "")},
+			ExpectContains: []string{"echo"},
+		},
+		{
+			Scenario: "deniedTools removes denied builtin",
+			Agent: func() *agentv1alpha1.ManagedAgent {
+				a := &agentv1alpha1.ManagedAgent{Spec: legacySpec()}
+				a.Name, a.Namespace = "ag", "ns"
+				return a
+			}(),
+			Tools: []*agentv1alpha1.AgentTool{
+				builtinTool("bash", "", "bash"),
+				builtinTool("read", "", "read"),
+			},
+			Options:           RenderOptions{DeniedTools: []string{"bash"}},
+			ExpectNotContains: []string{"bash"},
+			ExpectContains:    []string{"read"},
+		},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			cm, err := BuildConfigMap(tc.Agent, tc.Tools, tc.Options)
+			if tc.ExpectError {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.Agent.Name+"-config", cm.Name)
+			require.Equal(t, tc.Agent.Namespace, cm.Namespace)
+			require.Equal(t, Labels(tc.Agent), cm.Labels)
 
-func TestRenderOptionsWhitelistAndFilter(t *testing.T) {
-	a := testAgent()
-	tool := &agentv1alpha1.AgentTool{
-		ObjectMeta: metav1.ObjectMeta{Name: "echo"},
-		Spec:       agentv1alpha1.AgentToolSpec{Type: "http", HTTP: &agentv1alpha1.HTTPToolSpec{URL: "http://echo:9000"}},
+			cfg := cm.Data["config.yaml"]
+			for _, s := range tc.ExpectContains {
+				require.Contains(t, cfg, s)
+			}
+			for _, s := range tc.ExpectNotContains {
+				require.NotContains(t, cfg, s)
+			}
+
+			var parsed struct {
+				SystemPrompt string `json:"systemPrompt"`
+				Model        string `json:"model"`
+				Tools        []struct {
+					Name        string         `json:"name"`
+					Type        string         `json:"type"`
+					Endpoint    string         `json:"endpoint"`
+					InputSchema map[string]any `json:"inputSchema"`
+				} `json:"tools"`
+			}
+			require.NoError(t, yaml.Unmarshal([]byte(cfg), &parsed))
+			if tc.ExpectSystemPrompt != "" {
+				require.Equal(t, tc.ExpectSystemPrompt, parsed.SystemPrompt)
+			}
+			if tc.ExpectModel != "" {
+				require.Equal(t, tc.ExpectModel, parsed.Model)
+			}
+			if tc.ExpectToolNames != nil {
+				require.Len(t, parsed.Tools, len(tc.ExpectToolNames))
+				for i, name := range tc.ExpectToolNames {
+					require.Equal(t, name, parsed.Tools[i].Name)
+				}
+			}
+			if tc.ExpectToolEndpoint != "" {
+				require.Equal(t, tc.ExpectToolEndpoint, parsed.Tools[0].Endpoint)
+			}
+			if tc.ExpectSchemaProps != nil {
+				props, ok := parsed.Tools[0].InputSchema["properties"].(map[string]any)
+				require.True(t, ok, "builtin entry must carry a default inputSchema")
+				for _, key := range tc.ExpectSchemaProps {
+					require.Contains(t, props, key)
+				}
+			}
+		})
 	}
-	cm, err := BuildConfigMap(a, []*agentv1alpha1.AgentTool{tool}, RenderOptions{AllowedTools: []string{"other"}, OutputFilter: "redact-secrets"})
-	require.NoError(t, err)
-	require.NotContains(t, cm.Data["config.yaml"], "echo")
-	require.Contains(t, cm.Data["config.yaml"], "outputFilter: redact-secrets")
-	cm2, err := BuildConfigMap(a, []*agentv1alpha1.AgentTool{tool}, RenderOptions{})
-	require.NoError(t, err)
-	require.Contains(t, cm2.Data["config.yaml"], "echo")
 }
 
 func TestBuiltinEndpoint(t *testing.T) {

@@ -28,6 +28,7 @@ import (
 
 type AgentV1alpha1Interface interface {
 	RESTClient() rest.Interface
+	AgentEnvironmentsGetter
 	AgentPoliciesGetter
 	AgentQuotasGetter
 	AgentRevisionsGetter
@@ -40,6 +41,10 @@ type AgentV1alpha1Interface interface {
 // AgentV1alpha1Client is used to interact with features provided by the agent.managed.io group.
 type AgentV1alpha1Client struct {
 	restClient rest.Interface
+}
+
+func (c *AgentV1alpha1Client) AgentEnvironments(namespace string) AgentEnvironmentInterface {
+	return newAgentEnvironments(c, namespace)
 }
 
 func (c *AgentV1alpha1Client) AgentPolicies(namespace string) AgentPolicyInterface {

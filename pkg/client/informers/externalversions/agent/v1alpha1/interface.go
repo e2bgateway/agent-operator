@@ -24,6 +24,8 @@ import (
 
 // Interface provides access to all the informers in this group version.
 type Interface interface {
+	// AgentEnvironments returns a AgentEnvironmentInformer.
+	AgentEnvironments() TypedAgentEnvironmentInformer
 	// AgentPolicies returns a AgentPolicyInformer.
 	AgentPolicies() TypedAgentPolicyInformer
 	// AgentQuotas returns a AgentQuotaInformer.
@@ -49,6 +51,11 @@ type version struct {
 // New returns a new Interface.
 func New(f internalinterfaces.SharedInformerFactory, namespace string, tweakListOptions internalinterfaces.TweakListOptionsFunc) Interface {
 	return &version{factory: f, namespace: namespace, tweakListOptions: tweakListOptions}
+}
+
+// AgentEnvironments returns a TypedAgentEnvironmentInformer.
+func (v *version) AgentEnvironments() TypedAgentEnvironmentInformer {
+	return &agentEnvironmentInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
 }
 
 // AgentPolicies returns a TypedAgentPolicyInformer.

@@ -1,0 +1,304 @@
+// Copyright e2bgateway
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package events
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"log"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/lib/pq"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// syncBuffer is a goroutine-safe log sink: subscriber goroutines write via
+// log while the test goroutine reads.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// captureLog redirects std log to a syncBuffer for the duration of the test.
+func captureLog(t *testing.T) *syncBuffer {
+	t.Helper()
+	buf := &syncBuffer{}
+	old := log.Writer()
+	log.SetOutput(buf)
+	t.Cleanup(func() { log.SetOutput(old) })
+	return buf
+}
+
+// openPostgresForTest opens a PostgreSQL store when EVENTS_POSTGRES_DSN is
+// set; otherwise the test is skipped so unit tests need no external service.
+func openPostgresForTest(t *testing.T) *PostgresStore {
+	t.Helper()
+
+	dsn := os.Getenv("EVENTS_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("EVENTS_POSTGRES_DSN not set; skipping PostgreSQL tests (memory suite covers the contract)")
+	}
+	store, err := OpenPostgres(dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	return store
+}
+
+// TestPostgresStoreContract runs the exact same acceptance suite as the
+// memory adapter against a real PostgreSQL instance.
+func TestPostgresStoreContract(t *testing.T) {
+	testStoreContract(t, openPostgresForTest(t))
+}
+
+func TestPostgresFactorySelection(t *testing.T) {
+	dsn := os.Getenv("EVENTS_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("EVENTS_POSTGRES_DSN not set; skipping PostgreSQL factory test")
+	}
+	store, err := NewStore("postgres", dsn)
+	require.NoError(t, err)
+	pg, ok := store.(*PostgresStore)
+	require.True(t, ok, "factory must return *PostgresStore for the postgres backend")
+	require.NoError(t, pg.Close())
+}
+
+// TestPostgresUniqueIndexes verifies the structural TOCTOU guarantee from the
+// UNIQUE (session_id, event_id) makes a rejected duplicate append
+// unable to leave a committed event, and the partial idempotency index backs
+// AppendIfAbsent's ON CONFLICT.
+func TestPostgresUniqueIndexes(t *testing.T) {
+	store := openPostgresForTest(t)
+
+	rows, err := store.db.QueryContext(t.Context(),
+		`SELECT indexname FROM pg_indexes WHERE tablename = 'agent_events'`)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, rows.Close()) }()
+
+	var names []string
+	for rows.Next() {
+		var name string
+		require.NoError(t, rows.Scan(&name))
+		names = append(names, name)
+	}
+	require.NoError(t, rows.Err())
+	assert.Contains(t, names, "agent_events_idem", "partial idempotency unique index must exist")
+	assert.Contains(t, names, "agent_events_event_id", "UNIQUE (session_id, event_id) index must exist")
+}
+
+// TestPostgresPoolSettings asserts OpenPostgres bounds the connection pool.
+// MaxOpenConnections is the only pool knob observable via db.Stats(); the
+// idle/lifetime settings are exercised by the contract suite's churn.
+func TestPostgresPoolSettings(t *testing.T) {
+	store := openPostgresForTest(t)
+	assert.Equal(t, 10, store.db.Stats().MaxOpenConnections,
+		"OpenPostgres must bound the pool at 10 open connections")
+}
+
+// TestPostgresNotifyTriggerExists verifies the idempotent migrate installed
+// the AFTER INSERT trigger backing Subscribe's LISTEN/NOTIFY wake path.
+func TestPostgresNotifyTriggerExists(t *testing.T) {
+	store := openPostgresForTest(t)
+	var n int
+	err := store.db.QueryRowContext(t.Context(),
+		`SELECT count(*) FROM pg_trigger WHERE tgname = 'agent_events_notify_trg' AND NOT tgisinternal`).Scan(&n)
+	require.NoError(t, err)
+	assert.Equal(t, 1, n, "agent_events_notify_trg must exist after migrate")
+}
+
+// TestPostgresNotifyWakeLatency proves live appends wake the subscriber via
+// NOTIFY well under the 500ms fallback poll tick.
+func TestPostgresNotifyWakeLatency(t *testing.T) {
+	store := openPostgresForTest(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s1 := sessionPrefix(t) + "notify"
+
+	ch, err := store.Subscribe(ctx, s1, 0)
+	require.NoError(t, err)
+
+	// Prime: the first delivery proves the loop runs; it may arrive via the
+	// fallback tick while the dedicated listener connection is still being
+	// established (its NOTIFY can be lost before LISTEN is registered).
+	_, err = store.Append(ctx, s1, Event{Type: TypeUserMessage})
+	require.NoError(t, err)
+	recvEvent(t, ch)
+	// Grace period for the listener to complete LISTEN before measuring.
+	time.Sleep(250 * time.Millisecond)
+
+	// Live append from another goroutine must arrive via the NOTIFY wake.
+	errCh := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		_, err := store.Append(ctx, s1, Event{Type: TypeUserMessage})
+		errCh <- err
+	}()
+	ev := recvEvent(t, ch)
+	latency := time.Since(start)
+	require.NoError(t, <-errCh)
+	assert.Equal(t, int64(2), ev.Sequence)
+	assert.Less(t, latency, 200*time.Millisecond,
+		"NOTIFY wake must beat the 500ms fallback poll")
+	t.Logf("NOTIFY wake latency: %v", latency)
+}
+
+// TestPostgresSubscribeDrainsLargeBacklog proves a backlog larger than
+// maxReadLimit (1000) is drained in one wake instead of one page per poll
+// tick. The consumer reads in a tight loop so the 64-slot buffer never fills
+// (skip-on-full is contract-legal only for slow consumers).
+func TestPostgresSubscribeDrainsLargeBacklog(t *testing.T) {
+	store := openPostgresForTest(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s1 := sessionPrefix(t) + "drain"
+
+	const total = 1500
+	for range total {
+		_, err := store.Append(ctx, s1, Event{Type: TypeUserMessage})
+		require.NoError(t, err)
+	}
+
+	start := time.Now()
+	ch, err := store.Subscribe(ctx, s1, 0)
+	require.NoError(t, err)
+	// Cheapest possible consumer: a dedicated goroutine in a bare range loop
+	// (no per-event select, timers or assertions). The sender bursts a whole
+	// page with non-blocking sends, so an expensive consumer would fill the
+	// 64-slot buffer and trigger contract-legal skips.
+	received := make([]int64, 0, total)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for ev := range ch {
+			received = append(received, ev.Sequence)
+			if len(received) == total {
+				return
+			}
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		cancel() // closes ch; wait for the consumer before inspecting received
+		<-done
+	}
+	elapsed := time.Since(start)
+	require.Len(t, received, total, "drain must deliver every backlog event")
+	for i, seq := range received {
+		require.Equal(t, int64(i+1), seq, "drain must deliver events in order")
+	}
+	assert.Less(t, elapsed, 5*time.Second, "drain must deliver the whole backlog promptly")
+	t.Logf("drained %d events in %v", total, elapsed)
+}
+
+// TestListenerEventLoggerRateLimited is a pure (no-DB) unit test: connection
+// errors log at most once per interval, clean events log nothing.
+func TestListenerEventLoggerRateLimited(t *testing.T) {
+	buf := captureLog(t)
+	cb := listenerEventLogger("s1")
+	cb(pq.ListenerEventDisconnected, errors.New("boom"))
+	cb(pq.ListenerEventConnectionAttemptFailed, errors.New("boom2"))
+	cb(pq.ListenerEventConnected, nil)
+	cb(pq.ListenerEventReconnected, nil)
+	out := buf.String()
+	assert.Equal(t, 1, strings.Count(out, `postgres listener disconnected for session "s1"`),
+		"error events within the interval must collapse to one log line")
+	assert.Contains(t, out, "boom")
+	assert.NotContains(t, out, "boom2")
+}
+
+// TestPostgresSubscribeReadErrorLogged proves persistent Read failures are
+// logged (rate-limited, with a consecutive-error count) instead of staying
+// silent. The pool is closed out from under a live subscriber to force errors.
+func TestPostgresSubscribeReadErrorLogged(t *testing.T) {
+	dsn := os.Getenv("EVENTS_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("EVENTS_POSTGRES_DSN not set; skipping PostgreSQL error-logging test")
+	}
+	store, err := OpenPostgres(dsn)
+	require.NoError(t, err)
+
+	buf := captureLog(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s1 := sessionPrefix(t) + "err"
+	ch, err := store.Subscribe(ctx, s1, 0)
+	require.NoError(t, err)
+
+	// Force persistent Read failures (the listener uses its own connection).
+	require.NoError(t, store.db.Close())
+	marker := `subscribe read failed for session "` + s1 + `"`
+	require.Eventually(t, func() bool {
+		return strings.Contains(buf.String(), marker+" (consecutive errors: 1)")
+	}, 2*time.Second, 10*time.Millisecond, "first Read failure must be logged")
+
+	// Further failures within the rate-limit interval must not flood.
+	time.Sleep(1200 * time.Millisecond) // > 2 fallback ticks
+	assert.Equal(t, 1, strings.Count(buf.String(), marker),
+		"persistent failures must log at most once per interval")
+
+	cancel()
+	for range ch { // drain until closed
+	}
+}
+
+// TestWithStatementTimeout is a pure (no-DB) unit test proving the DSN gets a
+// server-side statement_timeout in both lib/pq forms, and that an explicit
+// caller value is preserved. lib/pq forwards statement_timeout as a startup
+// runtime parameter, so it applies to every pooled connection.
+func TestWithStatementTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		Scenario string
+		DSN      string
+		Want     string
+	}{
+		{Scenario: "url", DSN: "postgres://u:p@h:5432/db?sslmode=disable", Want: "postgres://u:p@h:5432/db?sslmode=disable&statement_timeout=30000"},
+		{Scenario: "url postgresql scheme", DSN: "postgresql://h/db", Want: "postgresql://h/db?statement_timeout=30000"},
+		{Scenario: "url explicit preserved", DSN: "postgres://h/db?statement_timeout=5000", Want: "postgres://h/db?statement_timeout=5000"},
+		{Scenario: "keyvalue", DSN: "host=h user=u dbname=db", Want: "host=h user=u dbname=db statement_timeout=30000"},
+		{Scenario: "keyvalue explicit preserved", DSN: "host=h statement_timeout=1000", Want: "host=h statement_timeout=1000"},
+		{Scenario: "keyvalue explicit amid other tokens", DSN: "host=h statement_timeout=1000 user=u", Want: "host=h statement_timeout=1000 user=u"},
+		// A password merely containing the substring must NOT suppress the
+		// default: only a whitespace-delimited token with the
+		// "statement_timeout=" prefix counts as caller-set.
+		{Scenario: "keyvalue password contains substring", DSN: "host=h user=u password=xstatement_timeouty dbname=db",
+			Want: "host=h user=u password=xstatement_timeouty dbname=db statement_timeout=30000"},
+		{Scenario: "keyvalue password equals substring", DSN: "password=statement_timeout host=h",
+			Want: "password=statement_timeout host=h statement_timeout=30000"},
+		{Scenario: "url password contains substring", DSN: "postgres://u:xstatement_timeouty@h/db?sslmode=disable",
+			Want: "postgres://u:xstatement_timeouty@h/db?sslmode=disable&statement_timeout=30000"},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			require.Equal(t, tc.Want, withStatementTimeout(tc.DSN))
+		})
+	}
+}

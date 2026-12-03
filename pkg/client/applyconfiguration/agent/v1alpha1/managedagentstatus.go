@@ -35,6 +35,12 @@ type ManagedAgentStatusApplyConfiguration struct {
 	ObservedGeneration *int64 `json:"observedGeneration,omitempty"`
 	// conditions represent the latest available observations of the agent's state.
 	Conditions []v1.ConditionApplyConfiguration `json:"conditions,omitempty"`
+	// harness reports observed harness readiness (platform-harness mode).
+	Harness *HarnessStatusSummaryApplyConfiguration `json:"harness,omitempty"`
+	// environment reports the resolved default environment state.
+	Environment *EnvironmentStatusSummaryApplyConfiguration `json:"environment,omitempty"`
+	// endpoints exposes platform API entrypoints.
+	Endpoints *AgentEndpointsApplyConfiguration `json:"endpoints,omitempty"`
 }
 
 // ManagedAgentStatusApplyConfiguration constructs a declarative configuration of the ManagedAgentStatus type for use with
@@ -85,5 +91,29 @@ func (b *ManagedAgentStatusApplyConfiguration) WithConditions(values ...*v1.Cond
 		}
 		b.Conditions = append(b.Conditions, *values[i])
 	}
+	return b
+}
+
+// WithHarness sets the Harness field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Harness field is set to the value of the last call.
+func (b *ManagedAgentStatusApplyConfiguration) WithHarness(value *HarnessStatusSummaryApplyConfiguration) *ManagedAgentStatusApplyConfiguration {
+	b.Harness = value
+	return b
+}
+
+// WithEnvironment sets the Environment field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Environment field is set to the value of the last call.
+func (b *ManagedAgentStatusApplyConfiguration) WithEnvironment(value *EnvironmentStatusSummaryApplyConfiguration) *ManagedAgentStatusApplyConfiguration {
+	b.Environment = value
+	return b
+}
+
+// WithEndpoints sets the Endpoints field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Endpoints field is set to the value of the last call.
+func (b *ManagedAgentStatusApplyConfiguration) WithEndpoints(value *AgentEndpointsApplyConfiguration) *ManagedAgentStatusApplyConfiguration {
+	b.Endpoints = value
 	return b
 }

@@ -38,6 +38,23 @@ type AgentSessionStatusApplyConfiguration struct {
 	ObservedGeneration *int64 `json:"observedGeneration,omitempty"`
 	// conditions represent the latest available observations of the session's state.
 	Conditions []metav1.ConditionApplyConfiguration `json:"conditions,omitempty"`
+	// sessionID is the platform session identifier (event-mode sessions).
+	SessionID *string `json:"sessionID,omitempty"`
+	// eventSequence is the last appended event sequence number.
+	EventSequence *int64 `json:"eventSequence,omitempty"`
+	// lastEventID points at the most recent event in the event store.
+	LastEventID *string `json:"lastEventID,omitempty"`
+	// lastCheckpointID points at the most recent harness checkpoint.
+	LastCheckpointID *string `json:"lastCheckpointID,omitempty"`
+	// sandbox reports the session-owned sandbox state.
+	Sandbox *SessionSandboxStatusApplyConfiguration `json:"sandbox,omitempty"`
+	// usage aggregates session consumption.
+	Usage *SessionUsageApplyConfiguration `json:"usage,omitempty"`
+	// expiryTime is the snapshot of creationTimestamp plus the environment's
+	// lifecycle.maxLifetimeSeconds, taken when the environment resolves. It
+	// outlives the environment so lifetime expiry still fires after the
+	// referenced AgentEnvironment is deleted.
+	ExpiryTime *v1.Time `json:"expiryTime,omitempty"`
 }
 
 // AgentSessionStatusApplyConfiguration constructs a declarative configuration of the AgentSessionStatus type for use with
@@ -96,5 +113,61 @@ func (b *AgentSessionStatusApplyConfiguration) WithConditions(values ...*metav1.
 		}
 		b.Conditions = append(b.Conditions, *values[i])
 	}
+	return b
+}
+
+// WithSessionID sets the SessionID field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the SessionID field is set to the value of the last call.
+func (b *AgentSessionStatusApplyConfiguration) WithSessionID(value string) *AgentSessionStatusApplyConfiguration {
+	b.SessionID = &value
+	return b
+}
+
+// WithEventSequence sets the EventSequence field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the EventSequence field is set to the value of the last call.
+func (b *AgentSessionStatusApplyConfiguration) WithEventSequence(value int64) *AgentSessionStatusApplyConfiguration {
+	b.EventSequence = &value
+	return b
+}
+
+// WithLastEventID sets the LastEventID field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the LastEventID field is set to the value of the last call.
+func (b *AgentSessionStatusApplyConfiguration) WithLastEventID(value string) *AgentSessionStatusApplyConfiguration {
+	b.LastEventID = &value
+	return b
+}
+
+// WithLastCheckpointID sets the LastCheckpointID field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the LastCheckpointID field is set to the value of the last call.
+func (b *AgentSessionStatusApplyConfiguration) WithLastCheckpointID(value string) *AgentSessionStatusApplyConfiguration {
+	b.LastCheckpointID = &value
+	return b
+}
+
+// WithSandbox sets the Sandbox field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Sandbox field is set to the value of the last call.
+func (b *AgentSessionStatusApplyConfiguration) WithSandbox(value *SessionSandboxStatusApplyConfiguration) *AgentSessionStatusApplyConfiguration {
+	b.Sandbox = value
+	return b
+}
+
+// WithUsage sets the Usage field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Usage field is set to the value of the last call.
+func (b *AgentSessionStatusApplyConfiguration) WithUsage(value *SessionUsageApplyConfiguration) *AgentSessionStatusApplyConfiguration {
+	b.Usage = value
+	return b
+}
+
+// WithExpiryTime sets the ExpiryTime field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ExpiryTime field is set to the value of the last call.
+func (b *AgentSessionStatusApplyConfiguration) WithExpiryTime(value v1.Time) *AgentSessionStatusApplyConfiguration {
+	b.ExpiryTime = &value
 	return b
 }

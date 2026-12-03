@@ -46,15 +46,52 @@ func getPhase(t *testing.T, srv *httptest.Server, id string) map[string]any {
 	return out
 }
 
-func TestEchoTask(t *testing.T) {
-	srv := httptest.NewServer(NewServer(t.TempDir()))
-	defer srv.Close()
-	post(t, srv, `{"taskId":"t1","input":{"msg":"hi"}}`)
-	out := getPhase(t, srv, "t1")
-	require.Equal(t, "succeeded", out["phase"])
-	echo := out["output"].(map[string]any)["echo"].(map[string]any)
-	require.Equal(t, "hi", echo["msg"])
-	require.NotNil(t, out["usage"])
+// TestTaskExecution covers single-shot task outcomes (submit then read the
+// terminal phase) in one table.
+func TestTaskExecution(t *testing.T) {
+	for _, tc := range []struct {
+		Scenario      string
+		TaskID        string
+		Input         string
+		ExpectPhase   string
+		ExpectEchoMsg string
+		ExpectUsage   bool
+		ExpectError   bool
+	}{
+		{
+			Scenario:      "echo task succeeds with usage",
+			TaskID:        "t1",
+			Input:         `{"msg":"hi"}`,
+			ExpectPhase:   "succeeded",
+			ExpectEchoMsg: "hi",
+			ExpectUsage:   true,
+		},
+		{
+			Scenario:    "injected failure reports error",
+			TaskID:      "f1",
+			Input:       `{"fail":true}`,
+			ExpectPhase: "failed",
+			ExpectError: true,
+		},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			srv := httptest.NewServer(NewServer(t.TempDir()))
+			defer srv.Close()
+			post(t, srv, `{"taskId":"`+tc.TaskID+`","input":`+tc.Input+`}`)
+			out := getPhase(t, srv, tc.TaskID)
+			require.Equal(t, tc.ExpectPhase, out["phase"])
+			if tc.ExpectEchoMsg != "" {
+				echo := out["output"].(map[string]any)["echo"].(map[string]any)
+				require.Equal(t, tc.ExpectEchoMsg, echo["msg"])
+			}
+			if tc.ExpectUsage {
+				require.NotNil(t, out["usage"])
+			}
+			if tc.ExpectError {
+				require.NotEmpty(t, out["error"])
+			}
+		})
+	}
 }
 
 func TestSessionContinuity(t *testing.T) {
@@ -69,15 +106,6 @@ func TestSessionContinuity(t *testing.T) {
 	require.EqualValues(t, 1, prev["round"])
 	_, err := os.Stat(dir + "/sess1/last.json")
 	require.NoError(t, err)
-}
-
-func TestInjectedFailure(t *testing.T) {
-	srv := httptest.NewServer(NewServer(t.TempDir()))
-	defer srv.Close()
-	post(t, srv, `{"taskId":"f1","input":{"fail":true}}`)
-	out := getPhase(t, srv, "f1")
-	require.Equal(t, "failed", out["phase"])
-	require.NotEmpty(t, out["error"])
 }
 
 func TestInjectedDelay(t *testing.T) {

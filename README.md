@@ -13,7 +13,7 @@ Declarative agents · push-dispatched tasks · MCP tool ecosystem · governance 
 [![controller-runtime](https://img.shields.io/badge/controller--runtime-v0.25-326CE5?logo=kubernetes&logoColor=white)](https://github.com/kubernetes-sigs/controller-runtime)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](.github/PULL_REQUEST_TEMPLATE.md)
 
-[Quickstart](#-quickstart) · [Architecture](docs/architecture.md) · [API Reference](Documentation/api-reference.md) · [Testing](TESTING.md)
+[Quickstart](#-quickstart) · [Architecture](docs/architecture.md) · [Managed Agents Spec](docs/managed-agents-spec.md) · [Roadmap & Limitations](docs/unimplemented-features.md) · [API Reference](Documentation/api-reference.md) · [Testing](TESTING.md)
 
 </div>
 
@@ -26,7 +26,7 @@ Running AI agents in production is not a Deployment problem — it's a
 tools must be registered, gated and hot-reloaded; specs must roll back;
 budgets must hold; untrusted code must stay in a sandbox.
 
-agent-operator models all of that as **seven Kubernetes APIs** and reconciles
+agent-operator models all of that as **eight Kubernetes APIs** and reconciles
 it with the same discipline as the infrastructure it runs on.
 
 | | |
@@ -34,16 +34,26 @@ it with the same discipline as the infrastructure it runs on.
 | 🧠 **Declarative agents** | `ManagedAgent` renders StatefulSet + Service + ConfigMap + session PVC; any image implementing the [runtime contract](#-runtime-contract) is an agent |
 | ⚡ **Task orchestration** | `AgentTask`: idempotent push dispatch, retries, timeouts, callbacks, usage metering, deletion-time cancellation |
 | 🔌 **Tool ecosystem** | `AgentTool` registry (HTTP / MCP / builtin); 10 hardened builtin tools over REST **and** MCP Streamable-HTTP, hot-reloaded |
-| 🛡️ **Governance** | `AgentQuota` admission budgets (agents · tasks · tokens/day), `AgentPolicy` tool whitelists + egress NetworkPolicies |
+| 🛡️ **Governance** | `AgentQuota` admission budgets (agents · tasks · tokens/day · sessions), `AgentPolicy` tool whitelists/blacklists + egress NetworkPolicies |
+| 🌍 **Environments & sessions** | `AgentEnvironment` sandbox/network/lifecycle boundaries; `AgentSession` event-mode lifecycle (pause/resume/cancel) backed by an operator-managed event store + SSE Event API |
 | ⏪ **Revisions & rollback** | immutable `AgentRevision` snapshots, hash-deduplicated; one annotation rolls back |
 | 📦 **Sandbox isolation** | per-task [agent-sandbox](https://agent-sandbox.sigs.k8s.io/) `Sandbox` from a `SandboxTemplate`, dispatch gated on Ready |
-| 🏗️ **Production engineering** | leader election, auto GOMEMLIMIT, prometheus-operator-grade lint/API conventions, helm + kustomize from one source of truth, 9-test kind e2e in CI |
+| 🏗️ **Production engineering** | leader election, auto GOMEMLIMIT, prometheus-operator-grade lint/API conventions, helm + kustomize from one source of truth, 10-test kind e2e in CI |
 
 ## 🧭 How it works
 
-<p align="center">
-  <img src="docs/architecture.png" alt="agent-operator architecture: external calls & data flow, CRDs → controllers → rendered desired state, deployment & operations flow" width="100%">
-</p>
+```
+ CRDs (agent.managed.io/v1alpha1)              agent-operator (control plane)
+   ManagedAgent · AgentTool · AgentTask          agent · tool · task · session
+   AgentSession · AgentEnvironment      ──────►  environment · governance · eventapi
+   AgentPolicy · AgentQuota · AgentRevision            │ renders desired state
+                                                       ▼
+     runtime Pods (:8080) · agent-toolserver (:8090) · agent-sandbox
+     agent-event-api (:8082, data plane) ──► event store (memory/postgres)
+                                             + filesystem object offload
+```
+
+Full diagram and details: [docs/architecture.md](docs/architecture.md).
 
 The operator never runs agent code itself — it renders desired state and
 drives the runtime HTTP contract. Gateway integration is delegated to
@@ -54,13 +64,19 @@ the operator creates Services, you write HTTPRoutes.
 
 | Kind | One-liner |
 | --- | --- |
-| **ManagedAgent** | the agent workload: image, model, tools, sandbox, storage, policy |
-| **AgentTask** | one-shot task: input, retry, timeout, callback, usage |
-| **AgentSession** | stateful session with PVC-backed context continuity |
+| **ManagedAgent** | the agent workload: image, model, tools, sandbox, storage, policy, environment/session defaults |
+| **AgentTask** | one-shot task: input, retry, timeout, callback, usage; session modes (append-to-session / create-session / interrupt) |
+| **AgentSession** | dual-track: legacy PVC-backed continuity (Active/Idle) or event-mode lifecycle (Pending → Starting → Running, pause/resume/cancel/expiry) |
+| **AgentEnvironment** | reusable execution environment: sandbox template, network boundary, lifecycle/cleanup policy |
 | **AgentTool** | tool registry entry: `http` / `mcp` / `builtin`, enabled, approvalPolicy |
 | **AgentRevision** | immutable spec snapshot `<agent>-rev-<n>` |
-| **AgentPolicy** | selector + allowedTools + egress rules |
+| **AgentPolicy** | selector + allowedTools/deniedTools + egress rules |
 | **AgentQuota** | namespace budgets, named `default` (hard `0` = unlimited) |
+
+The Claude Managed Agents capability mapping is specified in
+[docs/managed-agents-spec.md](docs/managed-agents-spec.md); reserved fields,
+declared limitations and the phased roadmap live in
+[docs/unimplemented-features.md](docs/unimplemented-features.md).
 
 ## 🚀 Quickstart
 
@@ -68,7 +84,7 @@ the operator creates Services, you write HTTPRoutes.
 
 ```bash
 make docker-build
-make e2e          # 9 tests: task · session · recovery · tools · rollback · quota · sandbox · MCP
+make e2e          # 10 tests: task · session · recovery · tools · rollback · quota · sandbox · MCP · event-mode
 ```
 
 **Deploy to a cluster:**
@@ -192,13 +208,15 @@ kubectl annotate managedagent demo agent.managed.io/rollback-to=1
 ```
 
 **Policies.** `spec.policyRef` opts an agent into an AgentPolicy
-(`example/agentpolicy.yaml`): label selector, `allowedTools` whitelist, egress
-NetworkPolicies from `spec.egress`. A missing policy imposes no constraints.
+(`example/agentpolicy.yaml`): label selector, `allowedTools` whitelist,
+`deniedTools` blacklist, egress NetworkPolicies from `spec.egress`. A missing
+policy imposes no constraints.
 
 **Quotas.** Admission gates enforce the AgentQuota named `default` per
 namespace; hard `0` = unlimited. Over budget: agent creation is Degraded,
-tasks are not dispatched — both surface `QuotaExceeded` and retry.
-`tokensPerDay` counts completed-task usage over a rolling 24h window.
+tasks are not dispatched, event-mode sessions are not admitted — all surface
+`QuotaExceeded` and retry. `tokensPerDay` counts completed-task usage over a
+rolling 24h window.
 
 **Sandboxed tasks.** `spec.sandbox.templateRef` points at a SandboxTemplate
 (`example/sandboxtemplate.yaml`); each task gets an owned `Sandbox`
@@ -248,7 +266,7 @@ make helm-sync    # sync config/ → helm chart (CI drift-gated)
 
 Engineering follows prometheus-operator conventions: separate `pkg/apis` and
 `pkg/client` modules, per-resource packages, pure desired-state builders,
-`scripts/tools.go` tool pinning, goheader Apache-2.0 enforcement, KAL API
+`scripts/` standalone tools module (`tools.go` pinning), goheader Apache-2.0 enforcement, KAL API
 conventions, DCO sign-off, dependabot. See [docs/architecture.md](docs/architecture.md)
 and [TESTING.md](TESTING.md).
 
