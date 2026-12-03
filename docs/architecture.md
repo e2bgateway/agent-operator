@@ -13,6 +13,13 @@ not yet implemented is tracked in
 
 ## 1. System overview
 
+![Platform overview: gateway entry, operator control plane, data-plane execution, Kubernetes foundation](platform-architecture.png)
+
+*Platform-level context: Agent Gateway entry, agent-operator control plane,
+data-plane execution, Kubernetes foundation. (Chinese-labeled; predates
+AgentEnvironment — it shows 7 CRDs, the current surface has 8, see §3.)*
+The ASCII diagram below is the operator-internal view.
+
 ```
                      ┌───────────────────────────────────────────────────┐
                      │                  agent-operator                   │
