@@ -18,6 +18,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -66,78 +67,70 @@ func sessionQuota(sessions, concurrent int64) *agentv1alpha1.AgentQuota {
 // not count the caller in the concurrent tally, so admission adds one slot
 // (used.ConcurrentSessions + 1 > hard denies). hard.Sessions already counts
 // the caller object and keeps the used > hard comparison.
-
-// One Running session with hard.ConcurrentSessions=1: the arriving session
-// needs a second slot (+1) and must be denied even though used == hard.
-func TestCheckSessionAdmissionConcurrentSlotFull(t *testing.T) {
-	s1 := eventSession("s1")
-	c := sessionQuotaClient(t, s1, sessionQuota(2, 1))
-	allowed, reason, err := CheckSessionAdmission(context.Background(), c, "ns")
-	if err != nil {
-		t.Fatal(err)
+func TestCheckSessionAdmission(t *testing.T) {
+	tests := []struct {
+		Scenario        string
+		RunningSessions []string                  // Running event-mode sessions seeded in the namespace
+		Quota           *agentv1alpha1.AgentQuota // nil = no AgentQuota object
+		WantAllowed     bool
+		WantReason      string
+	}{
+		{
+			// One Running session with hard.ConcurrentSessions=1: the arriving
+			// session needs a second slot (+1) and must be denied even though
+			// used == hard.
+			Scenario:        "concurrent slot full denies admission",
+			RunningSessions: []string{"s1"},
+			Quota:           sessionQuota(2, 1),
+			WantAllowed:     false,
+			WantReason:      "concurrentSessions quota exceeded",
+		},
+		{
+			// Boundary: used + 1 == hard is still allowed (comparison is >, not >=).
+			Scenario:        "concurrent boundary used plus one equals hard allows",
+			RunningSessions: []string{"s1"},
+			Quota:           sessionQuota(2, 2),
+			WantAllowed:     true,
+		},
+		{
+			// Migrated from TestCheckSessionQuota: two live session objects with
+			// hard.Sessions=1 deny on used > hard (the caller object is already counted).
+			Scenario:        "sessions hard limit exceeded denies",
+			RunningSessions: []string{"s1", "s2"},
+			Quota:           sessionQuota(1, 1),
+			WantAllowed:     false,
+			WantReason:      "sessions quota exceeded",
+		},
+		{
+			// Migrated from TestCheckSessionQuotaWithinLimits: two Running sessions
+			// fit hard.Sessions=2, and hard.ConcurrentSessions=3 leaves room for the
+			// arriving session (2 live + 1 admission slot).
+			Scenario:        "within both session limits allows",
+			RunningSessions: []string{"s1", "s2"},
+			Quota:           sessionQuota(2, 3),
+			WantAllowed:     true,
+		},
+		{
+			// No AgentQuota object in the namespace: admission is unrestricted.
+			Scenario:        "no quota object allows admission",
+			RunningSessions: []string{"s1"},
+			WantAllowed:     true,
+		},
 	}
-	if allowed {
-		t.Fatal("1 Running session with hard.concurrentSessions=1 must deny admission (+1 slot)")
-	}
-	if reason != "concurrentSessions quota exceeded" {
-		t.Fatalf("unexpected denial reason %q", reason)
-	}
-}
-
-// Boundary: used + 1 == hard is still allowed (comparison is >, not >=).
-func TestCheckSessionAdmissionConcurrentSlotAvailable(t *testing.T) {
-	s1 := eventSession("s1")
-	c := sessionQuotaClient(t, s1, sessionQuota(2, 2))
-	allowed, reason, err := CheckSessionAdmission(context.Background(), c, "ns")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !allowed || reason != "" {
-		t.Fatalf("1 Running session with hard.concurrentSessions=2 must allow admission, got allowed=%v reason=%q", allowed, reason)
-	}
-}
-
-// Migrated from TestCheckSessionQuota: two live session objects with
-// hard.Sessions=1 deny on used > hard (the caller object is already counted).
-func TestCheckSessionAdmissionSessionsExceeded(t *testing.T) {
-	s1, s2 := eventSession("s1"), eventSession("s2")
-	c := sessionQuotaClient(t, s1, s2, sessionQuota(1, 1))
-	allowed, reason, err := CheckSessionAdmission(context.Background(), c, "ns")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if allowed {
-		t.Fatal("2 sessions with hard.sessions=1 must be denied")
-	}
-	if reason != "sessions quota exceeded" {
-		t.Fatalf("unexpected denial reason %q", reason)
-	}
-}
-
-// Migrated from TestCheckSessionQuotaWithinLimits: two Running sessions fit
-// hard.Sessions=2, and hard.ConcurrentSessions=3 leaves room for the arriving
-// session (2 live + 1 admission slot).
-func TestCheckSessionAdmissionWithinLimits(t *testing.T) {
-	s1, s2 := eventSession("s1"), eventSession("s2")
-	c := sessionQuotaClient(t, s1, s2, sessionQuota(2, 3))
-	allowed, reason, err := CheckSessionAdmission(context.Background(), c, "ns")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !allowed || reason != "" {
-		t.Fatalf("2 sessions with hard.sessions=2/hard.concurrentSessions=3 must allow admission, got allowed=%v reason=%q", allowed, reason)
-	}
-}
-
-// No AgentQuota object in the namespace: admission is unrestricted.
-func TestCheckSessionAdmissionNoQuota(t *testing.T) {
-	s1 := eventSession("s1")
-	c := sessionQuotaClient(t, s1)
-	allowed, reason, err := CheckSessionAdmission(context.Background(), c, "ns")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !allowed || reason != "" {
-		t.Fatalf("no quota object must allow admission, got allowed=%v reason=%q", allowed, reason)
+	for _, tc := range tests {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			var objs []client.Object
+			for _, name := range tc.RunningSessions {
+				objs = append(objs, eventSession(name))
+			}
+			if tc.Quota != nil {
+				objs = append(objs, tc.Quota)
+			}
+			c := sessionQuotaClient(t, objs...)
+			allowed, reason, err := CheckSessionAdmission(context.Background(), c, "ns")
+			require.NoError(t, err)
+			require.Equal(t, tc.WantAllowed, allowed)
+			require.Equal(t, tc.WantReason, reason)
+		})
 	}
 }

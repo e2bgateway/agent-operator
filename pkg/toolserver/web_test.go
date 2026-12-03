@@ -27,90 +27,158 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestWebFetchSuccess(t *testing.T) {
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/plain")
-		_, _ = w.Write([]byte("page body"))
-	}))
-	defer backend.Close()
-	ws := t.TempDir()
-	srv := httptest.NewServer(NewServer(ws, NewConfigStore(filepath.Join(ws, "none.yaml")), Options{AllowPrivateNetworks: true}))
-	defer srv.Close()
-	code, out := postTool(t, srv, "web-fetch", `{"url":"`+backend.URL+`"}`)
-	require.Equal(t, 200, code)
-	require.Equal(t, "page body", out["text"])
-	require.EqualValues(t, 200, out["status"])
-}
-
-func TestWebFetchSSRFBlocked(t *testing.T) {
-	ws := t.TempDir()
-	srv := httptest.NewServer(NewServer(ws, NewConfigStore(filepath.Join(ws, "none.yaml")), Options{}))
-	defer srv.Close()
-	code, out := postTool(t, srv, "web-fetch", `{"url":"http://127.0.0.1:1/x"}`)
-	require.Equal(t, 400, code)
-	require.Contains(t, out["error"], "private")
-}
-
-func TestWebFetchRedirectToPrivateBlocked(t *testing.T) {
-	private := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte("metadata-secret"))
-	}))
-	defer private.Close()
-	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, private.URL, http.StatusFound)
-	}))
-	defer redirector.Close()
-	ws := t.TempDir()
-	srv := httptest.NewServer(NewServer(ws, NewConfigStore(filepath.Join(ws, "none.yaml")), Options{}))
-	defer srv.Close()
-	code, out := postTool(t, srv, "web-fetch", `{"url":"`+redirector.URL+`"}`)
-	require.NotEqual(t, 200, code)
-	// out["text"] is nil on blocked requests; check the whole response payload
-	raw, err := json.Marshal(out)
-	require.NoError(t, err)
-	require.NotContains(t, string(raw), "metadata-secret")
-}
-
-func TestIsDisallowedIPRanges(t *testing.T) {
-	for _, s := range []string{
-		"127.0.0.1", "10.1.2.3", "192.168.0.1", "169.254.1.1", "100.64.0.1",
-		"224.0.0.1", "0.0.0.0", "::1",
-		"0.1.2.3",                              // "this network" 0.0.0.0/8
-		"255.255.255.255",                      // limited broadcast
-		"64:ff9b::7f00:1",                      // NAT64 embedding 127.0.0.1
-		"2002:7f00:1::",                        // 6to4 embedding 127.0.0.1
-		"::127.0.0.1",                          // IPv4-compatible embedding 127.0.0.1
-		"2001:0:4136:e378:8000:63bf:80ff:fffe", // Teredo, obfuscated client 127.0.0.1
-	} {
-		require.True(t, isDisallowedIP(net.ParseIP(s)), s)
+func TestWebFetch(t *testing.T) {
+	tests := []struct {
+		Scenario          string
+		Setup             func(t *testing.T) string // returns the URL to fetch
+		URL               string                    // static URL when Setup is nil
+		AllowPrivate      bool
+		WantStatus        int // 0 = no exact-status expectation
+		WantErrorContains string
+		Check             func(t *testing.T, code int, out map[string]any)
+	}{
+		{
+			Scenario: "public page fetch returns text and upstream status",
+			Setup: func(t *testing.T) string {
+				backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "text/plain")
+					_, _ = w.Write([]byte("page body"))
+				}))
+				t.Cleanup(backend.Close)
+				return backend.URL
+			},
+			AllowPrivate: true,
+			WantStatus:   200,
+			Check: func(t *testing.T, code int, out map[string]any) {
+				require.Equal(t, "page body", out["text"])
+				require.EqualValues(t, 200, out["status"])
+			},
+		},
+		{
+			Scenario:          "loopback URL blocked as private (SSRF guard)",
+			URL:               "http://127.0.0.1:1/x",
+			WantStatus:        400,
+			WantErrorContains: "private",
+		},
+		{
+			Scenario: "redirect to private backend blocked without body disclosure",
+			Setup: func(t *testing.T) string {
+				private := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = w.Write([]byte("metadata-secret"))
+				}))
+				t.Cleanup(private.Close)
+				redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					http.Redirect(w, r, private.URL, http.StatusFound)
+				}))
+				t.Cleanup(redirector.Close)
+				return redirector.URL
+			},
+			Check: func(t *testing.T, code int, out map[string]any) {
+				require.NotEqual(t, 200, code)
+				// out["text"] is nil on blocked requests; check the whole response payload
+				raw, err := json.Marshal(out)
+				require.NoError(t, err)
+				require.NotContains(t, string(raw), "metadata-secret")
+			},
+		},
 	}
-	for _, s := range []string{"8.8.8.8", "2001:4860:4860::8888", "2002:808:808::"} {
-		require.False(t, isDisallowedIP(net.ParseIP(s)), s)
+	for _, tc := range tests {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			url := tc.URL
+			if tc.Setup != nil {
+				url = tc.Setup(t)
+			}
+			ws := t.TempDir()
+			srv := httptest.NewServer(NewServer(ws, NewConfigStore(filepath.Join(ws, "none.yaml")), Options{AllowPrivateNetworks: tc.AllowPrivate}))
+			t.Cleanup(srv.Close)
+			code, out := postTool(t, srv, "web-fetch", `{"url":"`+url+`"}`)
+			if tc.WantStatus != 0 {
+				require.Equal(t, tc.WantStatus, code)
+			}
+			if tc.WantErrorContains != "" {
+				require.Contains(t, out["error"], tc.WantErrorContains)
+			}
+			if tc.Check != nil {
+				tc.Check(t, code, out)
+			}
+		})
 	}
 }
 
-func TestFetchClientCheckRedirectBlocksPrivate(t *testing.T) {
-	private := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte("metadata-secret"))
-	}))
-	defer private.Close()
-	req, err := http.NewRequest(http.MethodGet, private.URL, nil)
-	require.NoError(t, err)
-	err = newFetchClient().CheckRedirect(req, nil)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "not allowed")
+func TestIsDisallowedIP(t *testing.T) {
+	tests := []struct {
+		Scenario       string
+		IP             string
+		WantDisallowed bool
+	}{
+		{Scenario: "127.0.0.1 loopback", IP: "127.0.0.1", WantDisallowed: true},
+		{Scenario: "10.1.2.3 RFC1918 private", IP: "10.1.2.3", WantDisallowed: true},
+		{Scenario: "192.168.0.1 RFC1918 private", IP: "192.168.0.1", WantDisallowed: true},
+		{Scenario: "169.254.1.1 link-local", IP: "169.254.1.1", WantDisallowed: true},
+		{Scenario: "100.64.0.1 carrier-grade NAT", IP: "100.64.0.1", WantDisallowed: true},
+		{Scenario: "224.0.0.1 multicast", IP: "224.0.0.1", WantDisallowed: true},
+		{Scenario: "0.0.0.0 unspecified", IP: "0.0.0.0", WantDisallowed: true},
+		{Scenario: "::1 IPv6 loopback", IP: "::1", WantDisallowed: true},
+		{Scenario: "0.1.2.3 this-network 0.0.0.0/8", IP: "0.1.2.3", WantDisallowed: true},
+		{Scenario: "255.255.255.255 limited broadcast", IP: "255.255.255.255", WantDisallowed: true},
+		{Scenario: "64:ff9b::7f00:1 NAT64 embedding 127.0.0.1", IP: "64:ff9b::7f00:1", WantDisallowed: true},
+		{Scenario: "2002:7f00:1:: 6to4 embedding 127.0.0.1", IP: "2002:7f00:1::", WantDisallowed: true},
+		{Scenario: "::127.0.0.1 IPv4-compatible embedding 127.0.0.1", IP: "::127.0.0.1", WantDisallowed: true},
+		{Scenario: "Teredo obfuscated client 127.0.0.1", IP: "2001:0:4136:e378:8000:63bf:80ff:fffe", WantDisallowed: true},
+		{Scenario: "8.8.8.8 public IPv4 allowed", IP: "8.8.8.8", WantDisallowed: false},
+		{Scenario: "2001:4860:4860::8888 public IPv6 allowed", IP: "2001:4860:4860::8888", WantDisallowed: false},
+		{Scenario: "2002:808:808:: 6to4 public allowed", IP: "2002:808:808::", WantDisallowed: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			require.Equal(t, tc.WantDisallowed, isDisallowedIP(net.ParseIP(tc.IP)), tc.IP)
+		})
+	}
 }
 
-func TestFetchClientCheckRedirectLimit(t *testing.T) {
-	req, err := http.NewRequest(http.MethodGet, "http://example.com/", nil)
-	require.NoError(t, err)
-	via := make([]*http.Request, 5)
-	for i := range via {
-		via[i] = req
+func TestFetchClientCheckRedirect(t *testing.T) {
+	tests := []struct {
+		Scenario        string
+		Setup           func(t *testing.T) string // returns the redirect target URL
+		URL             string                    // static URL when Setup is nil
+		ViaCount        int
+		WantErrContains string
+	}{
+		{
+			Scenario: "redirect to private address blocked",
+			Setup: func(t *testing.T) string {
+				private := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = w.Write([]byte("metadata-secret"))
+				}))
+				t.Cleanup(private.Close)
+				return private.URL
+			},
+			WantErrContains: "not allowed",
+		},
+		{
+			Scenario:        "redirect chain beyond limit blocked",
+			URL:             "http://example.com/",
+			ViaCount:        5,
+			WantErrContains: "too many redirects",
+		},
 	}
-	err = newFetchClient().CheckRedirect(req, via)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "too many redirects")
+	for _, tc := range tests {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			url := tc.URL
+			if tc.Setup != nil {
+				url = tc.Setup(t)
+			}
+			req, err := http.NewRequest(http.MethodGet, url, nil)
+			require.NoError(t, err)
+			var via []*http.Request
+			for i := 0; i < tc.ViaCount; i++ {
+				via = append(via, req)
+			}
+			err = newFetchClient().CheckRedirect(req, via)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tc.WantErrContains)
+		})
+	}
 }
 
 type fakeSearch struct{}
@@ -119,23 +187,52 @@ func (fakeSearch) Search(ctx context.Context, query string, count int) ([]Search
 	return []SearchResult{{Title: "T", URL: "http://x", Snippet: "S"}}, nil
 }
 
-func TestWebSearchWithProvider(t *testing.T) {
-	ws := t.TempDir()
-	srv := httptest.NewServer(NewServer(ws, NewConfigStore(filepath.Join(ws, "none.yaml")), Options{Search: fakeSearch{}}))
-	defer srv.Close()
-	code, out := postTool(t, srv, "web-search", `{"query":"golang","count":1}`)
-	require.Equal(t, 200, code)
-	results := out["results"].([]any)
-	require.Len(t, results, 1)
+func TestWebSearch(t *testing.T) {
+	tests := []struct {
+		Scenario          string
+		Provider          SearchProvider
+		Body              string
+		WantStatus        int
+		WantErrorContains string
+		Check             func(t *testing.T, out map[string]any)
+	}{
+		{
+			Scenario:   "configured provider returns results",
+			Provider:   fakeSearch{},
+			Body:       `{"query":"golang","count":1}`,
+			WantStatus: 200,
+			Check: func(t *testing.T, out map[string]any) {
+				results := out["results"].([]any)
+				require.Len(t, results, 1)
+			},
+		},
+		{
+			Scenario:          "missing provider returns 503",
+			Body:              `{"query":"x"}`,
+			WantStatus:        503,
+			WantErrorContains: "not configured",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			ws := t.TempDir()
+			srv := httptest.NewServer(NewServer(ws, NewConfigStore(filepath.Join(ws, "none.yaml")), Options{Search: tc.Provider}))
+			t.Cleanup(srv.Close)
+			code, out := postTool(t, srv, "web-search", tc.Body)
+			require.Equal(t, tc.WantStatus, code)
+			if tc.WantErrorContains != "" {
+				require.Contains(t, out["error"], tc.WantErrorContains)
+			}
+			if tc.Check != nil {
+				tc.Check(t, out)
+			}
+		})
+	}
 }
 
-func TestWebSearchNotConfigured(t *testing.T) {
-	srv, _ := newTestServer(t)
-	code, out := postTool(t, srv, "web-search", `{"query":"x"}`)
-	require.Equal(t, 503, code)
-	require.Contains(t, out["error"], "not configured")
-}
-
+// TestBingProviderParsesResponse stays a scenario test: a single provider
+// case whose backend asserts request headers inline (not a homogeneous
+// request/response group).
 func TestBingProviderParsesResponse(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "key123", r.Header.Get("Ocp-Apim-Subscription-Key"))
