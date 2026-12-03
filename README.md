@@ -31,9 +31,7 @@ budgets must hold; untrusted code must stay in a sandbox.
 ![Platform overview: gateway entry, operator control plane, data-plane execution, Kubernetes foundation](docs/platform-architecture.png)
 
 *Platform overview: Agent Gateway entry, agent-operator control plane,
-data-plane execution, Kubernetes foundation.* (Diagram labels are in Chinese;
-it predates `AgentEnvironment` and shows 7 CRDs — the current API surface has
-8, see the table below.)
+data-plane execution, Kubernetes foundation.* 
 
 For the operator-internal view (control loops, event store, module graph),
 see [docs/architecture.md](docs/architecture.md).
