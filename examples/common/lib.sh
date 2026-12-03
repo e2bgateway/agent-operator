@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Shared helpers for example run.sh scripts. Source, don't execute.
+set -euo pipefail
+EXAMPLES_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_ROOT="$(cd "$EXAMPLES_ROOT/.." && pwd)"
+CLUSTER="${EXAMPLES_CLUSTER:-agent-examples}"
+KCTX="kind-$CLUSTER"
+EVENT_API_PORT="${EVENT_API_PORT:-18082}"
+PF_PID=""
+
+k() { kubectl --context "$KCTX" "$@"; }
+
+ensure_cluster() {
+  if ! kubectl config get-contexts -o name | grep -qx "$KCTX"; then
+    echo "ERROR: cluster $CLUSTER not found. Run examples/common/cluster-up.sh first." >&2
+    exit 1
+  fi
+}
+
+ensure_llm_secret() {
+  : "${ANTHROPIC_BASE_URL:?Set ANTHROPIC_BASE_URL (source ~/.zshrc) before running this example}"
+  : "${ANTHROPIC_MODEL:?Set ANTHROPIC_MODEL (source ~/.zshrc) before running this example}"
+  local token="${ANTHROPIC_AUTH_TOKEN:-${ANTHROPIC_API_KEY:-}}"
+  if [ -z "$token" ]; then
+    echo "ERROR: set ANTHROPIC_AUTH_TOKEN (or ANTHROPIC_API_KEY) in your shell first." >&2
+    exit 1
+  fi
+  MODEL_ENDPOINT="$ANTHROPIC_BASE_URL"
+  MODEL_NAME="$ANTHROPIC_MODEL"
+  # Key material goes env -> API server only; never written to disk.
+  k create secret generic llm-credentials -n default \
+    --from-literal=apiKey="$token" \
+    --dry-run=client -o yaml | k apply -f -
+}
+
+apply_llm_manifest() {
+  local f
+  for f in "$@"; do
+    sed -e "s|__MODEL_ENDPOINT__|${MODEL_ENDPOINT}|g" \
+        -e "s|__MODEL_NAME__|${MODEL_NAME}|g" "$f" | k apply -f -
+  done
+}
+
+build_and_load() { # IMAGE DOCKERFILE CONTEXT
+  docker build -t "$1" -f "$2" "$3"
+  kind load docker-image "$1" --name "$CLUSTER"
+}
+
+wait_agent_ready() {
+  k wait --for=jsonpath='{.status.phase}'=Ready "managedagent/$1" -n "${2:-default}" --timeout=300s
+}
+wait_task_succeeded() {
+  k wait --for=jsonpath='{.status.phase}'=Succeeded "agenttask/$1" -n "${2:-default}" --timeout=300s
+}
+task_output() { k get agenttask "$1" -n "${2:-default}" -o jsonpath='{.status.output}'; }
+reset_task() { k delete agenttask "$1" -n "${2:-default}" --ignore-not-found; }
+
+event_api_start() {
+  k -n agent-system port-forward svc/agent-event-api "$EVENT_API_PORT:8082" >/tmp/pf-event-api.log 2>&1 &
+  PF_PID=$!
+  trap '[ -n "$PF_PID" ] && kill "$PF_PID" 2>/dev/null || true' EXIT
+  EVENT_API="http://127.0.0.1:$EVENT_API_PORT"
+  local i
+  for i in $(seq 1 30); do
+    curl -sf "$EVENT_API/healthz" >/dev/null 2>&1 && return 0
+    sleep 1
+  done
+  echo "ERROR: event-api port-forward not ready" >&2; exit 1
+}
+
+session_stream_id() { k get agentsession "$1" -n "${2:-default}" -o jsonpath='{.status.sessionID}'; }
+events_get() { curl -sf "$EVENT_API/v1/sessions/$1/events?namespace=${2:-default}"; }
+post_event() { # SID TYPE PAYLOAD_JSON [NS]
+  curl -sf -X POST "$EVENT_API/v1/sessions/$1/events?namespace=${4:-default}" \
+    -H 'Content-Type: application/json' \
+    -d "{\"type\":\"$2\",\"payload\":$3}"
+}
