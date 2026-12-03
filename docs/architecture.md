@@ -526,10 +526,29 @@ and the operator → agent-event-api → client round trip over HTTP/SSE. The
 e2e framework's `EventAPIBaseURL` caches only successful port-forwards,
 monitors the forward for death and rebuilds on the next call.
 
-CI (`.github/workflows/`): **checks** (build, unit incl. internal/, envtest,
-helm lint + drift gates over helm/ and bundle.yaml, golangci-lint, KAL) and
-**e2e** (kind, helm path, agent-sandbox install, full suite). Dependabot
-covers all four go modules (k8s-libs grouped) + GitHub Actions.
+CI (`.github/workflows/`, prom-op-adapted suite): **checks** (build, envtest
+suites, helm lint + drift gates over helm/ and bundle.yaml, golangci-lint,
+KAL), **unit** (`make test-unit`, incl. internal/), **e2e** (kind, helm
+path, agent-sandbox install, full suite via hack/e2e.sh), **actionlint**
+(workflow lint, triggered on `.github/workflows/**` changes),
+**changed-files** (reusable `workflow_call` gate: checks/unit skip
+markdown-only changes), **govulncheck** (all four Go modules, SARIF
+uploaded to the Security tab even when findings fail the scan),
+**spell-check** (cspell over md/yaml/yml with a project dictionary in
+`.github/workflows/cspell.json`), **stale** (60/120/180-day issue/PR
+housekeeping), **automerge-dependabot** (minor/patch auto-approve +
+auto-merge; requires the repo's allow_auto_merge setting), **publish**
+(four images → ghcr.io/e2bgateway, cosign keyless signing by digest; v*
+tags publish version + :latest, main/release-* publish sha-<short> only)
+and **release** (on release creation: upload bundle.yaml + packaged helm
+chart tgz; the tgz name follows Chart.yaml `version`, currently 0.1.0,
+which lags VERSION 0.2.0 — bump the chart version on the next release).
+Shared tool versions live in `.github/env` (golang 1.26, kind v0.31.0,
+envtest 1.37.x), imported via `cat .github/env >> $GITHUB_ENV`. All
+actions are SHA-pinned with version comments; test workflows use
+concurrency groups with cancel-in-progress, publish/release serialize
+per ref without cancelling. Dependabot covers all four go modules
+(k8s-libs grouped) + GitHub Actions.
 
 ## 10. Engineering conventions (prom-op lineage)
 

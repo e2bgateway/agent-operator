@@ -1,0 +1,113 @@
+# Publish container images to ghcr.io/e2bgateway (no quay.io: no secrets).
+#
+# Trigger -> artifact mapping:
+#   push tag v*        -> <image>:<version> + :latest  (stable channel)
+#   push main          -> <image>:sha-<short>          (dev channel, no :latest)
+#   push release-*     -> <image>:sha-<short>          (no :latest)
+#   workflow_dispatch  -> input `tag` (default sha-<short>, no :latest)
+# :latest is moved only by version tags so dev-channel pushes never overwrite
+# the stable pointer. Every pushed image is signed by digest with cosign
+# keyless (GitHub OIDC, id-token: write); signing the digest also covers
+# :latest because both tags point at the same manifest.
+#
+# NOTE: the first push with GITHUB_TOKEN may create PRIVATE ghcr packages.
+# An org admin must flip the four packages to public (or adjust the org's
+# package visibility defaults) after the first run.
+name: publish
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Image tag to publish (default: sha-<short>)'
+        required: false
+        type: string
+  push:
+    branches: [main, 'release-*']
+    tags: ['v*']
+
+# Serialize per ref but never cancel an in-flight publish: a half-pushed
+# multi-image set is worse than a queued run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish container images
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # needed to sign images with cosign (keyless OIDC).
+      packages: write # needed to push images to ghcr.io.
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Import environment variables from file
+        run: cat ".github/env" >> "$GITHUB_ENV"
+      - name: Reclaim disk space
+        run: |
+          docker image prune --force --all
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+      - name: Install Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '${{ env.golang-version }}'
+          check-latest: true
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Check the Docker version
+        run: docker version
+      - name: Check the cosign version
+        run: cosign version
+      - name: Login to ghcr.io
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cosign login
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | cosign login -u "${{ github.repository_owner }}" --password-stdin ghcr.io
+      - name: Compute image tag
+        id: meta
+        env:
+          DISPATCH_TAG: ${{ inputs.tag }}
+        run: |
+          short_sha="$(git rev-parse --short HEAD)"
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            image_tag="${DISPATCH_TAG:-sha-${short_sha}}"
+            push_latest=false
+          elif [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            # Only v* tags trigger this workflow; strip the leading v.
+            # Version tags own :latest (stable channel).
+            image_tag="${GITHUB_REF_NAME#v}"
+            push_latest=true
+          else
+            # main and release-* are dev channels: sha-<short>, no :latest.
+            image_tag="sha-${short_sha}"
+            push_latest=false
+          fi
+          # Guard against degenerate tags: a bare "v" tag strips to empty,
+          # and an empty dispatch input must never publish an untagged image.
+          if [ -z "$image_tag" ]; then
+            echo "ERROR: computed image tag is empty (bare 'v' tag or empty dispatch input?)" >&2
+            exit 1
+          fi
+          echo "image_tag=${image_tag}" >> "$GITHUB_OUTPUT"
+          echo "push_latest=${push_latest}" >> "$GITHUB_OUTPUT"
+          echo "Publishing tag ${image_tag} (latest=${push_latest})"
+      - name: Build and push images
+        env:
+          IMAGE_TAG: ${{ steps.meta.outputs.image_tag }}
+          PUSH_LATEST: ${{ steps.meta.outputs.push_latest }}
+        run: ./scripts/publish-images.sh
+      - name: Sign images (cosign keyless)
+        run: |
+          # image-digests.txt holds one registry/repo@sha256:... ref per line,
+          # written by scripts/publish-images.sh from docker RepoDigests.
+          while IFS= read -r ref; do
+            cosign sign --yes "$ref"
+          done < image-digests.txt
