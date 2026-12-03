@@ -1,0 +1,42 @@
+name: changed-files
+
+on:
+  workflow_call:
+    outputs:
+      non-markdown-files:
+        description: "changed files list"
+        value: ${{ jobs.changed-files.outputs.non-markdown-files }}
+
+jobs:
+  changed-files:
+    # Map the job outputs to step outputs
+    outputs:
+      non-markdown-files: ${{ steps.changed-files.outputs.non-markdown-files }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: checkout repo
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: get changed files
+        id: changed-files
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # Push fallback: on push events pull_request.base.sha is empty, so
+          # BASE_SHA falls back to github.event.before (the previous tip).
+          # For a new branch / first push `before` is all zeros (or empty for
+          # workflow_dispatch) — diff against the empty tree so ALL files count
+          # as changed instead of silently skipping the gated jobs.
+          base="$BASE_SHA"
+          if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
+            base=4b825dc642cb6eb9a060e54bf8d69288fbee4904
+          fi
+          # Force-push safety: if the base commit is unreachable in this clone
+          # (e.g. the PR base branch was force-pushed away), fall back to the
+          # empty tree so all files count as changed instead of failing.
+          git cat-file -e "$base^{commit}" 2>/dev/null || base=4b825dc642cb6eb9a060e54bf8d69288fbee4904
+          echo "non-markdown-files=$(git diff --name-only --diff-filter=ACMRT "$base" ${{ github.sha }} | grep -iv .md$ | xargs)" >> "$GITHUB_OUTPUT"
+      - run: |
+          echo "${{ steps.changed-files.outputs.non-markdown-files }}"

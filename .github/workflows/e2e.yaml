@@ -2,16 +2,24 @@ name: e2e
 on:
   push: {branches: [main]}
   pull_request:
+# To cancel running workflow when new commits pushed in a pull request
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 jobs:
   kind-e2e:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        # 1.27: the pinned agent-sandbox commit's go.mod declares
-        # `toolchain go1.27.3`; building its controller must not depend on
-        # setup-go's GOTOOLCHAIN auto-download behavior.
-        with: {go-version: '1.27'}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Import environment variables from file
+        run: cat ".github/env" >> "$GITHUB_ENV"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        # golang-e2e-version (1.27): the pinned agent-sandbox commit's go.mod
+        # declares `toolchain go1.27.3`; building its controller must not depend
+        # on setup-go's GOTOOLCHAIN auto-download behavior.
+        with:
+          go-version: '${{ env.golang-e2e-version }}'
+          check-latest: true
       - name: Build images
         run: make docker-build
       # hack/e2e.sh is the single source of truth for the e2e procedure:
