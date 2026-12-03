@@ -266,7 +266,7 @@ make helm-sync    # sync config/ → helm chart (CI drift-gated)
 
 Engineering follows prometheus-operator conventions: separate `pkg/apis` and
 `pkg/client` modules, per-resource packages, pure desired-state builders,
-`scripts/tools.go` tool pinning, goheader Apache-2.0 enforcement, KAL API
+`scripts/` standalone tools module (`tools.go` pinning), goheader Apache-2.0 enforcement, KAL API
 conventions, DCO sign-off, dependabot. See [docs/architecture.md](docs/architecture.md)
 and [TESTING.md](TESTING.md).
 

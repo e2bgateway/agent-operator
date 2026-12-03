@@ -19,8 +19,10 @@ ROOT_DIR ?= $(shell pwd)
 TOOLS_BIN_DIR ?= $(CURDIR)/bin
 export PATH := $(TOOLS_BIN_DIR):$(PATH)
 
-# Tool versions are pinned in go.mod via scripts/tools.go (prom-op pattern);
-# `go install` without @version resolves them from the main module.
+# Tool versions are pinned in the standalone scripts/ module (scripts/go.mod
+# via scripts/tools.go, prom-op pattern); `go install` without @version runs
+# from scripts/ so tool deps stay out of the main module. TOOLS_BIN_DIR is
+# absolute, so the cd does not affect the install destination.
 CONTROLLER_GEN := $(TOOLS_BIN_DIR)/controller-gen
 SETUP_ENVTEST := $(TOOLS_BIN_DIR)/setup-envtest
 GOLANGCI_LINT := $(TOOLS_BIN_DIR)/golangci-lint
@@ -73,7 +75,7 @@ K8S_GEN_BINS := $(addprefix $(TOOLS_BIN_DIR)/,$(K8S_GEN_BINARIES))
 K8S_GEN_ARGS := --go-header-file $(ROOT_DIR)/hack/boilerplate.go.txt --v=1 --logtostderr
 
 $(K8S_GEN_BINS): $(TOOLS_BIN_DIR)/%:
-	GOBIN=$(TOOLS_BIN_DIR) go install k8s.io/code-generator/cmd/$*
+	cd scripts && GOBIN=$(TOOLS_BIN_DIR) go install k8s.io/code-generator/cmd/$*
 
 .PHONY: client
 client: $(K8S_GEN_BINS) ## Generate typed clientset, informers, listers, applyconfigurations (prom-op pkg/client pattern).
@@ -192,13 +194,13 @@ $(TOOLS_BIN_DIR): ## Create tools binary directory.
 	mkdir -p $(TOOLS_BIN_DIR)
 
 $(CONTROLLER_GEN): | $(TOOLS_BIN_DIR)
-	GOBIN=$(TOOLS_BIN_DIR) go install sigs.k8s.io/controller-tools/cmd/controller-gen
+	cd scripts && GOBIN=$(TOOLS_BIN_DIR) go install sigs.k8s.io/controller-tools/cmd/controller-gen
 
 $(SETUP_ENVTEST): | $(TOOLS_BIN_DIR)
-	GOBIN=$(TOOLS_BIN_DIR) go install sigs.k8s.io/controller-runtime/tools/setup-envtest
+	cd scripts && GOBIN=$(TOOLS_BIN_DIR) go install sigs.k8s.io/controller-runtime/tools/setup-envtest
 
 $(GOLANGCI_LINT): | $(TOOLS_BIN_DIR)
-	GOBIN=$(TOOLS_BIN_DIR) go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint
+	cd scripts && GOBIN=$(TOOLS_BIN_DIR) go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint
 
 $(GOLANGCI_KAL): $(GOLANGCI_LINT)
 	# `custom` reads .custom-gcl.yml from the working directory (no -c flag in v2).

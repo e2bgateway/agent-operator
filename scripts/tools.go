@@ -15,6 +15,9 @@
 //go:build tools
 
 // Package tools tracks dependencies for tools used in the build process.
+// It lives in the standalone scripts/ module (scripts/go.mod) so tool
+// dependencies stay out of the main module; the Makefile installs the
+// tools with `cd scripts && go install <pkg>` (no @version).
 // See https://github.com/golang/go/issues/25922
 package tools
 

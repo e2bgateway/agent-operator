@@ -109,7 +109,8 @@ config/            kustomize sources of truth: crd/bases (controller-gen),
 helm/agent-operator/  chart: crds/ + templates synced by hack/helm-sync.sh
 hack/              e2e.sh, kind-smoke.sh, install-agent-sandbox.sh,
                    helm-sync.sh, boilerplate
-scripts/           tools.go (build-tag pinned tool deps), generate-bundle.sh
+scripts/           standalone tools module (go.mod/go.sum + build-tag
+                   tools.go), generate-bundle.sh
 test/              e2e suite + framework (kind-based; legacy + event-mode)
 example/           manifests: agent, tools, builtin catalog, policy, quota,
                    sandboxtemplate, environment, event-mode session
@@ -121,12 +122,15 @@ example/           manifests: agent, tools, builtin catalog, policy, quota,
 github.com/e2bgateway/agent-operator          (main module)
   ├── replace pkg/apis   => ./pkg/apis        (API types only, k8s deps)
   └── replace pkg/client => ./pkg/client      (generated client; requires pkg/apis)
+github.com/e2bgateway/agent-operator/scripts  (standalone build-tools module)
 ```
 
 Consumers can import the client or API module without pulling operator
 dependencies (prom-op pattern). `scripts/tools.go` (`//go:build tools`) pins
-controller-gen, setup-envtest, golangci-lint, and code-generator in the main
-go.mod; the Makefile installs them module-internally (no `@version`).
+controller-gen, setup-envtest, golangci-lint, and code-generator in the
+standalone `scripts/go.mod` (with its own `go.sum`), keeping tool dependencies
+out of the main module; the Makefile installs them with
+`cd scripts && go install <pkg>` (no `@version`).
 
 Package dependency direction is deliberate: `pkg/environment` must not import
 `pkg/task` (the SandboxTemplate GVK is duplicated as a local constant), and
@@ -525,13 +529,14 @@ monitors the forward for death and rebuilds on the next call.
 CI (`.github/workflows/`): **checks** (build, unit incl. internal/, envtest,
 helm lint + drift gates over helm/ and bundle.yaml, golangci-lint, KAL) and
 **e2e** (kind, helm path, agent-sandbox install, full suite). Dependabot
-covers all three go modules (k8s-libs grouped) + GitHub Actions.
+covers all four go modules (k8s-libs grouped) + GitHub Actions.
 
 ## 10. Engineering conventions (prom-op lineage)
 
 - Separate `pkg/apis` and `pkg/client` modules with replace directives.
 - Per-resource packages; pure desired-state builders tested without clusters.
-- `scripts/tools.go` build-tag tool pinning; Makefile module-internal installs.
+- Standalone `scripts/` tools module (`go.mod`/`go.sum` + build-tag
+  `tools.go`); Makefile installs tools from `scripts/` (no `@version`).
 - golangci-lint v2 with the prom-op linter set (18 linters + gci formatter);
   goheader enforces the Apache-2.0 header (COMPANY: e2bgateway); ported
   upstream files retain their original copyright (documented exclusions).
