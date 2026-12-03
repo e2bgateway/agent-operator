@@ -168,7 +168,7 @@ test: test-unit ## Run unit tests with coverage.
 
 .PHONY: test-unit
 test-unit: generate manifests ## Run unit tests with coverage.
-	go test ./pkg/... -coverprofile cover.out
+	go test ./pkg/... ./internal/... -coverprofile cover.out
 
 .PHONY: test-envtest
 test-envtest: generate manifests $(SETUP_ENVTEST) ## Run envtest integration tests.

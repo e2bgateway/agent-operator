@@ -1,0 +1,4 @@
+golang-version=1.26
+golang-e2e-version=1.27
+kind-version=v0.31.0
+envtest-version=1.37.x
