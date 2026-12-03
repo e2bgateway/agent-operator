@@ -29,6 +29,7 @@ jobs:
             dir: pkg/client
           - name: scripts
             dir: scripts
+            scan: module
 
     steps:
       - name: Checkout
@@ -43,6 +44,7 @@ jobs:
           check-latest: true
 
       - name: Run govulncheck
+        if: matrix.module.scan != 'module'
         uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # v1.1.0
         with:
           # Already checked out above with our own SHA pin.
@@ -52,6 +54,15 @@ jobs:
           work-dir: ${{ matrix.module.dir }}
           output-format: sarif
           output-file: govulncheck-${{ matrix.module.name }}.sarif
+
+      - name: Run govulncheck (module scan for tools-only module)
+        if: matrix.module.scan == 'module'
+        # scripts/ only has tools.go behind a build tag importing programs,
+        # which symbol-mode cannot load. Module mode scans the full tool
+        # dependency graph from go.mod instead.
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          govulncheck -C "${{ matrix.module.dir }}" -scan=module -format=sarif > "govulncheck-${{ matrix.module.name }}.sarif"
 
       - name: Upload SARIF File
         # Upload even when govulncheck fails: findings exit non-zero but the
