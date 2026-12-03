@@ -20,7 +20,7 @@ description: Use when creating a branch, writing commits, pushing, or opening/up
 - Style `<type>(<scope>): subject` — imperative subject, scope optional.
   Real examples from `git log`:
   - `feat: Claude Managed Agents compatibility — Phase 0/1/2`
-  - `fix(events): postgres LISTEN/NOTIFY subscribe, drain, pool tuning`
+  - `fix(events): postgres LISTEN/NOTIFY subscribe, drain, pool tuning, error logging, DSN parsing`
   - `ci: ghcr image publishing with cosign signing + release asset uploads`
   - `docs: extend cleanup plan with F1/F2 review minors`
 - One independent commit per task; keep unrelated changes separate.
@@ -53,7 +53,8 @@ skeleton:
 
 1. **Description** — big picture: what and why, not a file-by-file
    dump. `Closes: #<issue>` when applicable.
-2. **Type of change** — exactly one checkbox: `CHANGE`, `FEATURE`,
+2. **Type of change** — the template says "boxes that apply"; project
+   convention tightens this to exactly one: `CHANGE`, `FEATURE`,
    `BUGFIX`, `ENHANCEMENT`, or `NONE` (tooling, build, CI, docs).
 3. **Verification** — which gates ran locally and their results; what
    could not run locally and which CI workflow verifies it. Be honest.

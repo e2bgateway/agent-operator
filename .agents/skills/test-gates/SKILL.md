@@ -93,9 +93,11 @@ npx --yes cspell@latest --no-progress --config .github/workflows/cspell.json <ch
 ```
 
 Unknown project word? Add it to `.github/workflows/cspell.json` `words`
-(alphabetical order) — do not disable the check. Run cspell on new
-guidance files (`.agents/`, root md) even though they sit outside the
-incremental CI scan.
+(alphabetical order) — do not disable the check. CI scans ALL
+markdown/YAML (`spell-check.yaml` sets `incremental_files_only: false`
+with `files: "**/*.{md,yaml,yml}"`), including `.agents/` and root md —
+an unknown word anywhere breaks CI. Run cspell locally on every changed
+md/yaml file before pushing.
 
 ### e2e (release-level confidence)
 

@@ -69,8 +69,6 @@ cases.
 - **nofloats**: no float fields — decimal strings
   (`AgentQuota.spec.estimatedCostPerDay`, model temperature).
 - **nomaps**: no map fields — use lists of named entries.
-- **conditions**: `+listType=map` + `+listMapKey=type` with
-  `metav1.Condition`.
 - **commentstart / jsontags / optionalorrequired / statusoptional /
   statussubresource**: every field documented (comment starts with the
   field name), JSON tags camelCase, every field explicitly `+optional`
@@ -79,6 +77,10 @@ cases.
   `AgentToolSpec.Enabled *bool` is approved design; `nophase` is off —
   `Status.Phase` on ManagedAgent/AgentTask/AgentSession is the
   established contract controllers and e2e assert on.
+
+Convention only (not KAL-enforced — the `conditions` linter is not in
+the `.golangci-kal.yml` enable list): status conditions use
+`+listType=map` + `+listMapKey=type` with `metav1.Condition`.
 
 ## Legacy dual-track
 
