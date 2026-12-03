@@ -60,8 +60,10 @@ for name in "${IMAGES[@]}"; do
   docker tag "${name}:dev" "$ref"
   docker push "$ref"
 
+  # `|| true` keeps a grep no-match from tripping set -e/pipefail inside the
+  # substitution, so the friendly empty-digest error below fires instead.
   digest_ref="$(docker inspect --format='{{range .RepoDigests}}{{println .}}{{end}}' "$ref" \
-    | grep "^${repo}@" | head -n1)"
+    | grep "^${repo}@" | head -n1 || true)"
   if [[ -z "$digest_ref" ]]; then
     echo "ERROR: no repo digest recorded for $ref after push" >&2
     exit 1

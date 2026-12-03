@@ -67,8 +67,10 @@ jobs:
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Cosign login
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          echo "${{ secrets.GITHUB_TOKEN }}" | cosign login -u "${{ github.repository_owner }}" --password-stdin ghcr.io
+          echo "$GH_TOKEN" | cosign login -u "${{ github.repository_owner }}" --password-stdin ghcr.io
       - name: Compute image tag
         id: meta
         env:
@@ -87,6 +89,12 @@ jobs:
             # main and release-* are dev channels: sha-<short>, no :latest.
             image_tag="sha-${short_sha}"
             push_latest=false
+          fi
+          # Guard against degenerate tags: a bare "v" tag strips to empty,
+          # and an empty dispatch input must never publish an untagged image.
+          if [ -z "$image_tag" ]; then
+            echo "ERROR: computed image tag is empty (bare 'v' tag or empty dispatch input?)" >&2
+            exit 1
           fi
           echo "image_tag=${image_tag}" >> "$GITHUB_OUTPUT"
           echo "push_latest=${push_latest}" >> "$GITHUB_OUTPUT"

@@ -30,6 +30,9 @@ jobs:
       # kubectl and helm are preinstalled on ubuntu-latest runners.
       - name: Generate bundle
         run: make bundle
+      # NOTE: the tgz name follows helm/agent-operator/Chart.yaml `version`
+      # (currently 0.1.0), which lags the repo VERSION (0.2.0, kept in
+      # Chart.yaml appVersion). Bump the chart version on the next release.
       - name: Package helm chart
         run: |
           mkdir -p dist

@@ -54,6 +54,9 @@ jobs:
           output-file: govulncheck-${{ matrix.module.name }}.sarif
 
       - name: Upload SARIF File
+        # Upload even when govulncheck fails: findings exit non-zero but the
+        # SARIF file is still written, and the Security tab needs the results.
+        if: ${{ !cancelled() }}
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: govulncheck-${{ matrix.module.name }}.sarif
