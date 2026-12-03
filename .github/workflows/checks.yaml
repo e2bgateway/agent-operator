@@ -37,12 +37,16 @@ jobs:
           # the scripts/ module into bin/), then fail on any diff — catches
           # pkg/apis changes whose generated artifacts were not committed.
           make generate
+          # Intent-to-add so brand-new (untracked) generated files also fail the diff.
+          git add -N pkg/apis pkg/client
           git diff --exit-code pkg/apis pkg/client
       - name: API docs
         run: |
           # Drift gate: regenerate Documentation/api-reference.md (depends on
           # manifests), then fail on any diff — catches uncommitted API docs.
           make docs
+          # Intent-to-add so brand-new (untracked) generated files also fail the diff.
+          git add -N Documentation/
           git diff --exit-code Documentation/
       - name: Helm chart
         run: |
