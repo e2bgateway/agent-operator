@@ -1,28 +1,42 @@
-# agent-operator
+<div align="center">
+
+# ⚓ agent-operator: Open Managed AI Agents
+
+**The Kubernetes-native platform for managed AI agents.**
+
+Declarative agents · push-dispatched tasks · MCP tool ecosystem · governance · per-task sandbox isolation
 
 [![checks](https://github.com/e2bgateway/agent-operator/actions/workflows/checks.yaml/badge.svg)](https://github.com/e2bgateway/agent-operator/actions/workflows/checks.yaml)
 [![e2e](https://github.com/e2bgateway/agent-operator/actions/workflows/e2e.yaml/badge.svg)](https://github.com/e2bgateway/agent-operator/actions/workflows/e2e.yaml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Go 1.26](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](go.mod)
-[![Release](https://img.shields.io/github/v/release/e2bgateway/agent-operator)](https://github.com/e2bgateway/agent-operator/releases)
+[![controller-runtime](https://img.shields.io/badge/controller--runtime-v0.25-326CE5?logo=kubernetes&logoColor=white)](https://github.com/kubernetes-sigs/controller-runtime)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](.github/PULL_REQUEST_TEMPLATE.md)
 
-Kubernetes operator for managed AI agents — a Claude Managed Agents-compatible
-capability model, framework-neutral.
+[Quickstart](#-quickstart) · [Architecture](docs/architecture.md) · [Managed Agents Spec](docs/managed-agents-spec.md) · [Roadmap & Limitations](docs/unimplemented-features.md) · [API Reference](Documentation/api-reference.md) · [Testing](TESTING.md)
 
-agent-operator reconciles eight custom resources (`agent.managed.io/v1alpha1`)
-that describe agents, sessions, environments, tools, tasks, policies, quotas
-and revisions. It renders the desired state (StatefulSets, Services,
-ConfigMaps, PVCs, NetworkPolicies, Sandboxes) and drives agent workloads
-through a small HTTP runtime contract — legacy one-shot tasks or event-mode
-sessions backed by an operator-managed event store data plane
-(memory/postgres + SSE).
+</div>
 
-It is **not** a model provider and **not** an agent framework: any container
-image implementing the [runtime contract](docs/architecture.md#5-runtime-contract-legacy-http)
-is an agent, and any LLM endpoint can sit behind it. Engineering follows
-[prometheus-operator](https://github.com/prometheus-operator/prometheus-operator)
-conventions (separate API/client modules, per-resource packages, pure
-desired-state builders, kube-api-linter, DCO).
+---
+
+## Why agent-operator
+
+Running AI agents in production is not a Deployment problem — it's a
+*lifecycle* problem: tasks must be dispatched, retried, metered and audited;
+tools must be registered, gated and hot-reloaded; specs must roll back;
+budgets must hold; untrusted code must stay in a sandbox.
+
+## 🧭 How it works
+
+![Platform overview: gateway entry, operator control plane, data-plane execution, Kubernetes foundation](docs/platform-architecture.png)
+
+*Platform overview: Agent Gateway entry, agent-operator control plane,
+data-plane execution, Kubernetes foundation.* (Diagram labels are in Chinese;
+it predates `AgentEnvironment` and shows 7 CRDs — the current API surface has
+8, see the table below.)
+
+For the operator-internal view (control loops, event store, module graph),
+see [docs/architecture.md](docs/architecture.md).
 
 ## Features
 
@@ -42,18 +56,6 @@ desired-state builders, kube-api-linter, DCO).
   NetworkPolicies, immutable revisions with one-annotation rollback.
 - **Production engineering** — leader election, auto GOMEMLIMIT, helm +
   kustomize from one source of truth, kind-based e2e in CI.
-
-## Architecture
-
-![Platform overview: gateway entry, operator control plane, data-plane execution, Kubernetes foundation](docs/platform-architecture.png)
-
-*Platform overview: Agent Gateway entry, agent-operator control plane,
-data-plane execution, Kubernetes foundation.* (Diagram labels are in Chinese;
-it predates `AgentEnvironment` and shows 7 CRDs — the current API surface has
-8, see the table below.)
-
-For the operator-internal view (control loops, event store, module graph),
-see [docs/architecture.md](docs/architecture.md).
 
 ## Quickstart
 
@@ -164,3 +166,13 @@ CI runs build + unit tests + envtest + helm drift checks + lint + API lint
 ## License
 
 Apache License 2.0 — see [LICENSE](LICENSE).
+
+</details>
+
+---
+
+<div align="center">
+
+Part of the **e2bgateway** platform
+
+</div>
