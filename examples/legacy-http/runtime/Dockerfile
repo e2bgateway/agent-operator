@@ -7,7 +7,7 @@ COPY pkg/apis/go.mod pkg/apis/go.sum ./pkg/apis/
 COPY pkg/client/go.mod pkg/client/go.sum ./pkg/client/
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -o /mock-runtime ./cmd/mock-runtime
+RUN CGO_ENABLED=0 go build -o /mock-runtime ./examples/legacy-http/runtime
 
 FROM gcr.io/distroless/static:nonroot
 COPY --from=build /mock-runtime /mock-runtime

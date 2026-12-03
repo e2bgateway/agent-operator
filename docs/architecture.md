@@ -76,7 +76,6 @@ cmd/
                    event-api renderer + HTTPStore wiring
   tool-server/     builtin tool server (REST + MCP Streamable-HTTP)
   event-api/       event store data-plane HTTP server (events/SSE/checkpoints)
-  mock-runtime/    reference runtime implementing the contract (e2e/dev)
   apidoc-gen/      renders CRD schemas → Documentation/api-reference.md
 pkg/
   apis/            SEPARATE MODULE: agent.managed.io/v1alpha1 types,
@@ -119,8 +118,10 @@ hack/              e2e.sh, kind-smoke.sh, install-agent-sandbox.sh,
 scripts/           standalone tools module (go.mod/go.sum + build-tag
                    tools.go), generate-bundle.sh
 test/              e2e suite + framework (kind-based; legacy + event-mode)
-example/           manifests: agent, tools, builtin catalog, policy, quota,
-                   sandboxtemplate, environment, event-mode session
+examples/          per-type examples; legacy-http/ holds the HTTP-contract
+                   manifests (agent, tools, builtin catalog, policy, quota,
+                   sandboxtemplate, environment, event-mode session) plus
+                   runtime/, the mock-runtime reference server (e2e/dev)
 ```
 
 ### Module graph

@@ -5,6 +5,7 @@ dist/
 cover.out
 docs/
 test/
-example/
+examples/legacy-http/*.yaml
+examples/legacy-http/builtin-tools/
 hack/
 Documentation/

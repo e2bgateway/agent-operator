@@ -15,8 +15,8 @@ kind load docker-image agent-event-api:dev --name "$CLUSTER"
 kubectl apply -k config/default
 kubectl -n agent-system rollout status deployment/agent-operator --timeout=180s
 
-kubectl apply -f example/agenttool.yaml
-kubectl apply -f example/managedagent.yaml
+kubectl apply -f examples/legacy-http/agenttool.yaml
+kubectl apply -f examples/legacy-http/managedagent.yaml
 
 kubectl wait --for=jsonpath='{.status.phase}'=Ready managedagent/demo --timeout=180s
 kubectl get managedagent demo -o wide
