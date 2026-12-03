@@ -52,4 +52,4 @@ kind get kubeconfig --name "$CLUSTER" > "$KC"
 # provisioning + event-api assertions) can exceed the old 10m budget.
 E2E_KUBECONFIG="$KC" go test ./test/e2e/... -count=1 -timeout 15m -v
 rm -f "$KC"
-echo "M2 E2E OK"
+echo "E2E OK"
