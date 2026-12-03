@@ -31,6 +31,19 @@ jobs:
           (cd scripts && GOBIN=$PWD/../bin go install sigs.k8s.io/controller-runtime/tools/setup-envtest)
           # Keep this package list in sync with Makefile test-envtest (all 7 suites).
           KUBEBUILDER_ASSETS=$(bin/setup-envtest use ${{ env.envtest-version }} -p path) go test ./pkg/agent/... ./pkg/tool/... ./pkg/task/... ./pkg/governance/... ./pkg/apiscompat/... ./pkg/environment/... ./pkg/eventapi/... -count=1
+      - name: Generated code
+        run: |
+          # Drift gate: regenerate deepcopy + typed clients (tools install from
+          # the scripts/ module into bin/), then fail on any diff — catches
+          # pkg/apis changes whose generated artifacts were not committed.
+          make generate
+          git diff --exit-code pkg/apis pkg/client
+      - name: API docs
+        run: |
+          # Drift gate: regenerate Documentation/api-reference.md (depends on
+          # manifests), then fail on any diff — catches uncommitted API docs.
+          make docs
+          git diff --exit-code Documentation/
       - name: Helm chart
         run: |
           make manifests
