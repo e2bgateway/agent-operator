@@ -113,19 +113,21 @@ re-applies the manifests.
 
 ## Manual walkthrough
 
+Run every command in this walkthrough from this example directory
+(`examples/custom-adapter-agent/`), so the relative manifest paths in the
+later steps work. `run.sh` does the equivalent automatically.
+
 ### 1. Build and load both images
 
-Both Dockerfiles use `examples/` as the build context (the adapter COPYs
-the shared shim from `common/shim/`):
+The build context is the **examples/ directory** (`..` from here — the
+adapter Dockerfile COPYs both `common/shim/` and `custom-adapter-agent/`):
 
 ```bash
-docker build -t example-internal-agent:dev -f custom-adapter-agent/Dockerfile.internal examples/
-docker build -t example-adapter:dev -f custom-adapter-agent/Dockerfile.adapter examples/
+docker build -t example-internal-agent:dev -f Dockerfile.internal ..
+docker build -t example-adapter:dev -f Dockerfile.adapter ..
 kind load docker-image example-internal-agent:dev --name agent-examples
 kind load docker-image example-adapter:dev --name agent-examples
 ```
-
-(Run from the repo root; `run.sh` does the equivalent via `build_and_load`.)
 
 ### 2. Deploy the internal service
 
