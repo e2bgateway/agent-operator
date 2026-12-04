@@ -15,9 +15,14 @@
 This is integration type 2 of the six agent integration types: an agent
 built on an **existing agent framework/protocol SDK**. Like the
 [harness example](../harness/README.md) it performs a **real LLM round-trip**
-against an Anthropic-compatible gateway — but the model call happens inside
-an a2a-sdk `AgentExecutor`, reached through the A2A protocol rather than
-directly.
+against an Anthropic-compatible gateway and demonstrates **multi-turn
+session memory** — but the model call happens inside an a2a-sdk
+`AgentExecutor`, reached through the A2A protocol rather than directly.
+
+The scenario is a two-turn word problem: turn 1 solves a system of linear
+equations (notebooks/pens prices and counts), turn 2 asks a follow-up that
+only makes sense with turn 1's history ("using the same prices…"). Both
+turns run as real A2A `message/send` calls in the same A2A context.
 
 ## How it works
 
@@ -51,9 +56,10 @@ Concretely, `agent.py`:
   `GET /tasks`, `GET /healthz` — see the
   [contract reference](../legacy-http/README.md#contract-reference));
 - on each task, `run()` sends a JSON-RPC `message/send` request to the local
-  A2A endpoint and extracts the text from the response (it handles both
-  possible result shapes: a `Message` with `parts`, or a `Task` with
-  `artifacts` / `status.message`), returning
+  A2A endpoint — setting the A2A **`contextId` from the operator's session
+  id** when the task carries a session — and extracts the text from the
+  response (it handles both possible result shapes: a `Message` with
+  `parts`, or a `Task` with `artifacts` / `status.message`), returning
   `{"response": <text>, "protocol": "a2a"}` as the task output.
 
 The operator does the same thing as for every agent image: it renders a
@@ -61,7 +67,29 @@ StatefulSet + Service for `a2a-agent`, sets `AGENT_MODEL_ENDPOINT` /
 `AGENT_MODEL_NAME` / `AGENT_MODEL_API_KEY` from `spec.model` and the
 `llm-credentials` Secret, and mounts the config (`systemPrompt`) and a
 sessions PVC. The executor's system prompt mirrors `spec.systemPrompt`.
-This example is stateless — it does not use the session directory.
+
+### How session memory works
+
+Memory is carried by the **A2A `contextId`**, end to end:
+
+1. Both AgentTasks reference `a2a-session`; the operator sends the shim
+   `session: {id: a2a-session, dir: /data/sessions}`.
+2. `run()` puts that id into the A2A message's `contextId` field. The
+   a2a-sdk propagates a client-supplied `contextId` verbatim into
+   `RequestContext.context_id` (verified against 0.3.26).
+3. The executor keeps a **per-context transcript** (`_histories`, keyed by
+   `context_id`): it appends the user turn, replays the whole transcript to
+   the LLM, and appends the assistant reply. Turn 2's "the same prices" is
+   answered from turn 1's history.
+
+> **Honesty note on the mechanism:** the SDK's `InMemoryTaskStore` does
+> **not** replay history across `message/send` calls that return a plain
+> `Message` (history replay is a Task-lifecycle feature), so the transcript
+> is maintained by the executor itself, keyed by the protocol's `contextId`
+> — not by the SDK. It lives **in process only**: a pod restart forgets it
+> (the harness example persists to its PVC; this one does not use the
+> session directory). Within a running pod, any number of turns in the same
+> session share one transcript.
 
 ## Prerequisites
 
@@ -102,15 +130,24 @@ automatically via the `k` helper in `examples/common/lib.sh`).
 Expected output (abridged):
 
 ```
-A2A agent response:
-{"protocol":"a2a","response":"PONG"}
+Turn 1 response:
+{"protocol":"a2a","response":"NOTEBOOKS=4 PENS=3"}
+
+Turn 2 response (same session):
+{"protocol":"a2a","response":"DIFF=2"}
 
 A2A EXAMPLE OK
 ```
 
-The task asks the model to reply with exactly `PONG`; the reply travels
+Turn 1 asks the model to solve "7 items, 18 yuan, notebooks 3 yuan / pens
+2 yuan" and answer `NOTEBOOKS=<n> PENS=<n>` (the solution is 4 notebooks +
+3 pens: 4×3 + 3×2 = 18). Turn 2 asks, **in the same session**, how much
+more 2 notebooks cost than 2 pens "using the same prices" — the prices are
+not restated, so the correct answer `DIFF=2` (2×3 − 2×2) proves the
+executor replayed turn 1 from its per-context transcript. `run.sh`
+machine-asserts `NOTEBOOKS=4`, `PENS=3`, and `DIFF=2`. Each reply travels
 operator → shim → A2A `message/send` → executor → LLM and back. The script
-is idempotent — re-running it resets the task and re-applies the manifests.
+is idempotent — re-running it resets the tasks and re-applies the manifests.
 The first build takes a few minutes (pip installs the a2a-sdk and its HTTP
 server dependencies).
 
@@ -145,16 +182,33 @@ sed -e "s|__MODEL_ENDPOINT__|$ANTHROPIC_BASE_URL|g" \
 kubectl wait --for=jsonpath='{.status.phase}'=Ready managedagent/a2a-agent --timeout=300s
 ```
 
-### 4. Run a task
+### 4. Turn 1 (inside the session)
+
+Both turns share `a2a-session`: the shim maps the session id to the A2A
+`contextId`, and the executor's per-context transcript is what lets turn 2
+recall turn 1.
 
 ```bash
-kubectl apply -f agenttask.yaml
+kubectl apply -f agentsession.yaml -f agenttask.yaml
 kubectl wait --for=jsonpath='{.status.phase}'=Succeeded agenttask/a2a-task --timeout=300s
 kubectl get agenttask a2a-task -o jsonpath='{.status.output}'; echo
-# {"protocol":"a2a","response":"PONG"}
+# {"protocol":"a2a","response":"NOTEBOOKS=4 PENS=3"}
 ```
 
-### 5. Discover the AgentCard inside the pod
+### 5. Turn 2 — session continuity
+
+```bash
+kubectl apply -f agenttask-session.yaml
+kubectl wait --for=jsonpath='{.status.phase}'=Succeeded agenttask/a2a-session-task --timeout=300s
+kubectl get agenttask a2a-session-task -o jsonpath='{.status.output}'; echo
+# {"protocol":"a2a","response":"DIFF=2"}
+```
+
+The second prompt ("Using the same prices…") never restates the prices;
+the correct answer proves the executor replayed turn 1 from the transcript
+keyed by the shared `contextId`.
+
+### 6. Discover the AgentCard inside the pod
 
 The A2A endpoint listens on loopback **inside the pod** (it is not exposed
 by the agent Service — the operator only talks to the shim on :8080). The
@@ -187,7 +241,9 @@ print(urllib.request.urlopen(req, timeout=120).read().decode())
 | Manifest | Kind | Name | Role |
 |---|---|---|---|
 | `managedagent.yaml` | ManagedAgent | `a2a-agent` | The agent workload (StatefulSet + Service, a2a image, model config) |
-| `agenttask.yaml` | AgentTask | `a2a-task` | "Reply with exactly the word PONG and nothing else." |
+| `agentsession.yaml` | AgentSession | `a2a-session` | Legacy-track session (Active/Idle semantics) shared by both turns |
+| `agenttask.yaml` | AgentTask | `a2a-task` | Turn 1: notebooks/pens word problem, `sessionRef: a2a-session` |
+| `agenttask-session.yaml` | AgentTask | `a2a-session-task` | Turn 2: "using the same prices… DIFF=?", same session |
 
 ## Troubleshooting
 
@@ -228,11 +284,30 @@ print(urllib.request.urlopen(req, timeout=120).read().decode())
 - **Agent never becomes Ready** — `kubectl describe managedagent a2a-agent`
   and check the Conditions. Image pull errors usually mean
   `example-a2a:dev` was not loaded into kind (step 1).
+- **Turn 2 fails the `DIFF=2` assertion / answers incoherently** — session
+  history was not carried. Confirm both tasks have
+  `sessionRef: a2a-session` and that the pod did not restart between turns
+  (the transcript is in-process only — `kubectl get pod a2a-agent-0` shows
+  RESTARTS). Then check that `run()` still sets `contextId` from the session
+  id and that the executor keys `_histories` by `context.context_id`.
+- **Re-run serves stale outputs (e.g. an old answer after you changed the
+  code)** — two compounding causes, both handled by `run.sh`: (1) the image
+  tag `example-a2a:dev` is reused, so a rebuild does not change the
+  StatefulSet spec and no rollout happens — `run.sh` therefore runs
+  `kubectl rollout restart statefulset/a2a-agent` after applying; (2) the
+  shim's task store is in-memory and keyed by task **name**, and the
+  operator reuses the name as the runtime taskId — a deleted-and-recreated
+  AgentTask hitting the same live pod would get the cached output
+  idempotently. The restart clears that state. If you drive the steps by
+  hand after a rebuild, restart the statefulset yourself.
 
 ## Cleanup
 
+Delete in dependency order — tasks, then session, then the agent:
+
 ```bash
-kubectl delete -f agenttask.yaml --ignore-not-found
+kubectl delete -f agenttask.yaml -f agenttask-session.yaml --ignore-not-found
+kubectl delete -f agentsession.yaml --ignore-not-found
 kubectl delete -f managedagent.yaml --ignore-not-found
 ```
 

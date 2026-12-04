@@ -19,12 +19,27 @@ from llm import chat
 
 A2A_PORT = 9000
 
+# Per-context conversation transcripts. The shim maps the operator's
+# session id to the A2A contextId; the SDK propagates contextId but does
+# NOT replay history for message-only exchanges, so the executor keeps the
+# transcript itself, keyed by context_id. In-process only: a pod restart
+# forgets it (unlike the harness example's PVC-backed history).
+_histories = {}
+_history_lock = threading.Lock()
+
 
 class LLMAgentExecutor(AgentExecutor):
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
         text = context.get_user_input()
-        reply = chat([{"role": "user", "content": text}],
+        with _history_lock:
+            history = _histories.setdefault(context.context_id, [])
+            history.append({"role": "user", "content": text})
+            messages = list(history)
+        reply = chat(messages,
                      system="You are a concise assistant. Answer in one short sentence.")
+        with _history_lock:
+            _histories.setdefault(context.context_id, []).append(
+                {"role": "assistant", "content": reply})
         # Enqueuing a final agent Message is enough: with no task lifecycle
         # events, message/send returns the Message directly (verified against
         # a2a-sdk 0.3.26). A TaskStatusUpdateEvent(completed, final=True) is
@@ -54,11 +69,16 @@ def start_a2a_server():
 
 def run(inp, session):
     prompt = inp.get("prompt") or inp.get("msg") or json.dumps(inp)
+    message = {"role": "user", "parts": [{"kind": "text", "text": prompt}],
+               "messageId": "m-" + uuid.uuid4().hex}
+    # Session continuity: the operator's session id becomes the A2A
+    # contextId, so both turns land in the same executor transcript.
+    if session and session.get("id"):
+        message["contextId"] = session["id"]
     # JSON-RPC message/send to the local A2A endpoint (protocol-level call).
     rpc = {
         "jsonrpc": "2.0", "id": "1", "method": "message/send",
-        "params": {"message": {"role": "user", "parts": [{"kind": "text", "text": prompt}],
-                                  "messageId": "m-" + uuid.uuid4().hex}},
+        "params": {"message": message},
     }
     req = urllib.request.Request(
         f"http://127.0.0.1:{A2A_PORT}/", data=json.dumps(rpc).encode(),

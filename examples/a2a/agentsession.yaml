@@ -1,0 +1,7 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentSession
+metadata:
+  name: a2a-session
+  namespace: default
+spec:
+  agentRef: {name: a2a-agent}

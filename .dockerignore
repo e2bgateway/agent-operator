@@ -10,8 +10,5 @@ examples/legacy-http/builtin-tools/
 examples/harness/*.yaml
 examples/harness/README.md
 examples/harness/run.sh
-examples/a2a/*.yaml
-examples/a2a/README.md
-examples/a2a/run.sh
 hack/
 Documentation/

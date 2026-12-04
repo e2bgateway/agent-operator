@@ -191,6 +191,7 @@
     "prometheusrule",
     "prometheusrules",
     "promop",
+    "pycache",
     "rbac",
     "readyz",
     "reconciler",
