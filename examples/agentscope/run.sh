@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# agentscope example: AgentScope ReActAgent bridged through the runtime
+# contract, real LLM, two turns in one session (turn 2 proves multi-turn
+# memory via the agent's native InMemoryMemory).
+set -euo pipefail
+cd "$(dirname "$0")"
+source ../common/lib.sh
+ensure_cluster
+ensure_llm_secret
+
+build_and_load example-agentscope:dev "$EXAMPLES_ROOT/agentscope/Dockerfile" "$EXAMPLES_ROOT"
+apply_llm_manifest managedagent.yaml
+wait_agent_ready agentscope-agent
+# Same-tag rebuilds never reach the running pod otherwise; restart also
+# clears the shim's name-keyed in-memory task state.
+restart_agent agentscope-agent
+
+# Both turns share agentscope-session: the shim keys one ReActAgent by the
+# session id, and its InMemoryMemory carries turn 1 into turn 2 ("the same
+# prices" is only knowable from history).
+k apply -f agentsession.yaml
+reset_task agentscope-task
+k apply -f agenttask.yaml
+wait_task_succeeded agentscope-task
+echo "Turn 1 response:"; task_output agentscope-task; echo
+
+reset_task agentscope-session-task
+k apply -f agenttask-session.yaml
+wait_task_succeeded agentscope-session-task
+echo "Turn 2 response (same session):"; task_output agentscope-session-task; echo
+
+task_output agentscope-task | grep -q '"response"' || { echo "ERROR: empty response" >&2; exit 1; }
+task_output agentscope-task | grep -q 'NOTEBOOKS=4' || { echo "ERROR: turn 1 missing NOTEBOOKS=4" >&2; exit 1; }
+task_output agentscope-task | grep -q 'PENS=3' || { echo "ERROR: turn 1 missing PENS=3" >&2; exit 1; }
+task_output agentscope-session-task | grep -q 'DIFF=2' || { echo "ERROR: turn 2 missing DIFF=2 (session history lost?)" >&2; exit 1; }
+echo "AGENTSCOPE EXAMPLE OK"

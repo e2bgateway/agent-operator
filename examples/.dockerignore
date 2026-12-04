@@ -7,4 +7,7 @@
 a2a/*.yaml
 a2a/README.md
 a2a/run.sh
+agentscope/*.yaml
+agentscope/README.md
+agentscope/run.sh
 **/__pycache__
