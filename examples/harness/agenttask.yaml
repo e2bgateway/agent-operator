@@ -1,0 +1,12 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentTask
+metadata:
+  name: harness-task
+  namespace: default
+spec:
+  agentRef: {name: harness-agent}
+  # First turn of harness-session: the runtime persists history only for
+  # session tasks, so the second turn can recall this exchange.
+  sessionRef: {name: harness-session}
+  input: {"prompt": "Reply with exactly the word PONG and nothing else."}
+  timeoutSeconds: 180

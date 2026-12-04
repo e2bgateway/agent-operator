@@ -1,0 +1,10 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentTask
+metadata:
+  name: harness-session-task
+  namespace: default
+spec:
+  agentRef: {name: harness-agent}
+  sessionRef: {name: harness-session}
+  input: {"prompt": "What word did you just reply with? Answer in one word."}
+  timeoutSeconds: 180
