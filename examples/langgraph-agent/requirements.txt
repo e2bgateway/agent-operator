@@ -1,0 +1,4 @@
+# Latest stable pair at implementation time, verified mutually compatible
+# (both resolve onto langchain-core 1.x) and tested against the gateway.
+langgraph==1.2.25
+langchain-anthropic==1.8.0
