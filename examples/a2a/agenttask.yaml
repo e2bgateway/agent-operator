@@ -1,0 +1,9 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentTask
+metadata:
+  name: a2a-task
+  namespace: default
+spec:
+  agentRef: {name: a2a-agent}
+  input: {"prompt": "Reply with exactly the word PONG and nothing else."}
+  timeoutSeconds: 180
