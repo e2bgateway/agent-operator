@@ -20,6 +20,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 )
@@ -122,6 +126,68 @@ func TestSessionHistoryGrows(t *testing.T) {
 	// history: user one, assistant reply, user two => 3 messages
 	if out["response"] != "PONG (turns=3,sys=)" {
 		t.Fatalf("response=%v", out["response"])
+	}
+}
+
+func TestConcurrentSameSessionNoLostTurns(t *testing.T) {
+	var mu sync.Mutex
+	var turns []int
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []message `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		turns = append(turns, len(body.Messages))
+		mu.Unlock()
+		time.Sleep(50 * time.Millisecond) // widen the race window between concurrent tasks
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"content": []map[string]string{{"type": "text", "text": "PONG"}},
+			"usage":   map[string]int{"input_tokens": 1, "output_tokens": 1},
+		})
+	}))
+	defer llm.Close()
+	dir := t.TempDir()
+	srv := httptest.NewServer(newServer(llm.URL, "m", "test-key", "", dir))
+	defer srv.Close()
+
+	// Two tasks on the SAME session, both in flight at once (the LLM sleeps).
+	sess := map[string]string{"id": "s1", "dir": dir}
+	submit(t, srv.URL, "c1", `{"prompt":"one"}`, sess)
+	submit(t, srv.URL, "c2", `{"prompt":"two"}`, sess)
+	waitPhase(t, srv.URL, "c1")
+	waitPhase(t, srv.URL, "c2")
+
+	mu.Lock()
+	defer mu.Unlock()
+	slices.Sort(turns)
+	// Serialized turns: first call sees 1 message, second sees 3 (no lost turns).
+	if len(turns) != 2 || turns[0] != 1 || turns[1] != 3 {
+		t.Fatalf("LLM saw history lengths %v, want [1 3]", turns)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "s1", "history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hist []message
+	if err := json.Unmarshal(b, &hist); err != nil {
+		t.Fatal(err)
+	}
+	if len(hist) != 4 {
+		t.Fatalf("history has %d messages, want 4: %+v", len(hist), hist)
+	}
+	for i, wantRole := range []string{"user", "assistant", "user", "assistant"} {
+		if hist[i].Role != wantRole {
+			t.Fatalf("history[%d].Role=%s, want %s", i, hist[i].Role, wantRole)
+		}
+	}
+	prompts := map[string]bool{hist[0].Content: true, hist[2].Content: true}
+	if !prompts["one"] || !prompts["two"] {
+		t.Fatalf("user turns lost or duplicated: %+v", hist)
 	}
 }
 

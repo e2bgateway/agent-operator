@@ -46,13 +46,14 @@ type taskRequest struct {
 type server struct {
 	mu         sync.Mutex
 	tasks      map[string]*taskState
+	sessMu     map[string]*sync.Mutex // per-session lock: serializes history read-modify-write
 	llm        *llmClient
 	system     string
 	sessionDir string
 }
 
 func newServer(endpoint, model, apiKey, system, sessionDir string) http.Handler {
-	s := &server{tasks: map[string]*taskState{}, llm: newLLMClient(endpoint, model, apiKey), system: system, sessionDir: sessionDir}
+	s := &server{tasks: map[string]*taskState{}, sessMu: map[string]*sync.Mutex{}, llm: newLLMClient(endpoint, model, apiKey), system: system, sessionDir: sessionDir}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("POST /tasks", s.submit)
@@ -93,6 +94,14 @@ func (s *server) run(req taskRequest) {
 		prompt = string(req.Input)
 	}
 
+	// Serialize same-session tasks through the LLM call so concurrent turns
+	// cannot overwrite each other's history (dispatch has no per-session gate).
+	if req.Session != nil {
+		l := s.sessionLock(req.Session.ID)
+		l.Lock()
+		defer l.Unlock()
+	}
+
 	history := []message{}
 	histFile := ""
 	if req.Session != nil {
@@ -121,6 +130,17 @@ func (s *server) run(req taskRequest) {
 		Phase: "succeeded", Output: outBytes,
 		Usage: &usage{InputTokens: in, OutputTokens: out},
 	})
+}
+
+func (s *server) sessionLock(id string) *sync.Mutex {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	l, ok := s.sessMu[id]
+	if !ok {
+		l = &sync.Mutex{}
+		s.sessMu[id] = l
+	}
+	return l
 }
 
 func (s *server) finish(id string, st *taskState) {
