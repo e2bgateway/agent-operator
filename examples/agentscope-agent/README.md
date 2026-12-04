@@ -167,7 +167,7 @@ its fairly large dependency tree).
 ### 1. Build and load the image
 
 The build context is the **examples/ directory** (the Dockerfile COPYs both
-`common/shim/` and `agentscope/`):
+`common/shim/` and `agentscope-agent/`):
 
 ```bash
 docker build -t example-agentscope:dev -f Dockerfile ..

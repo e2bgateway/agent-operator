@@ -8,7 +8,7 @@ source ../common/lib.sh
 ensure_cluster
 ensure_llm_secret
 
-build_and_load example-agentscope:dev "$EXAMPLES_ROOT/agentscope/Dockerfile" "$EXAMPLES_ROOT"
+build_and_load example-agentscope:dev "$EXAMPLES_ROOT/agentscope-agent/Dockerfile" "$EXAMPLES_ROOT"
 apply_llm_manifest managedagent.yaml
 wait_agent_ready agentscope-agent
 # Same-tag rebuilds never reach the running pod otherwise; restart also
