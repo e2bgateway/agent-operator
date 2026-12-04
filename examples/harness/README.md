@@ -88,20 +88,24 @@ automatically via the `k` helper in `examples/common/lib.sh`).
 Expected output (abridged):
 
 ```
-LLM response:
-{"model":"<your ANTHROPIC_MODEL>","response":"PONG"}
+Turn 1 response:
+{"model":"<your ANTHROPIC_MODEL>","response":"NOTEBOOKS=4 PENS=3"}
 
-Second turn (with history):
-{"model":"<your ANTHROPIC_MODEL>","response":"PONG"}
+Turn 2 response (same session):
+{"model":"<your ANTHROPIC_MODEL>","response":"DIFF=2"}
 
 HARNESS EXAMPLE OK
 ```
 
-The first turn asks the model to reply with exactly `PONG`; the second turn
-asks "What word did you just reply with?" **in the same session** — the
-model answers `PONG` again because the harness replayed the first turn from
-the persisted history. The script is idempotent — re-running it resets the
-tasks and re-applies the manifests.
+Turn 1 is a small word problem: with `n + p = 7` items and
+`3n + 2p = 18` yuan, the only solution is `n = 4` notebooks and `p = 3` pens
+(`4×3 + 3×2 = 18`). Turn 2 asks "Using the same prices, how much more would
+2 notebooks cost than 2 pens?" **in the same session** — the prices (3 and
+2 yuan) appear only in turn 1, so answering `DIFF=2` (`2×3 − 2×2 = 2`)
+proves the harness replayed the first turn from the persisted history.
+The script is idempotent — re-running it resets the tasks, restarts the
+agent pod (so same-tag image rebuilds are picked up), and re-applies the
+manifests.
 
 ## Manual walkthrough
 
@@ -142,6 +146,19 @@ kubectl get pods -l app.kubernetes.io/name=managed-agent,agent.managed.io/agent=
 # harness-agent-0   1/1     Running   0          30s
 ```
 
+If you rebuilt `example-harness:dev` under the same tag, restart the pod so
+the new image actually reaches it — a same-tag rebuild does not change the
+StatefulSet spec, and the harness's in-memory task state (keyed by task
+name) would otherwise serve stale outputs:
+
+```bash
+kubectl rollout restart statefulset/harness-agent
+kubectl rollout status statefulset/harness-agent --timeout=300s
+```
+
+(`run.sh` does this via the `restart_agent` helper in
+`examples/common/lib.sh`.)
+
 ### 4. First turn (inside the session)
 
 Both turns share `harness-session`: the harness persists history **only for
@@ -152,8 +169,13 @@ turn to recall it.
 kubectl apply -f agentsession.yaml -f agenttask.yaml
 kubectl wait --for=jsonpath='{.status.phase}'=Succeeded agenttask/harness-task --timeout=300s
 kubectl get agenttask harness-task -o jsonpath='{.status.output}'; echo
-# {"model":"<your ANTHROPIC_MODEL>","response":"PONG"}
+# {"model":"<your ANTHROPIC_MODEL>","response":"NOTEBOOKS=4 PENS=3"}
 ```
+
+The prompt gives prices (notebooks 3 yuan, pens 2 yuan), a count (7 items)
+and a total (18 yuan). Solving `n + p = 7` and `3n + 2p = 18` yields
+`NOTEBOOKS=4 PENS=3` — the model must reason, not echo, and `run.sh`
+asserts both numbers.
 
 ### 5. Second turn — session continuity
 
@@ -161,12 +183,13 @@ kubectl get agenttask harness-task -o jsonpath='{.status.output}'; echo
 kubectl apply -f agenttask-session.yaml
 kubectl wait --for=jsonpath='{.status.phase}'=Succeeded agenttask/harness-session-task --timeout=300s
 kubectl get agenttask harness-session-task -o jsonpath='{.status.output}'; echo
-# {"model":"<your ANTHROPIC_MODEL>","response":"PONG"}
+# {"model":"<your ANTHROPIC_MODEL>","response":"DIFF=2"}
 ```
 
-The second prompt ("What word did you just reply with?") contains no hint;
-the correct answer proves the harness read the first turn from
-`history.json` and replayed it to the model.
+The second prompt ("Using the same prices, how much more would 2 notebooks
+cost than 2 pens?") never restates the prices — they are only knowable from
+turn 1. The correct answer `DIFF=2` (`2×3 − 2×2`) proves the harness read
+the first turn from `history.json` and replayed it to the model.
 
 ## CRD map
 
@@ -174,8 +197,8 @@ the correct answer proves the harness read the first turn from
 |---|---|---|---|
 | `managedagent.yaml` | ManagedAgent | `harness-agent` | The agent workload (StatefulSet + Service, harness image, model config) |
 | `agentsession.yaml` | AgentSession | `harness-session` | Legacy-track session (Active/Idle semantics) shared by both turns |
-| `agenttask.yaml` | AgentTask | `harness-task` | Turn 1: "reply with exactly PONG", `sessionRef: harness-session` |
-| `agenttask-session.yaml` | AgentTask | `harness-session-task` | Turn 2: "what word did you just reply with?", same session |
+| `agenttask.yaml` | AgentTask | `harness-task` | Turn 1: notebooks-and-pens word problem (`NOTEBOOKS=4 PENS=3`), `sessionRef: harness-session` |
+| `agenttask-session.yaml` | AgentTask | `harness-session-task` | Turn 2: "using the same prices" price-difference question (`DIFF=2`), same session |
 
 ### How session history persists
 
@@ -185,10 +208,10 @@ one JSON file per session on the agent's PVC (`harness-agent-sessions`):
 
 ```
 /data/sessions/harness-session/history.json
-# [{"role":"user","content":"Reply with exactly the word PONG ..."},
-#  {"role":"assistant","content":"PONG"},
-#  {"role":"user","content":"What word did you just reply with? ..."},
-#  {"role":"assistant","content":"PONG"}]
+# [{"role":"user","content":"Notebooks cost 3 yuan each and pens cost 2 yuan each. ..."},
+#  {"role":"assistant","content":"NOTEBOOKS=4 PENS=3"},
+#  {"role":"user","content":"Using the same prices, how much more would 2 notebooks cost than 2 pens? ..."},
+#  {"role":"assistant","content":"DIFF=2"}]
 ```
 
 Each turn appends the user prompt and the assistant reply, and the whole

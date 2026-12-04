@@ -6,5 +6,5 @@ metadata:
 spec:
   agentRef: {name: harness-agent}
   sessionRef: {name: harness-session}
-  input: {"prompt": "What word did you just reply with? Answer in one word."}
+  input: {"prompt": "Using the same prices, how much more would 2 notebooks cost than 2 pens? Reply with exactly one line in the form: DIFF=<n>"}
   timeoutSeconds: 180

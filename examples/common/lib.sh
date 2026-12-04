@@ -55,6 +55,16 @@ wait_task_succeeded() {
 task_output() { k get agenttask "$1" -n "${2:-default}" -o jsonpath='{.status.output}'; }
 reset_task() { k delete agenttask "$1" -n "${2:-default}" --ignore-not-found; }
 
+restart_agent() { # NAME [NS]
+  # A same-tag image rebuild does not change the StatefulSet spec, so kind's
+  # new image would never reach the running pod — and name-keyed in-memory
+  # task state would serve stale outputs idempotently. Restart the pod so
+  # every run uses the freshly built image and a clean task map.
+  k rollout restart "statefulset/$1" -n "${2:-default}"
+  k rollout status "statefulset/$1" -n "${2:-default}" --timeout=300s
+  wait_agent_ready "$1" "${2:-default}"
+}
+
 event_api_start() {
   # Background kubectl directly, NOT via the k() function: backgrounding a
   # function forks a subshell, and killing that subshell on EXIT orphans the
