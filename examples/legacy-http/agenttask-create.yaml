@@ -1,0 +1,8 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentTask
+metadata: {name: demo-create, namespace: default}
+spec:
+  agentRef: {name: demo}
+  environmentRef: {name: demo-environment}
+  input: {"msg": "create-session says hello"}
+  execution: {mode: create-session}

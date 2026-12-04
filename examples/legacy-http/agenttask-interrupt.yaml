@@ -1,0 +1,8 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentTask
+metadata: {name: demo-interrupt, namespace: default}
+spec:
+  agentRef: {name: demo}
+  sessionRef: {name: demo-event-session}
+  input: {"msg": "stop current run"}
+  execution: {mode: append-to-session, interrupt: true}
