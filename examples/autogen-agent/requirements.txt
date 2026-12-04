@@ -1,0 +1,10 @@
+# Latest matching pair at implementation time, tested against the gateway.
+autogen-agentchat==0.7.5
+autogen-ext[anthropic]==0.7.5
+# autogen-ext's anthropic client imports tiktoken at module load, but the
+# package only declares it under the openai/ollama extras.
+tiktoken==0.14.0
+# autogen-ext 0.7.5 always sends temperature on messages.create; anthropic
+# >= 1.0 removed that parameter (TypeError). 0.125.0 is the last release
+# that still accepts it.
+anthropic==0.125.0

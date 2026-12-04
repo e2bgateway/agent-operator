@@ -10,6 +10,9 @@ a2a-agent/run.sh
 agentscope-agent/*.yaml
 agentscope-agent/README.md
 agentscope-agent/run.sh
+autogen-agent/*.yaml
+autogen-agent/README.md
+autogen-agent/run.sh
 harness-agent/*.yaml
 harness-agent/README.md
 harness-agent/run.sh
