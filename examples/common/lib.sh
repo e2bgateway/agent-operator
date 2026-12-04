@@ -56,12 +56,20 @@ task_output() { k get agenttask "$1" -n "${2:-default}" -o jsonpath='{.status.ou
 reset_task() { k delete agenttask "$1" -n "${2:-default}" --ignore-not-found; }
 
 event_api_start() {
-  k -n agent-system port-forward svc/agent-event-api "$EVENT_API_PORT:8082" >/tmp/pf-event-api.log 2>&1 &
+  # Background kubectl directly, NOT via the k() function: backgrounding a
+  # function forks a subshell, and killing that subshell on EXIT orphans the
+  # kubectl child (leaked port-forward).
+  kubectl --context "$KCTX" -n agent-system port-forward svc/agent-event-api "$EVENT_API_PORT:8082" >/tmp/pf-event-api.log 2>&1 &
   PF_PID=$!
   trap '[ -n "$PF_PID" ] && kill "$PF_PID" 2>/dev/null || true' EXIT
   EVENT_API="http://127.0.0.1:$EVENT_API_PORT"
   local i
   for i in $(seq 1 30); do
+    # If our forward died (e.g. port already bound by a stale process), fail
+    # loudly instead of probing a foreign listener on the same port.
+    if ! kill -0 "$PF_PID" 2>/dev/null; then
+      echo "ERROR: event-api port-forward exited early (port $EVENT_API_PORT in use?)" >&2; exit 1
+    fi
     curl -sf "$EVENT_API/healthz" >/dev/null 2>&1 && return 0
     sleep 1
   done
