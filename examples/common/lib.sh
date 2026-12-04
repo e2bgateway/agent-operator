@@ -7,6 +7,8 @@ CLUSTER="${EXAMPLES_CLUSTER:-agent-examples}"
 KCTX="kind-$CLUSTER"
 EVENT_API_PORT="${EVENT_API_PORT:-18082}"
 PF_PID=""
+PF_PIDS=()
+_PF_TRAP_SET=0
 
 k() { kubectl --context "$KCTX" "$@"; }
 
@@ -65,13 +67,30 @@ restart_agent() { # NAME [NS]
   wait_agent_ready "$1" "${2:-default}"
 }
 
-event_api_start() {
+_pf_cleanup() {
+  local pid
+  for pid in ${PF_PIDS[@]+"${PF_PIDS[@]}"}; do
+    kill "$pid" 2>/dev/null || true
+  done
+}
+
+pf_start() { # SVC NS LOCAL_PORT REMOTE_PORT — sets PF_PID to the new forward
   # Background kubectl directly, NOT via the k() function: backgrounding a
   # function forks a subshell, and killing that subshell on EXIT orphans the
   # kubectl child (leaked port-forward).
-  kubectl --context "$KCTX" -n agent-system port-forward svc/agent-event-api "$EVENT_API_PORT:8082" >/tmp/pf-event-api.log 2>&1 &
+  kubectl --context "$KCTX" -n "$2" port-forward "svc/$1" "$3:$4" >"/tmp/pf-$1.log" 2>&1 &
   PF_PID=$!
-  trap '[ -n "$PF_PID" ] && kill "$PF_PID" 2>/dev/null || true' EXIT
+  PF_PIDS+=("$PF_PID")
+  # Single EXIT trap owner for every forward: install once, kill all PIDs on
+  # both success and failure paths. run.sh scripts must not set their own trap.
+  if [ "$_PF_TRAP_SET" -eq 0 ]; then
+    trap _pf_cleanup EXIT
+    _PF_TRAP_SET=1
+  fi
+}
+
+event_api_start() {
+  pf_start agent-event-api agent-system "$EVENT_API_PORT" 8082
   EVENT_API="http://127.0.0.1:$EVENT_API_PORT"
   local i
   for i in $(seq 1 30); do

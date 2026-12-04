@@ -10,4 +10,9 @@ a2a-agent/run.sh
 agentscope-agent/*.yaml
 agentscope-agent/README.md
 agentscope-agent/run.sh
+harness-agent/*.yaml
+harness-agent/README.md
+harness-agent/run.sh
+# NOTE: harness-agent/gateway/gateway.py must stay in the context — the
+# gateway Dockerfile COPYs it.
 **/__pycache__

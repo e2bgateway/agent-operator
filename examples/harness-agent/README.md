@@ -94,6 +94,12 @@ Turn 1 response:
 Turn 2 response (same session):
 {"model":"<your ANTHROPIC_MODEL>","response":"DIFF=2"}
 
+Gateway turn 1 response:
+{"model":"<your ANTHROPIC_MODEL>","response":"NOTEBOOKS=4 PENS=3"}
+
+Gateway turn 2 response (same session):
+{"model":"<your ANTHROPIC_MODEL>","response":"DIFF=2"}
+
 HARNESS EXAMPLE OK
 ```
 
@@ -191,6 +197,65 @@ cost than 2 pens?") never restates the prices — they are only knowable from
 turn 1. The correct answer `DIFF=2` (`2×3 − 2×2`) proves the harness read
 the first turn from `history.json` and replayed it to the model.
 
+## Direct query via the agent gateway
+
+Once the session is deployed, queries can also go through a stable
+in-cluster HTTP entry point — the **agent gateway** — instead of AgentTask
+dispatch:
+
+```
+curl → svc/agent-gateway (Deployment, gateway/gateway.py)
+        |
+        |  POST http://harness-agent.default.svc:8080/tasks  (fresh uuid taskId)
+        |  GET  /tasks/{taskId} every 500ms until succeeded/failed
+        v
+harness agent Pod → LLM gateway (ANTHROPIC_BASE_URL)
+```
+
+The gateway is a small Python stdlib server (`gateway/gateway.py`, no
+external dependencies). It resolves
+`POST /v1/agents/{agent}/sessions/{session}/query` to the ManagedAgent's
+Service DNS name — the operator renders one Service per agent named exactly
+after the agent (`pkg/agent/service.go`), so `harness-agent` is reachable at
+`harness-agent.default.svc:8080`. It submits a runtime-contract task with
+`session: {id: <session>, dir: /data/sessions}`, polls up to 170s (under the
+operator's 180s task timeout), and returns the runtime output JSON with
+HTTP 200 — or `{"error": ...}` with 502 on failure/timeout.
+
+`run.sh` stage 3 builds and loads `example-harness-gateway:dev`, applies
+`gateway-deployment.yaml` (Deployment + Service `agent-gateway`), and
+port-forwards it to `127.0.0.1:18090`. The two gateway queries reuse
+**`harness-session`** — the same session as the AgentTask turns above — so
+they read and append the same PVC-backed history, and the runtime's
+per-session lock serializes both paths (no lost turns). With the
+port-forward up:
+
+```bash
+curl -sS -X POST http://127.0.0.1:18090/v1/agents/harness-agent/sessions/harness-session/query \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"Notebooks cost 3 yuan each and pens cost 2 yuan each. I bought 7 items in total and paid exactly 18 yuan. How many notebooks and how many pens did I buy? Think it through, then reply with exactly one line in the form: NOTEBOOKS=<n> PENS=<n>"}'
+# {"model":"<your ANTHROPIC_MODEL>","response":"NOTEBOOKS=4 PENS=3"}
+
+curl -sS -X POST http://127.0.0.1:18090/v1/agents/harness-agent/sessions/harness-session/query \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"Using the same prices, how much more would 2 notebooks cost than 2 pens? Reply with exactly one line in the form: DIFF=<n>"}'
+# {"model":"<your ANTHROPIC_MODEL>","response":"DIFF=2"}
+```
+
+**Contrast with the AgentTask path:** the gateway answers synchronously over
+plain HTTP, while an AgentTask is an asynchronous CR reconciled by the
+operator. Direct queries **bypass governance** — no quota admission, policy
+checks, or egress control — and get none of the operator's reliability
+machinery (retry/backoff, timeout enforcement, callbacks) or audit trail
+(K8s objects visible to GitOps); the gateway only has its own logs. A
+`desiredState: Paused` session still answers direct queries. See the
+[selection guide](../README.md#choosing-agenttask-vs-agent-gateway) for when
+to use which path.
+
+> **Honesty note:** this gateway is **example-level user-space code, NOT a
+> platform feature**. A native session query API and harness event
+> consumption are Phase 3 (see `docs/unimplemented-features.md`).
+
 ## CRD map
 
 | Manifest | Kind | Name | Role |
@@ -270,6 +335,7 @@ Delete in dependency order — tasks, then session, then the agent:
 ```bash
 kubectl delete -f agenttask.yaml -f agenttask-session.yaml --ignore-not-found
 kubectl delete -f agentsession.yaml --ignore-not-found
+kubectl delete -f gateway-deployment.yaml --ignore-not-found
 kubectl delete -f managedagent.yaml --ignore-not-found
 ```
 

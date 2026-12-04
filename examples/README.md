@@ -1,0 +1,129 @@
+# Examples — one per agent integration type
+
+Runnable examples for the agent integration types described in
+[docs/managed-agents-spec.md](../docs/managed-agents-spec.md). Each example
+directory has its own `README.md`, a one-shot `run.sh` that deploys against
+a local kind cluster running this repo's operator + event API, and the
+manifests it applies. Every `run.sh` was executed end-to-end locally before
+landing.
+
+## Index
+
+| Type | Directory | Native support today |
+|---|---|---|
+| 1 — platform harness | [harness-agent](harness-agent/README.md) | Bridged: repo-provided generic harness image; native `spec.harness` is Phase 3 |
+| 2 — A2A protocol | [a2a-agent](a2a-agent/README.md) | Bridged through the runtime contract; native `AgentRuntime` is Phase 2.5 |
+| 3 — AgentScope | [agentscope-agent](agentscope-agent/README.md) | Bridged through the runtime contract; native `AgentRuntime` is Phase 2.5 |
+| 4a — LangGraph | `langgraph-agent` — coming in this branch | Yes, via image (legacy-http contract) |
+| 4b — AutoGen | `autogen-agent` — coming in this branch | Yes, via image (legacy-http contract) |
+| 4c — CrewAI | `crewai-agent` — coming in this branch | Yes, via image (legacy-http contract) |
+| 5 — legacy-http | [legacy-http-agent](legacy-http-agent/README.md) | Yes — the implemented native path (five-endpoint runtime contract) |
+| 6 — custom adapter | `custom-adapter-agent` — coming in this branch | Bridged via an adapter in front of an internal service; Phase 2.5 |
+
+Only the linked directories exist at this commit; the remaining rows land
+later in this branch and the index is finalized then. "Bridged" means the
+example implements the same five-endpoint runtime contract as every agent
+image today, while the native platform integration for that type is still
+a future phase — each example README says so explicitly.
+
+## Prerequisites
+
+- docker, kind, helm, kubectl installed locally.
+- The shared examples cluster, up once per machine:
+
+  ```bash
+  examples/common/cluster-up.sh
+  ```
+
+- **LLM credentials in your shell** for the real-LLM examples (harness,
+  a2a, agentscope, and the framework examples to come):
+
+  ```bash
+  source ~/.zshrc   # sets ANTHROPIC_BASE_URL, ANTHROPIC_AUTH_TOKEN, ANTHROPIC_MODEL
+  ```
+
+  `legacy-http-agent` is a deterministic mock and needs no credentials.
+
+> **Security note:** `run.sh` creates the Kubernetes Secret
+> `llm-credentials` from your shell environment (env → API server only).
+> Keys are **never written to this repo** — do not paste API keys into
+> manifests or commit rendered manifests with real values.
+
+Recommended order: start with [legacy-http-agent](legacy-http-agent/README.md)
+(the baseline contract, no LLM needed), then
+[harness-agent](harness-agent/README.md) (zero user code, real LLM,
+multi-turn memory), then the SDK examples.
+
+## Choosing AgentTask vs Agent Gateway
+
+There are two ways to send work to a deployed agent:
+
+- **AgentTask** — declare an `AgentTask` CR; the operator admits, dispatches,
+  and reconciles it asynchronously. This is the native, governed path.
+- **Agent gateway** — a stable in-cluster HTTP entry point that forwards
+  synchronous queries straight to the agent pod's runtime contract,
+  bypassing operator dispatch. Today this is **example-level user-space
+  code** (see [harness-agent's gateway](harness-agent/README.md#direct-query-via-the-agent-gateway)),
+  not a platform feature; a native session query API is Phase 3.
+
+| Dimension | AgentTask | Agent gateway (example) |
+|---|---|---|
+| Interaction model | Async CR: `kubectl apply`, operator reconciles | Sync HTTP request/response |
+| Latency | Dispatch + poll loop; fine for offline work | Direct pod call; lowest overhead, fits interactive use |
+| Governance | Quota admission, AgentPolicy, egress control apply | Bypassed — a `Paused` session still answers direct queries |
+| Reliability | Operator retry/backoff, 180s timeout, callbacks/finalizers | DIY — the example gateway only has its own 170s poll deadline |
+| Auditability | K8s objects (`kubectl get agenttasks`), GitOps-visible | Gateway/pod logs only |
+| Session capabilities | Execution modes (`append-to-session`, `create-session`, `interrupt`), event-mode sessions | Same per-session history via the runtime contract; no lifecycle control |
+| Platform status | Native, implemented | Example code; native query API is Phase 3 |
+
+Decision guidance:
+
+- **Batch / offline / CI / cron / governed multi-tenant work → AgentTask.**
+  You want admission, retries, timeouts, and an audit trail.
+- **Interactive chat / online serving / debugging → gateway.** You want a
+  synchronous answer with minimal overhead and control the callers yourself.
+- **Production combo:** use a gateway as the interactive front door, and
+  turn governed/background work into AgentTasks. Do not expose the
+  example gateway as-is: it has no authentication, authorization, or rate
+  limiting.
+
+Scenario → example:
+
+| Scenario | Start here |
+|---|---|
+| Learn the runtime contract; CI smoke test without LLM keys | [legacy-http-agent](legacy-http-agent/README.md) |
+| Zero-code real-LLM agent with multi-turn memory | [harness-agent](harness-agent/README.md) |
+| Try the synchronous gateway path | [harness-agent — gateway section](harness-agent/README.md#direct-query-via-the-agent-gateway) |
+| A2A protocol interoperability | [a2a-agent](a2a-agent/README.md) |
+| AgentScope SDK | [agentscope-agent](agentscope-agent/README.md) |
+| LangGraph / AutoGen / CrewAI / custom adapter | Coming in this branch |
+
+## Same session, both paths at once — mutual exclusion?
+
+Can an AgentTask and a gateway query hit the **same session** concurrently?
+Verified in this branch:
+
+- **Single replica (the examples' default): SAFE.** The runtime's
+  per-session lock serializes history read → LLM call → write for **both**
+  paths (harness: `sessMu` + a concurrency test; a2a: per-context lock;
+  agentscope: per-session `asyncio.Lock`). Concurrent submissions queue;
+  no lost turns.
+- **Multi replica: DIVERGES.** The locks are in-process and history is
+  per-pod (StatefulSet PVC / in-memory). Operator dispatch uses **soft**
+  session affinity only, and the gateway's Service DNS load-balances, so
+  two concurrent turns can land on different pods and fork the history.
+  Production needs externalized session state or sticky session routing —
+  out of scope for the examples.
+- **Governance boundary:** `desiredState: Paused`, interrupt, and quota
+  admission constrain **only the AgentTask path**. Gateway direct queries
+  bypass them — a paused session still answers direct queries.
+
+## Cleanup
+
+Each example README has a cleanup section deleting its own objects. The
+`llm-credentials` Secret is shared by all LLM examples — delete it only
+when you are done with all of them. To tear down the whole cluster:
+
+```bash
+kind delete cluster --name agent-examples
+```
