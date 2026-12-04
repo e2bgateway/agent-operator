@@ -1,0 +1,11 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: ManagedAgent
+metadata: {name: adapter-agent, namespace: default}
+spec:
+  image: example-adapter:dev
+  replicas: 1
+  model:
+    endpoint: http://internal-agent.default.svc:9000
+    name: internal-model
+  systemPrompt: "Adapter agent: forwards to the internal service."
+  storage: {sessionSize: 1Gi}

@@ -16,6 +16,9 @@ autogen-agent/run.sh
 crewai-agent/*.yaml
 crewai-agent/README.md
 crewai-agent/run.sh
+custom-adapter-agent/*.yaml
+custom-adapter-agent/README.md
+custom-adapter-agent/run.sh
 harness-agent/*.yaml
 harness-agent/README.md
 harness-agent/run.sh
