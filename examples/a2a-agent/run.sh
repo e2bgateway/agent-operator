@@ -7,7 +7,7 @@ source ../common/lib.sh
 ensure_cluster
 ensure_llm_secret
 
-build_and_load example-a2a:dev "$EXAMPLES_ROOT/a2a/Dockerfile" "$EXAMPLES_ROOT"
+build_and_load example-a2a:dev "$EXAMPLES_ROOT/a2a-agent/Dockerfile" "$EXAMPLES_ROOT"
 apply_llm_manifest managedagent.yaml
 wait_agent_ready a2a-agent
 # A same-tag rebuild does not change the StatefulSet spec, so kind's new

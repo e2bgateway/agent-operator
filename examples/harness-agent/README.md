@@ -9,7 +9,7 @@
 > `apiKeySecretRef`) — and the harness calls a real LLM for you.
 
 This is integration type 1 of the six agent integration types. Unlike the
-[legacy-http example](../legacy-http/README.md) (a mock runtime that echoes
+[legacy-http example](../legacy-http-agent/README.md) (a mock runtime that echoes
 input, no LLM), this one performs a **real LLM round-trip** against an
 Anthropic-compatible gateway and demonstrates **multi-turn session history**.
 
@@ -22,7 +22,7 @@ ManagedAgent (systemPrompt + model + apiKeySecretRef)
 operator renders StatefulSet + config.yaml + env AGENT_MODEL_*
         |
         v
-harness image (examples/harness/runtime)
+harness image (examples/harness-agent/runtime)
         |
         |  POST {endpoint}/v1/messages   (Authorization: Bearer <key>)
         v
@@ -43,7 +43,7 @@ Concretely, the operator:
 The harness implements the same five-endpoint runtime contract as every
 agent image (`POST /tasks`, `GET /tasks/{id}`, `DELETE /tasks/{id}`,
 `GET /tasks`, `GET /healthz` — see the
-[contract reference](../legacy-http/README.md#contract-reference)). On each
+[contract reference](../legacy-http-agent/README.md#contract-reference)). On each
 task it sends the system prompt plus the conversation to
 `{AGENT_MODEL_ENDPOINT}/v1/messages`, keeps only `type: "text"` content
 blocks (the gateway may return a `thinking` block first), and reports

@@ -14,7 +14,7 @@
 
 This is integration type 2 of the six agent integration types: an agent
 built on an **existing agent framework/protocol SDK**. Like the
-[harness example](../harness/README.md) it performs a **real LLM round-trip**
+[harness example](../harness-agent/README.md) it performs a **real LLM round-trip**
 against an Anthropic-compatible gateway and demonstrates **multi-turn
 session memory** — but the model call happens inside an a2a-sdk
 `AgentExecutor`, reached through the A2A protocol rather than directly.
@@ -54,7 +54,7 @@ Concretely, `agent.py`:
 - serves the five-endpoint runtime contract on **:8080** via
   `ContractServer(run)` (`POST /tasks`, `GET /tasks/{id}`, `DELETE /tasks/{id}`,
   `GET /tasks`, `GET /healthz` — see the
-  [contract reference](../legacy-http/README.md#contract-reference));
+  [contract reference](../legacy-http-agent/README.md#contract-reference));
 - on each task, `run()` sends a JSON-RPC `message/send` request to the local
   A2A endpoint — setting the A2A **`contextId` from the operator's session
   id** when the task carries a session — and extracts the text from the
@@ -156,7 +156,7 @@ server dependencies).
 ### 1. Build and load the image
 
 The build context is the **examples/ directory** (the Dockerfile COPYs both
-`common/shim/` and `a2a/`):
+`common/shim/` and `a2a-agent/`):
 
 ```bash
 docker build -t example-a2a:dev -f Dockerfile ..
@@ -270,7 +270,7 @@ print(urllib.request.urlopen(req, timeout=120).read().decode())
   logs and try the raw `message/send` exec command above to isolate shim
   vs. protocol problems.
 - **Task Failed with an LLM HTTP error (401/404)** — same gateway issues as
-  the [harness example](../harness/README.md#troubleshooting): 401 means the
+  the [harness example](../harness-agent/README.md#troubleshooting): 401 means the
   Secret holds a stale token (re-run `run.sh` to refresh it); 404 means
   `spec.model.endpoint` is not the gateway **base** URL (the client appends
   `/v1/messages`).

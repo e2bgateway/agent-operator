@@ -3,10 +3,10 @@
 # context root, so the repo-root .dockerignore does NOT apply to these
 # builds. Each Dockerfile COPYs explicit source paths; these entries keep
 # manifests, docs, and scripts out of the build context.
-# NOTE: a2a/requirements.txt must stay in the context — the Dockerfile COPYs it.
-a2a/*.yaml
-a2a/README.md
-a2a/run.sh
+# NOTE: a2a-agent/requirements.txt must stay in the context — the Dockerfile COPYs it.
+a2a-agent/*.yaml
+a2a-agent/README.md
+a2a-agent/run.sh
 agentscope-agent/*.yaml
 agentscope-agent/README.md
 agentscope-agent/run.sh

@@ -5,10 +5,10 @@ dist/
 cover.out
 docs/
 test/
-examples/legacy-http/*.yaml
-examples/legacy-http/builtin-tools/
-examples/harness/*.yaml
-examples/harness/README.md
-examples/harness/run.sh
+examples/legacy-http-agent/*.yaml
+examples/legacy-http-agent/builtin-tools/
+examples/harness-agent/*.yaml
+examples/harness-agent/README.md
+examples/harness-agent/run.sh
 hack/
 Documentation/

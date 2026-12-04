@@ -37,9 +37,9 @@ PF_PID=$!
 export TOOLSERVER_URL=http://127.0.0.1:18090
 sleep 2
 
-kubectl apply -f examples/legacy-http/agenttool.yaml
-kubectl apply -f examples/legacy-http/managedagent.yaml
-kubectl apply -f examples/legacy-http/builtin-tools/
+kubectl apply -f examples/legacy-http-agent/agenttool.yaml
+kubectl apply -f examples/legacy-http-agent/managedagent.yaml
+kubectl apply -f examples/legacy-http-agent/builtin-tools/
 
 # Sandboxed-task tests need the agent-sandbox CRDs + controller.
 # Policy/quota examples stay unapplied: tests create their own so the demo
