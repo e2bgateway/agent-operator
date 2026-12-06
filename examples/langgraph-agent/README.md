@@ -150,6 +150,12 @@ Turn 1 response:
 Turn 2 response (same session):
 {"framework":"langgraph","response":"DIFF=2"}
 
+Gateway turn 1 response:
+{"framework":"langgraph","response":"NOTEBOOKS=4 PENS=3"}
+
+Gateway turn 2 response (same session):
+{"framework":"langgraph","response":"DIFF=2"}
+
 LANGGRAPH EXAMPLE OK
 ```
 
@@ -237,6 +243,25 @@ kubectl exec langgraph-agent-0 -- \
 Note the checkpoint state lives in the **serving process**, so a separate
 `python -c` process cannot see it; to watch the history, add a log line in
 `call_model` (e.g. `print(len(state["messages"]))`) and rebuild.
+
+## Via the agent gateway
+
+`run.sh` finishes by sending the same two turns through the shared **agent
+gateway** (`examples/common/gateway`, deployed by `ensure_gateway` in
+`examples/common/lib.sh`) — a synchronous HTTP front door that bypasses
+AgentTask dispatch. The queries reuse `langgraph-session`, so they read
+and append the same `MemorySaver` checkpoint as the AgentTask turns above.
+With the port-forward up (`127.0.0.1:18090`):
+
+```bash
+curl -sS -X POST http://127.0.0.1:18090/v1/agents/langgraph-agent/sessions/langgraph-session/query \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"Using the same prices, how much more would 2 notebooks cost than 2 pens? Reply with exactly one line in the form: DIFF=<n>"}'
+# {"framework":"langgraph","response":"DIFF=2"}
+```
+
+See the [selection guide](../README.md#choosing-agenttask-vs-agent-gateway)
+for when to use which path.
 
 ## CRD map
 

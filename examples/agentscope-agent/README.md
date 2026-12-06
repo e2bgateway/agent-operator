@@ -147,6 +147,12 @@ Turn 1 response:
 Turn 2 response (same session):
 {"framework":"agentscope","response":"DIFF=2"}
 
+Gateway turn 1 response:
+{"framework":"agentscope","response":"NOTEBOOKS=4 PENS=3"}
+
+Gateway turn 2 response (same session):
+{"framework":"agentscope","response":"DIFF=2"}
+
 AGENTSCOPE EXAMPLE OK
 ```
 
@@ -229,6 +235,25 @@ kubectl logs agentscope-agent-0 | tail -20
 kubectl exec agentscope-agent-0 -- \
   python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8080/tasks').read().decode())"
 ```
+
+## Via the agent gateway
+
+`run.sh` finishes by sending the same two turns through the shared **agent
+gateway** (`examples/common/gateway`, deployed by `ensure_gateway` in
+`examples/common/lib.sh`) — a synchronous HTTP front door that bypasses
+AgentTask dispatch. The queries reuse `agentscope-session`, so they read
+and append the same per-session `InMemoryMemory` as the AgentTask turns
+above. With the port-forward up (`127.0.0.1:18090`):
+
+```bash
+curl -sS -X POST http://127.0.0.1:18090/v1/agents/agentscope-agent/sessions/agentscope-session/query \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"Using the same prices, how much more would 2 notebooks cost than 2 pens? Reply with exactly one line in the form: DIFF=<n>"}'
+# {"framework":"agentscope","response":"DIFF=2"}
+```
+
+See the [selection guide](../README.md#choosing-agenttask-vs-agent-gateway)
+for when to use which path.
 
 ## CRD map
 

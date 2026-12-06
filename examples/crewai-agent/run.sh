@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # crewai example: CrewAI one-agent crew bridged through the runtime
 # contract, real LLM, two turns in one session (turn 2 proves multi-turn
-# memory via per-session history replayed into the Task description).
+# memory via per-session history replayed into the Task description), then
+# two direct queries through the shared agent gateway (same session).
 set -euo pipefail
 cd "$(dirname "$0")"
 source ../common/lib.sh
@@ -33,4 +34,20 @@ task_output crewai-task | grep -q '"response"' || { echo "ERROR: empty response"
 task_output crewai-task | grep -q 'NOTEBOOKS=4' || { echo "ERROR: turn 1 missing NOTEBOOKS=4" >&2; exit 1; }
 task_output crewai-task | grep -q 'PENS=3' || { echo "ERROR: turn 1 missing PENS=3" >&2; exit 1; }
 task_output crewai-session-task | grep -q 'DIFF=2' || { echo "ERROR: turn 2 missing DIFF=2 (session history lost?)" >&2; exit 1; }
+# Direct queries via the shared agent gateway (examples/common/gateway),
+# reusing crewai-session: the gateway path shares the same per-session
+# history as the AgentTask turns above. CrewAI kickoff is the slowest of
+# the examples; the gateway's 170s poll deadline covers it (verified by
+# this run). No own EXIT trap — lib.sh's pf_start owns it.
+ensure_gateway
+GW_QUERY="$GATEWAY_URL/v1/agents/crewai-agent/sessions/crewai-session/query"
+gw1=$(curl -sS --max-time 190 -X POST "$GW_QUERY" -H 'Content-Type: application/json' \
+  -d '{"prompt":"Notebooks cost 3 yuan each and pens cost 2 yuan each. I bought 7 items in total and paid exactly 18 yuan. How many notebooks and how many pens did I buy? Think it through, then reply with exactly one line in the form: NOTEBOOKS=<n> PENS=<n>"}')
+echo "Gateway turn 1 response:"; echo "$gw1"; echo
+gw2=$(curl -sS --max-time 190 -X POST "$GW_QUERY" -H 'Content-Type: application/json' \
+  -d '{"prompt":"Using the same prices, how much more would 2 notebooks cost than 2 pens? Reply with exactly one line in the form: DIFF=<n>"}')
+echo "Gateway turn 2 response (same session):"; echo "$gw2"; echo
+echo "$gw1" | grep -q 'NOTEBOOKS=4' || { echo "ERROR: gateway turn 1 missing NOTEBOOKS=4" >&2; exit 1; }
+echo "$gw1" | grep -q 'PENS=3' || { echo "ERROR: gateway turn 1 missing PENS=3" >&2; exit 1; }
+echo "$gw2" | grep -q 'DIFF=2' || { echo "ERROR: gateway turn 2 missing DIFF=2 (session history lost?)" >&2; exit 1; }
 echo "CREWAI EXAMPLE OK"

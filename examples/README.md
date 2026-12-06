@@ -14,17 +14,19 @@ landing.
 | 1 — platform harness | [harness-agent](harness-agent/README.md) | Bridged: repo-provided generic harness image; native `spec.harness` is Phase 3 |
 | 2 — A2A protocol | [a2a-agent](a2a-agent/README.md) | Bridged through the runtime contract; native `AgentRuntime` is Phase 2.5 |
 | 3 — AgentScope | [agentscope-agent](agentscope-agent/README.md) | Bridged through the runtime contract; native `AgentRuntime` is Phase 2.5 |
-| 4a — LangGraph | `langgraph-agent` — coming in this branch | Yes, via image (legacy-http contract) |
-| 4b — AutoGen | `autogen-agent` — coming in this branch | Yes, via image (legacy-http contract) |
-| 4c — CrewAI | `crewai-agent` — coming in this branch | Yes, via image (legacy-http contract) |
+| 4a — LangGraph | [langgraph-agent](langgraph-agent/README.md) | Yes, via image (legacy-http contract) |
+| 4b — AutoGen | [autogen-agent](autogen-agent/README.md) | Yes, via image (legacy-http contract) |
+| 4c — CrewAI | [crewai-agent](crewai-agent/README.md) | Yes, via image (legacy-http contract) |
 | 5 — legacy-http | [legacy-http-agent](legacy-http-agent/README.md) | Yes — the implemented native path (five-endpoint runtime contract) |
-| 6 — custom adapter | `custom-adapter-agent` — coming in this branch | Bridged via an adapter in front of an internal service; Phase 2.5 |
+| 6 — custom adapter | [custom-adapter-agent](custom-adapter-agent/README.md) | Bridged via an adapter in front of an internal service; Phase 2.5 |
 
-Only the linked directories exist at this commit; the remaining rows land
-later in this branch and the index is finalized then. "Bridged" means the
-example implements the same five-endpoint runtime contract as every agent
-image today, while the native platform integration for that type is still
-a future phase — each example README says so explicitly.
+All eight directories exist at this commit, and **every example supports
+both request paths**: AgentTask dispatch and a direct query through the
+shared [agent gateway](common/gateway/) (each `run.sh` exercises both).
+"Bridged" means the example implements the same five-endpoint runtime
+contract as every agent image today, while the native platform integration
+for that type is still a future phase — each example README says so
+explicitly.
 
 ## Prerequisites
 
@@ -36,13 +38,14 @@ a future phase — each example README says so explicitly.
   ```
 
 - **LLM credentials in your shell** for the real-LLM examples (harness,
-  a2a, agentscope, and the framework examples to come):
+  a2a, agentscope, langgraph, autogen, crewai):
 
   ```bash
   source ~/.zshrc   # sets ANTHROPIC_BASE_URL, ANTHROPIC_AUTH_TOKEN, ANTHROPIC_MODEL
   ```
 
-  `legacy-http-agent` is a deterministic mock and needs no credentials.
+  `legacy-http-agent` (deterministic mock) and `custom-adapter-agent`
+  (deterministic adapter) need no credentials.
 
 > **Security note:** `run.sh` creates the Kubernetes Secret
 > `llm-credentials` from your shell environment (env → API server only).
@@ -63,7 +66,9 @@ There are two ways to send work to a deployed agent:
 - **Agent gateway** — a stable in-cluster HTTP entry point that forwards
   synchronous queries straight to the agent pod's runtime contract,
   bypassing operator dispatch. Today this is **example-level user-space
-  code** (see [harness-agent's gateway](harness-agent/README.md#direct-query-via-the-agent-gateway)),
+  code** shared by all examples ([common/gateway](common/gateway/),
+  deployed by `ensure_gateway` in `common/lib.sh`; see
+  [harness-agent's gateway section](harness-agent/README.md#direct-query-via-the-agent-gateway)),
   not a platform feature; a native session query API is Phase 3.
 
 | Dimension | AgentTask | Agent gateway (example) |
@@ -93,10 +98,13 @@ Scenario → example:
 |---|---|
 | Learn the runtime contract; CI smoke test without LLM keys | [legacy-http-agent](legacy-http-agent/README.md) |
 | Zero-code real-LLM agent with multi-turn memory | [harness-agent](harness-agent/README.md) |
-| Try the synchronous gateway path | [harness-agent — gateway section](harness-agent/README.md#direct-query-via-the-agent-gateway) |
+| Try the synchronous gateway path | Any example — start with [harness-agent's gateway section](harness-agent/README.md#direct-query-via-the-agent-gateway) |
 | A2A protocol interoperability | [a2a-agent](a2a-agent/README.md) |
 | AgentScope SDK | [agentscope-agent](agentscope-agent/README.md) |
-| LangGraph / AutoGen / CrewAI / custom adapter | Coming in this branch |
+| LangGraph SDK | [langgraph-agent](langgraph-agent/README.md) |
+| AutoGen SDK | [autogen-agent](autogen-agent/README.md) |
+| CrewAI SDK | [crewai-agent](crewai-agent/README.md) |
+| Bridge a pre-existing internal service | [custom-adapter-agent](custom-adapter-agent/README.md) |
 
 ## Same session, both paths at once — mutual exclusion?
 
@@ -121,8 +129,10 @@ Verified in this branch:
 ## Cleanup
 
 Each example README has a cleanup section deleting its own objects. The
-`llm-credentials` Secret is shared by all LLM examples — delete it only
-when you are done with all of them. To tear down the whole cluster:
+`llm-credentials` Secret is shared by all LLM examples, and the
+`agent-gateway` Deployment/Service (`common/gateway/gateway-deployment.yaml`)
+is shared by all examples — delete either only when you are done with all
+of them. To tear down the whole cluster:
 
 ```bash
 kind delete cluster --name agent-examples

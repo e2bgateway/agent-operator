@@ -1,7 +1,8 @@
 # Example-level agent gateway: a stable in-cluster HTTP entry point that
 # forwards synchronous queries to ManagedAgent pods, bypassing AgentTask
-# dispatch. NOT a platform feature — see README.md ("Direct query via the
-# agent gateway") and examples/README.md for the trade-offs.
+# dispatch. Shared by every example (ensure_gateway in common/lib.sh).
+# NOT a platform feature — see examples/README.md ("Choosing AgentTask vs
+# Agent Gateway") for the trade-offs.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -21,7 +22,7 @@ spec:
     spec:
       containers:
         - name: gateway
-          image: example-harness-gateway:dev
+          image: example-agent-gateway:dev
           imagePullPolicy: IfNotPresent
           ports:
             - name: http

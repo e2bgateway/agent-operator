@@ -204,7 +204,7 @@ in-cluster HTTP entry point — the **agent gateway** — instead of AgentTask
 dispatch:
 
 ```
-curl → svc/agent-gateway (Deployment, gateway/gateway.py)
+curl → svc/agent-gateway (Deployment, ../common/gateway/gateway.py)
         |
         |  POST http://harness-agent.default.svc:8080/tasks  (fresh uuid taskId)
         |  GET  /tasks/{taskId} every 500ms until succeeded/failed
@@ -212,8 +212,9 @@ curl → svc/agent-gateway (Deployment, gateway/gateway.py)
 harness agent Pod → LLM gateway (ANTHROPIC_BASE_URL)
 ```
 
-The gateway is a small Python stdlib server (`gateway/gateway.py`, no
-external dependencies). It resolves
+The gateway is a small Python stdlib server
+(`../common/gateway/gateway.py`, no external dependencies), shared by
+**every** example. It resolves
 `POST /v1/agents/{agent}/sessions/{session}/query` to the ManagedAgent's
 Service DNS name — the operator renders one Service per agent named exactly
 after the agent (`pkg/agent/service.go`), so `harness-agent` is reachable at
@@ -222,9 +223,11 @@ after the agent (`pkg/agent/service.go`), so `harness-agent` is reachable at
 operator's 180s task timeout), and returns the runtime output JSON with
 HTTP 200 — or `{"error": ...}` with 502 on failure/timeout.
 
-`run.sh` stage 3 builds and loads `example-harness-gateway:dev`, applies
-`gateway-deployment.yaml` (Deployment + Service `agent-gateway`), and
-port-forwards it to `127.0.0.1:18090`. The two gateway queries reuse
+`run.sh` stage 3 calls `ensure_gateway` (`examples/common/lib.sh`), which
+builds and loads `example-agent-gateway:dev`, applies
+`../common/gateway/gateway-deployment.yaml` (Deployment + Service
+`agent-gateway`), and port-forwards it to `127.0.0.1:18090`. The two
+gateway queries reuse
 **`harness-session`** — the same session as the AgentTask turns above — so
 they read and append the same PVC-backed history, and the runtime's
 per-session lock serializes both paths (no lost turns). With the
@@ -335,8 +338,15 @@ Delete in dependency order — tasks, then session, then the agent:
 ```bash
 kubectl delete -f agenttask.yaml -f agenttask-session.yaml --ignore-not-found
 kubectl delete -f agentsession.yaml --ignore-not-found
-kubectl delete -f gateway-deployment.yaml --ignore-not-found
 kubectl delete -f managedagent.yaml --ignore-not-found
+```
+
+The `agent-gateway` Deployment/Service is **shared by all examples**
+(`../common/gateway/gateway-deployment.yaml`) — delete it only when you are
+done with all of them:
+
+```bash
+kubectl delete -f ../common/gateway/gateway-deployment.yaml --ignore-not-found
 ```
 
 The `llm-credentials` Secret is shared with the other LLM examples — delete

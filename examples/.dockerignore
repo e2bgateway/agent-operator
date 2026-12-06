@@ -13,6 +13,12 @@ agentscope-agent/run.sh
 autogen-agent/*.yaml
 autogen-agent/README.md
 autogen-agent/run.sh
+common/*.sh
+common/gateway/*.yaml
+common/gateway/Dockerfile
+# NOTE: common/gateway/gateway.py must stay in the context — the gateway
+# Dockerfile COPYs it; common/shim/*.py must also stay — the agent
+# Dockerfiles COPY the shim sources.
 crewai-agent/*.yaml
 crewai-agent/README.md
 crewai-agent/run.sh
@@ -22,8 +28,6 @@ custom-adapter-agent/run.sh
 harness-agent/*.yaml
 harness-agent/README.md
 harness-agent/run.sh
-# NOTE: harness-agent/gateway/gateway.py must stay in the context — the
-# gateway Dockerfile COPYs it.
 langgraph-agent/*.yaml
 langgraph-agent/README.md
 langgraph-agent/run.sh

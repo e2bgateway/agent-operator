@@ -136,6 +136,12 @@ Turn 1 response:
 Turn 2 response (same session):
 {"protocol":"a2a","response":"DIFF=2"}
 
+Gateway turn 1 response:
+{"protocol":"a2a","response":"NOTEBOOKS=4 PENS=3"}
+
+Gateway turn 2 response (same session):
+{"protocol":"a2a","response":"DIFF=2"}
+
 A2A EXAMPLE OK
 ```
 
@@ -235,6 +241,25 @@ req = urllib.request.Request('http://127.0.0.1:9000/',
 print(urllib.request.urlopen(req, timeout=120).read().decode())
 "
 ```
+
+## Via the agent gateway
+
+`run.sh` finishes by sending the same two turns through the shared **agent
+gateway** (`examples/common/gateway`, deployed by `ensure_gateway` in
+`examples/common/lib.sh`) — a synchronous HTTP front door that bypasses
+AgentTask dispatch. The queries reuse `a2a-session`, so they read and
+append the same per-context transcript as the AgentTask turns above. With
+the port-forward up (`127.0.0.1:18090`):
+
+```bash
+curl -sS -X POST http://127.0.0.1:18090/v1/agents/a2a-agent/sessions/a2a-session/query \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"Using the same prices, how much more would 2 notebooks cost than 2 pens? Reply with exactly one line in the form: DIFF=<n>"}'
+# {"protocol":"a2a","response":"DIFF=2"}
+```
+
+See the [selection guide](../README.md#choosing-agenttask-vs-agent-gateway)
+for when to use which path.
 
 ## CRD map
 

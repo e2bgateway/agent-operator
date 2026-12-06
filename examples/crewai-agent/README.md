@@ -157,6 +157,12 @@ Turn 1 response:
 Turn 2 response (same session):
 {"framework":"crewai","response":"DIFF=2"}
 
+Gateway turn 1 response:
+{"framework":"crewai","response":"NOTEBOOKS=4 PENS=3"}
+
+Gateway turn 2 response (same session):
+{"framework":"crewai","response":"DIFF=2"}
+
 CREWAI EXAMPLE OK
 ```
 
@@ -246,6 +252,26 @@ kubectl exec crewai-agent-0 -- \
 Note the transcripts live in the **serving process**, so a separate
 `python -c` process cannot see them; to watch the history, add a log line
 in `run()` (e.g. `print(len(history))`) and rebuild.
+
+## Via the agent gateway
+
+`run.sh` finishes by sending the same two turns through the shared **agent
+gateway** (`examples/common/gateway`, deployed by `ensure_gateway` in
+`examples/common/lib.sh`) — a synchronous HTTP front door that bypasses
+AgentTask dispatch. The queries reuse `crewai-session`, so they read and
+append the same per-session transcript as the AgentTask turns above. A
+crew kickoff fits inside the gateway's 170s poll deadline. With the
+port-forward up (`127.0.0.1:18090`):
+
+```bash
+curl -sS -X POST http://127.0.0.1:18090/v1/agents/crewai-agent/sessions/crewai-session/query \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"Using the same prices, how much more would 2 notebooks cost than 2 pens? Reply with exactly one line in the form: DIFF=<n>"}'
+# {"framework":"crewai","response":"DIFF=2"}
+```
+
+See the [selection guide](../README.md#choosing-agenttask-vs-agent-gateway)
+for when to use which path.
 
 ## CRD map
 

@@ -107,9 +107,11 @@ CUSTOM-ADAPTER EXAMPLE OK
 The script builds and loads both images, deploys the internal service and
 the adapter agent, submits `adapter-task`, and asserts the output contains
 `internal: hello internal system` — a deterministic round-trip check, not a
-fuzzy LLM-output match. It is idempotent: re-running resets the task,
-restarts both workloads (so same-tag image rebuilds reach the pods), and
-re-applies the manifests.
+fuzzy LLM-output match. It then queries the shared agent gateway and
+asserts `internal: hello via gateway` (see
+[Via the agent gateway](#via-the-agent-gateway)). It is idempotent:
+re-running resets the task, restarts both workloads (so same-tag image
+rebuilds reach the pods), and re-applies the manifests.
 
 ## Manual walkthrough
 
@@ -197,6 +199,26 @@ curl -s -X POST http://127.0.0.1:18080/tasks \
 curl -s http://127.0.0.1:18080/tasks/manual-1
 # {"phase":"succeeded","output":{"response":"internal: hand shake","via":"custom-adapter"}}
 ```
+
+## Via the agent gateway
+
+`run.sh` finishes with one query through the shared **agent gateway**
+(`examples/common/gateway`, deployed by `ensure_gateway` in
+`examples/common/lib.sh`), bypassing AgentTask dispatch. The adapter is
+stateless, so `adapter-gw-session` need not exist as an AgentSession CR —
+the example gateway does not validate session existence; it forwards the
+session id to the runtime contract. With the port-forward up
+(`127.0.0.1:18090`):
+
+```bash
+curl -sS -X POST http://127.0.0.1:18090/v1/agents/adapter-agent/sessions/adapter-gw-session/query \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"hello via gateway"}'
+# {"response":"internal: hello via gateway","via":"custom-adapter"}
+```
+
+See the [selection guide](../README.md#choosing-agenttask-vs-agent-gateway)
+for when to use which path.
 
 ## CRD map
 

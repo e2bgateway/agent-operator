@@ -79,7 +79,9 @@ LEGACY-HTTP EXAMPLE OK
 ```
 
 The script is idempotent — re-running it resets the tasks and re-applies the
-manifests. It walks through the seven stages below.
+manifests. It walks through the seven stages below, then finishes with a
+direct query through the shared agent gateway (stage 8, see
+[Via the agent gateway](#via-the-agent-gateway)).
 
 ## Manual walkthrough
 
@@ -200,6 +202,24 @@ kubectl get agentsession demo-create-sess -o jsonpath='{.status.phase}'; echo
 session carries the label `agent.managed.io/task=demo-create` and outlives
 the task (no ownerReference). `create-session` tasks must use
 `environmentRef`, not `sessionRef` (enforced by CEL validation).
+
+## Via the agent gateway
+
+Stage 8 of `run.sh` applies `agentsession.yaml` (`demo-session`) and sends
+one query through the shared **agent gateway** (`examples/common/gateway`,
+deployed by `ensure_gateway` in `examples/common/lib.sh`), bypassing
+AgentTask dispatch. The mock runtime echoes the input back under an `echo`
+key. With the port-forward up (`127.0.0.1:18090`):
+
+```bash
+curl -sS -X POST http://127.0.0.1:18090/v1/agents/demo/sessions/demo-session/query \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"hello via gateway"}'
+# {"echo":{"prompt":"hello via gateway"}}
+```
+
+See the [selection guide](../README.md#choosing-agenttask-vs-agent-gateway)
+for when to use which path.
 
 ## CRD map
 

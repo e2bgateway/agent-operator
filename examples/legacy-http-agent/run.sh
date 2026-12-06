@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# legacy-http example: one-shot task, event-mode session lifecycle, and the
-# three session execution modes. No LLM credentials needed (mock runtime).
+# legacy-http example: one-shot task, event-mode session lifecycle, the
+# three session execution modes, and a direct query through the shared
+# agent gateway. No LLM credentials needed (mock runtime).
 # No EXIT trap here on purpose: lib.sh's event_api_start owns the EXIT trap
 # that cleans up the event-api port-forward.
 set -euo pipefail
@@ -56,5 +57,15 @@ reset_task demo-create
 k apply -f agenttask-create.yaml
 wait_task_succeeded demo-create
 k get agentsession demo-create-sess -o jsonpath='{.status.phase}'; echo
+
+echo "== 8. direct query via the agent gateway =="
+# demo-session is a plain (non-event-mode) session; the mock runtime echoes
+# the input back under an "echo" key. No own EXIT trap — lib.sh owns it.
+k apply -f agentsession.yaml
+ensure_gateway
+GW_OUT="$(curl -sS --max-time 190 -X POST "$GATEWAY_URL/v1/agents/demo/sessions/demo-session/query" \
+  -H 'Content-Type: application/json' -d '{"prompt":"hello via gateway"}')"
+echo "$GW_OUT"
+grep -q 'echo' <<<"$GW_OUT" || { echo "ERROR: gateway response missing echo" >&2; exit 1; }
 
 echo "LEGACY-HTTP EXAMPLE OK"
