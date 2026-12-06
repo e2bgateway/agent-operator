@@ -79,11 +79,11 @@ func createReadySandboxAgent(t *testing.T, name, templateName string) {
 		var sts appsv1.StatefulSet
 		return k8sClient.Get(ctx, nn, &sts) == nil
 	})
-	var sts appsv1.StatefulSet
-	require.NoError(t, k8sClient.Get(ctx, nn, &sts))
-	sts.Status.Replicas = 1
-	sts.Status.ReadyReplicas = 1
-	require.NoError(t, k8sClient.Status().Update(ctx, &sts))
+	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"}}
+	pokeStatus(t, sts, func(s *appsv1.StatefulSet) {
+		s.Status.Replicas = 1
+		s.Status.ReadyReplicas = 1
+	})
 	eventually(t, 15*time.Second, func() bool {
 		var got agentv1alpha1.ManagedAgent
 		return k8sClient.Get(ctx, nn, &got) == nil && got.Status.Phase == agentv1alpha1.PhaseReady
@@ -95,11 +95,13 @@ func markSandboxReady(t *testing.T, name string) {
 	t.Helper()
 	sb := &unstructured.Unstructured{}
 	sb.SetGroupVersionKind(SandboxGVK)
-	require.NoError(t, k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, sb))
-	require.NoError(t, unstructured.SetNestedStringSlice(sb.Object, []string{"10.9.8.7"}, "status", "podIPs"))
-	conds := []any{map[string]any{"type": "Ready", "status": "True", "reason": "DependenciesReady", "message": "sandbox ready", "lastTransitionTime": metav1.Now().UTC().Format(time.RFC3339)}}
-	require.NoError(t, unstructured.SetNestedSlice(sb.Object, conds, "status", "conditions"))
-	require.NoError(t, k8sClient.Status().Update(ctx, sb))
+	sb.SetName(name)
+	sb.SetNamespace("default")
+	pokeStatus(t, sb, func(o *unstructured.Unstructured) {
+		require.NoError(t, unstructured.SetNestedStringSlice(o.Object, []string{"10.9.8.7"}, "status", "podIPs"))
+		conds := []any{map[string]any{"type": "Ready", "status": "True", "reason": "DependenciesReady", "message": "sandbox ready", "lastTransitionTime": metav1.Now().UTC().Format(time.RFC3339)}}
+		require.NoError(t, unstructured.SetNestedSlice(o.Object, conds, "status", "conditions"))
+	})
 }
 
 func TestEnsureSandboxLifecycle(t *testing.T) {
@@ -131,10 +133,7 @@ func TestEnsureSandboxLifecycle(t *testing.T) {
 	require.Equal(t, "AgentTask", owners[0].Kind)
 	// simulate sandbox controller: set podIPs + Ready condition (message is
 	// required by the CRD's metav1.Condition validation)
-	require.NoError(t, unstructured.SetNestedStringSlice(sb.Object, []string{"10.9.8.7"}, "status", "podIPs"))
-	conds := []any{map[string]any{"type": "Ready", "status": "True", "reason": "DependenciesReady", "message": "sandbox ready", "lastTransitionTime": metav1.Now().UTC().Format(time.RFC3339)}}
-	require.NoError(t, unstructured.SetNestedSlice(sb.Object, conds, "status", "conditions"))
-	require.NoError(t, k8sClient.Status().Update(ctx, sb))
+	markSandboxReady(t, "sbx-task-sbx")
 
 	endpoint, ready, err = EnsureSandbox(ctx, k8sClient, mgrRef.GetRESTMapper(), task, a)
 	require.NoError(t, err)

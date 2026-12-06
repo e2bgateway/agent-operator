@@ -194,3 +194,19 @@ func eventually(t *testing.T, timeout time.Duration, cond func() bool) {
 	}
 	t.Fatal("condition not met within timeout")
 }
+
+// pokeStatus applies mutate to the live version of obj and writes its status,
+// re-Getting and retrying on conflict. Reconcilers on the shared manager write
+// status concurrently (including stale reconcilers left behind by earlier
+// tests), so a one-shot Get+Update can lose the resourceVersion race and fail
+// the test spuriously. Use this for every test-initiated status poke.
+func pokeStatus[T client.Object](t *testing.T, obj T, mutate func(T)) {
+	t.Helper()
+	eventually(t, 15*time.Second, func() bool {
+		if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+			return false
+		}
+		mutate(obj)
+		return k8sClient.Status().Update(ctx, obj) == nil
+	})
+}
