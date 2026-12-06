@@ -1,12 +1,12 @@
 apiVersion: agent.managed.io/v1alpha1
 kind: AgentEnvironment
 metadata:
-  name: coding-environment
+  name: demo-environment
 spec:
   mode: self-hosted
   sandbox:
     templateRef:
-      name: coding-sandbox
+      name: mock-sandbox
   network:
     # allowedDomains is recorded but NOT enforced yet: domain-level egress
     # filtering lands with the egress gateway in a later phase.

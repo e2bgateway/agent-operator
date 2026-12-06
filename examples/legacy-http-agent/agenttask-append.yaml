@@ -1,0 +1,8 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentTask
+metadata: {name: demo-append, namespace: default}
+spec:
+  agentRef: {name: demo}
+  sessionRef: {name: demo-event-session}
+  input: {"msg": "append-to-session says hello"}
+  execution: {mode: append-to-session}

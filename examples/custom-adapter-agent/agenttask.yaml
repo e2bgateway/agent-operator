@@ -1,0 +1,9 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentTask
+metadata:
+  name: adapter-task
+  namespace: default
+spec:
+  agentRef: {name: adapter-agent}
+  input: {"prompt": "hello internal system"}
+  timeoutSeconds: 60

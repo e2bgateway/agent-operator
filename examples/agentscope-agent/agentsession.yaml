@@ -1,0 +1,7 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentSession
+metadata:
+  name: agentscope-session
+  namespace: default
+spec:
+  agentRef: {name: agentscope-agent}

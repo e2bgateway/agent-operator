@@ -1,0 +1,10 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentTask
+metadata:
+  name: agentscope-session-task
+  namespace: default
+spec:
+  agentRef: {name: agentscope-agent}
+  sessionRef: {name: agentscope-session}
+  input: {"prompt": "Using the same prices, how much more would 2 notebooks cost than 2 pens? Reply with exactly one line in the form: DIFF=<n>"}
+  timeoutSeconds: 180

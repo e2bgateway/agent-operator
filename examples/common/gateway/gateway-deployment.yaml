@@ -1,0 +1,61 @@
+# Example-level agent gateway: a stable in-cluster HTTP entry point that
+# forwards synchronous queries to ManagedAgent pods, bypassing AgentTask
+# dispatch. Shared by every example (ensure_gateway in common/lib.sh).
+# NOT a platform feature — see examples/README.md ("Choosing AgentTask vs
+# Agent Gateway") for the trade-offs.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-gateway
+  namespace: default
+  labels:
+    app: agent-gateway
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: agent-gateway
+  template:
+    metadata:
+      labels:
+        app: agent-gateway
+    spec:
+      containers:
+        - name: gateway
+          image: example-agent-gateway:dev
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 128Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: agent-gateway
+  namespace: default
+  labels:
+    app: agent-gateway
+spec:
+  selector:
+    app: agent-gateway
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

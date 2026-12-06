@@ -30,3 +30,7 @@ docs/superpowers/
 __pycache__
 .env/
 tmp/
+
+# example credential guards (keys must never be committed)
+*.secret.yaml
+examples/**/.env

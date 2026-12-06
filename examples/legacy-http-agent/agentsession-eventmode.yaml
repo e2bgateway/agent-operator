@@ -1,12 +1,12 @@
 apiVersion: agent.managed.io/v1alpha1
 kind: AgentSession
 metadata:
-  name: coding-session-001
+  name: demo-event-session
 spec:
   agentRef:
-    name: coding-agent
+    name: demo
   environmentRef:
-    name: coding-environment
+    name: demo-environment
   input:
     initialMessage: "Inspect the repository and propose a migration plan."
   execution:

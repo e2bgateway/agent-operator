@@ -1,0 +1,13 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentTask
+metadata:
+  name: langgraph-task
+  namespace: default
+spec:
+  agentRef: {name: langgraph-agent}
+  # Turn 1 of langgraph-session: the shim runs the graph with
+  # thread_id = this session id, so the MemorySaver checkpointer carries
+  # the history into turn 2.
+  sessionRef: {name: langgraph-session}
+  input: {"prompt": "Notebooks cost 3 yuan each and pens cost 2 yuan each. I bought 7 items in total and paid exactly 18 yuan. How many notebooks and how many pens did I buy? Think it through, then reply with exactly one line in the form: NOTEBOOKS=<n> PENS=<n>"}
+  timeoutSeconds: 180

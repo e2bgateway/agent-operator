@@ -1,0 +1,10 @@
+# Latest 1.x at implementation time (2.x restructures the API again).
+agentscope==1.0.21
+# agentscope declares mcp>=1.13, but mcp 2.x removed streamablehttp_client,
+# which agentscope 1.0.21 imports at package load time.
+mcp==1.30.0
+# Undeclared dependency: agentscope.evaluate imports tqdm at package load.
+tqdm==4.70.1
+# agentscope imports sqlalchemy.ext.asyncio at package load; sqlalchemy 2.1
+# made greenlet optional, so it must be requested explicitly.
+greenlet==3.5.6

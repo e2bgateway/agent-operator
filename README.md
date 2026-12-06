@@ -76,19 +76,20 @@ Or deploy the kustomize sources / single-file bundle:
 kubectl apply -k config/default   # or: kubectl apply -f bundle.yaml
 ```
 
-Declare a tool, an agent, and run a task (manifests from `example/`):
+Declare a tool, an agent, and run a task (manifests from `examples/legacy-http-agent/`):
 
 ```bash
-kubectl apply -f example/agenttool.yaml      # AgentTool "echo" (http)
-kubectl apply -f example/managedagent.yaml   # ManagedAgent "demo" (mock-runtime:dev)
-kubectl apply -f example/agenttask.yaml      # AgentTask "demo-task" -> agent "demo"
+kubectl apply -f examples/legacy-http-agent/agenttool.yaml      # AgentTool "echo" (http)
+kubectl apply -f examples/legacy-http-agent/managedagent.yaml   # ManagedAgent "demo" (mock-runtime:dev)
+kubectl apply -f examples/legacy-http-agent/agenttask.yaml      # AgentTask "demo-task" -> agent "demo"
 kubectl get agenttask demo-task -w
 ```
 
-`example/managedagent.yaml` uses the reference runtime image
+`examples/legacy-http-agent/managedagent.yaml` uses the reference runtime image
 (`make docker-build` builds it); replace `spec.image` with your own.
 More examples: event-mode sessions, environments, policies, quotas,
-sandbox templates and the builtin tool catalog under `example/`.
+sandbox templates and the builtin tool catalog under `examples/legacy-http-agent/`.
+See [examples/README.md](examples/README.md) for the per-type example index.
 
 For the full kind-based e2e suite (10 tests) see [test/e2e](test/e2e) and
 [TESTING.md](TESTING.md):

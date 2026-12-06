@@ -1,0 +1,15 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: ManagedAgent
+metadata:
+  name: agentscope-agent
+  namespace: default
+spec:
+  image: example-agentscope:dev
+  replicas: 1
+  model:
+    endpoint: __MODEL_ENDPOINT__
+    name: __MODEL_NAME__
+    apiKeySecretRef: {name: llm-credentials, key: apiKey}
+  systemPrompt: "You are a concise assistant. Answer in one short sentence."
+  storage:
+    sessionSize: 1Gi

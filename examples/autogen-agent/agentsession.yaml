@@ -1,0 +1,7 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentSession
+metadata:
+  name: autogen-session
+  namespace: default
+spec:
+  agentRef: {name: autogen-agent}

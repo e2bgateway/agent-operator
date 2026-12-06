@@ -1,0 +1,14 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentTask
+metadata:
+  name: crewai-task
+  namespace: default
+spec:
+  agentRef: {name: crewai-agent}
+  # Turn 1 of crewai-session: the shim keys a transcript by this session id
+  # and replays it into turn 2's Task description.
+  sessionRef: {name: crewai-session}
+  input: {"prompt": "Notebooks cost 3 yuan each and pens cost 2 yuan each. I bought 7 items in total and paid exactly 18 yuan. How many notebooks and how many pens did I buy? Think it through, then reply with exactly one line in the form: NOTEBOOKS=<n> PENS=<n>"}
+  # Crew kickoff is slower than a bare model call (agent scaffolding plus
+  # the framework's own prompt assembly).
+  timeoutSeconds: 300

@@ -1,0 +1,12 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentTask
+metadata:
+  name: a2a-task
+  namespace: default
+spec:
+  agentRef: {name: a2a-agent}
+  # Turn 1 of a2a-session: the executor keys its transcript by the A2A
+  # contextId (set from this session id), so turn 2 recalls the prices.
+  sessionRef: {name: a2a-session}
+  input: {"prompt": "Notebooks cost 3 yuan each and pens cost 2 yuan each. I bought 7 items in total and paid exactly 18 yuan. How many notebooks and how many pens did I buy? Think it through, then reply with exactly one line in the form: NOTEBOOKS=<n> PENS=<n>"}
+  timeoutSeconds: 180

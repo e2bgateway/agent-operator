@@ -1,0 +1,8 @@
+# Latest 0.x release at implementation time, tested against the gateway.
+# The 0.x line bundles litellm (pinned by crewai itself), which speaks the
+# anthropic provider used here. crewai 1.x restructured into crewai-core +
+# provider extras and no longer bundles litellm; this example demonstrates
+# the litellm path, so it stays on 0.x. Heavy dep tree (chromadb, litellm,
+# opentelemetry, pdfplumber) — the first build takes several minutes.
+# Not built in CI.
+crewai==0.203.2

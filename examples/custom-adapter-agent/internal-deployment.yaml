@@ -1,0 +1,21 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: internal-agent, namespace: default}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: internal-agent}}
+  template:
+    metadata: {labels: {app: internal-agent}}
+    spec:
+      containers:
+        - name: internal
+          image: example-internal-agent:dev
+          imagePullPolicy: IfNotPresent
+          ports: [{containerPort: 9000}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: internal-agent, namespace: default}
+spec:
+  selector: {app: internal-agent}
+  ports: [{port: 9000, targetPort: 9000}]

@@ -1,0 +1,10 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentTask
+metadata:
+  name: harness-session-task
+  namespace: default
+spec:
+  agentRef: {name: harness-agent}
+  sessionRef: {name: harness-session}
+  input: {"prompt": "Using the same prices, how much more would 2 notebooks cost than 2 pens? Reply with exactly one line in the form: DIFF=<n>"}
+  timeoutSeconds: 180

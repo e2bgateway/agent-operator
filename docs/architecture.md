@@ -76,7 +76,6 @@ cmd/
                    event-api renderer + HTTPStore wiring
   tool-server/     builtin tool server (REST + MCP Streamable-HTTP)
   event-api/       event store data-plane HTTP server (events/SSE/checkpoints)
-  mock-runtime/    reference runtime implementing the contract (e2e/dev)
   apidoc-gen/      renders CRD schemas → Documentation/api-reference.md
 pkg/
   apis/            SEPARATE MODULE: agent.managed.io/v1alpha1 types,
@@ -119,8 +118,13 @@ hack/              e2e.sh, kind-smoke.sh, install-agent-sandbox.sh,
 scripts/           standalone tools module (go.mod/go.sum + build-tag
                    tools.go), generate-bundle.sh
 test/              e2e suite + framework (kind-based; legacy + event-mode)
-example/           manifests: agent, tools, builtin catalog, policy, quota,
-                   sandboxtemplate, environment, event-mode session
+examples/          eight *-agent dirs, one per integration type (index:
+                   examples/README.md); common/ holds shared kind helpers,
+                   the python contract shim and the example agent gateway;
+                   legacy-http-agent/ holds the HTTP-contract manifests
+                   (agent, tools, builtin catalog, policy, quota,
+                   sandboxtemplate, environment, event-mode session) plus
+                   runtime/, the mock-runtime reference server (e2e/dev)
 ```
 
 ### Module graph
@@ -442,9 +446,10 @@ sessions at `/data/sessions`):
 
 `pkg/runtime/client.go` is the operator-side client (10s HTTP timeout in
 production); `pkg/mockruntime` is the contract-faithful reference
-implementation used by envtest and e2e (idempotent submit, session directory
-continuity, tool-call forwarding). This is the only runtime path implemented
-today; `runtimeRef`/harness selection is reserved
+implementation behind the `mock-runtime:dev` image used by e2e and the
+examples (idempotent submit, session directory continuity, tool-call
+forwarding). This is the only runtime path implemented today;
+`runtimeRef`/harness selection is reserved
 ([managed-agents-spec.md §runtime selection](managed-agents-spec.md)).
 
 ## 6. Tool server

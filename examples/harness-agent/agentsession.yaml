@@ -1,0 +1,7 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentSession
+metadata:
+  name: harness-session
+  namespace: default
+spec:
+  agentRef: {name: harness-agent}
