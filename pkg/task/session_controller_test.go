@@ -73,11 +73,11 @@ func TestSessionIdleTimeout(t *testing.T) {
 		var got agentv1alpha1.AgentSession
 		return k8sClient.Get(ctx, nn, &got) == nil && got.Status.Phase == agentv1alpha1.SessionPhaseActive
 	})
-	var got agentv1alpha1.AgentSession
-	require.NoError(t, k8sClient.Get(ctx, nn, &got))
-	past := metav1.NewTime(time.Now().Add(-10 * time.Second))
-	got.Status.LastActiveTime = &past
-	require.NoError(t, k8sClient.Status().Update(ctx, &got))
+	got := &agentv1alpha1.AgentSession{ObjectMeta: metav1.ObjectMeta{Name: "sess2", Namespace: "default"}}
+	pokeStatus(t, got, func(s *agentv1alpha1.AgentSession) {
+		past := metav1.NewTime(time.Now().Add(-10 * time.Second))
+		s.Status.LastActiveTime = &past
+	})
 	eventually(t, 15*time.Second, func() bool {
 		var cur agentv1alpha1.AgentSession
 		return k8sClient.Get(ctx, nn, &cur) == nil && cur.Status.Phase == agentv1alpha1.SessionPhaseIdle

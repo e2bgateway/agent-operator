@@ -135,11 +135,11 @@ func createReadyAgent(t *testing.T, name string) {
 		var sts appsv1.StatefulSet
 		return k8sClient.Get(ctx, nn, &sts) == nil
 	})
-	var sts appsv1.StatefulSet
-	require.NoError(t, k8sClient.Get(ctx, nn, &sts))
-	sts.Status.Replicas = 1
-	sts.Status.ReadyReplicas = 1
-	require.NoError(t, k8sClient.Status().Update(ctx, &sts))
+	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"}}
+	pokeStatus(t, sts, func(s *appsv1.StatefulSet) {
+		s.Status.Replicas = 1
+		s.Status.ReadyReplicas = 1
+	})
 	eventually(t, 15*time.Second, func() bool {
 		var got agentv1alpha1.ManagedAgent
 		return k8sClient.Get(ctx, nn, &got) == nil && got.Status.Phase == agentv1alpha1.PhaseReady
@@ -159,15 +159,16 @@ func createReadyPod(t *testing.T, name, agentName string) *corev1.Pod {
 		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "agent", Image: "mock-runtime:dev"}}},
 	}
 	require.NoError(t, k8sClient.Create(ctx, pod))
-	pod.Status = corev1.PodStatus{
-		Phase: corev1.PodRunning,
-		PodIP: "10.0.0.99",
-		Conditions: []corev1.PodCondition{{
-			Type:   corev1.PodReady,
-			Status: corev1.ConditionTrue,
-		}},
-	}
-	require.NoError(t, k8sClient.Status().Update(ctx, pod))
+	pokeStatus(t, pod, func(p *corev1.Pod) {
+		p.Status = corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			PodIP: "10.0.0.99",
+			Conditions: []corev1.PodCondition{{
+				Type:   corev1.PodReady,
+				Status: corev1.ConditionTrue,
+			}},
+		}
+	})
 	return pod
 }
 
@@ -396,10 +397,8 @@ func TestSessionBindingRecoveredInPoll(t *testing.T) {
 		var got agentv1alpha1.AgentSession
 		return k8sClient.Get(ctx, nn, &got) == nil && got.Status.BoundPod == "tg-0"
 	})
-	var sess agentv1alpha1.AgentSession
-	require.NoError(t, k8sClient.Get(ctx, nn, &sess))
-	sess.Status.BoundPod = ""
-	require.NoError(t, k8sClient.Status().Update(ctx, &sess))
+	sess := &agentv1alpha1.AgentSession{ObjectMeta: metav1.ObjectMeta{Name: "sess-recover", Namespace: "default"}}
+	pokeStatus(t, sess, func(s *agentv1alpha1.AgentSession) { s.Status.BoundPod = "" })
 	eventually(t, 30*time.Second, func() bool {
 		var got agentv1alpha1.AgentSession
 		return k8sClient.Get(ctx, nn, &got) == nil && got.Status.BoundPod == "tg-0"
@@ -410,6 +409,19 @@ func TestSessionBindingRecoveredInPoll(t *testing.T) {
 // timeout window instead of timing out again on the first poll.
 func TestTimeoutRetryGetsFreshWindow(t *testing.T) {
 	skipWithoutEnvtest(t)
+	nn := types.NamespacedName{Name: "task-fresh", Namespace: "default"}
+	// Self-clean so repeated runs (-count=N) in the shared envtest do not
+	// collide on the fixed names. Wait for the task's cleanup finalizer to
+	// drain before the next run re-creates it; agent/pod have no finalizers.
+	t.Cleanup(func() {
+		_ = k8sClient.Delete(ctx, &agentv1alpha1.AgentTask{ObjectMeta: metav1.ObjectMeta{Name: "task-fresh", Namespace: "default"}})
+		eventually(t, 15*time.Second, func() bool {
+			var cur agentv1alpha1.AgentTask
+			return apierrors.IsNotFound(k8sClient.Get(ctx, nn, &cur))
+		})
+		_ = k8sClient.Delete(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "tf-0", Namespace: "default"}})
+		_ = k8sClient.Delete(ctx, &agentv1alpha1.ManagedAgent{ObjectMeta: metav1.ObjectMeta{Name: "tf", Namespace: "default"}})
+	})
 	f := newFakeRuntime(t)
 	d := &Dispatcher{Runtime: pkgruntime.NewClient(2 * time.Second), URLFor: func(*corev1.Pod) string { return f.server.URL }}
 	require.NoError(t, (&AgentTaskReconciler{Client: k8sClient, Scheme: scheme.Scheme, RESTMapper: mgrRef.GetRESTMapper(), Dispatcher: d}).SetupWithManager(mgrRef))
@@ -417,26 +429,47 @@ func TestTimeoutRetryGetsFreshWindow(t *testing.T) {
 	createReadyPod(t, "tf-0", "tf")
 	task := newTask("task-fresh", "tf")
 	one32 := int32(1)
-	one64 := int64(1)
+	three := int64(3)
 	zero := int64(0)
-	task.Spec.TimeoutSeconds = &one64
+	// metav1.Time serializes at second precision, so the timeout is measured
+	// from a truncated StartTime: with a 1s window, a dispatch landing just
+	// below a second boundary leaves only milliseconds of real time before a
+	// watch-driven poll (triggered by the dispatch's own status write) times
+	// attempt 1 out. The test's 100ms observation cadence then misses the
+	// attempt-1 Running state and latches onto attempt 2 as "first", comparing
+	// its StartTime against itself (the CI flake). A 3s window guarantees more
+	// than 2s of real attempt-1 time even in the worst truncation case.
+	task.Spec.TimeoutSeconds = &three
 	task.Spec.Retry = agentv1alpha1.RetryPolicy{MaxRetries: &one32, BackoffSeconds: &zero}
 	require.NoError(t, k8sClient.Create(ctx, task))
 
-	nn := types.NamespacedName{Name: "task-fresh", Namespace: "default"}
-	eventually(t, 20*time.Second, func() bool { return taskPhase(t, "task-fresh") == agentv1alpha1.TaskPhaseRunning })
-	var first agentv1alpha1.AgentTask
-	require.NoError(t, k8sClient.Get(ctx, nn, &first))
-	require.NotNil(t, first.Status.StartTime)
-	start1 := first.Status.StartTime.Time
-
-	// attempt 1 times out (1s window, 5s poll) -> retry -> Running with attempts=2
+	// Pin the first observation to attempt 1 and capture the baseline from the
+	// same read, so a delayed Get can never observe a later attempt as "first".
+	var start1 time.Time
 	eventually(t, 20*time.Second, func() bool {
 		var cur agentv1alpha1.AgentTask
 		if err := k8sClient.Get(ctx, nn, &cur); err != nil {
 			return false
 		}
-		return cur.Status.Phase == agentv1alpha1.TaskPhaseRunning && cur.Status.Attempts == 2
+		if cur.Status.Phase == agentv1alpha1.TaskPhaseRunning && cur.Status.Attempts == 1 && cur.Status.StartTime != nil {
+			start1 = cur.Status.StartTime.Time
+			return true
+		}
+		return false
+	})
+
+	// attempt 1 times out (3s window, 5s poll) -> retry -> Running with
+	// attempts=2 and a reset StartTime. The reset check lives inside the
+	// eventually: stale reconcilers on the shared manager race status writes,
+	// and conflict -> workqueue backoff can legitimately delay the retry's
+	// status write, so a single racy snapshot must not decide the assertion.
+	eventually(t, 20*time.Second, func() bool {
+		var cur agentv1alpha1.AgentTask
+		if err := k8sClient.Get(ctx, nn, &cur); err != nil {
+			return false
+		}
+		return cur.Status.Phase == agentv1alpha1.TaskPhaseRunning && cur.Status.Attempts == 2 &&
+			cur.Status.StartTime != nil && cur.Status.StartTime.After(start1)
 	})
 	var second agentv1alpha1.AgentTask
 	require.NoError(t, k8sClient.Get(ctx, nn, &second))
@@ -496,11 +529,11 @@ func TestTaskQuotaExceeded(t *testing.T) {
 		var sts appsv1.StatefulSet
 		return k8sClient.Get(ctx, nn, &sts) == nil
 	})
-	var sts appsv1.StatefulSet
-	require.NoError(t, k8sClient.Get(ctx, nn, &sts))
-	sts.Status.Replicas = 1
-	sts.Status.ReadyReplicas = 1
-	require.NoError(t, k8sClient.Status().Update(ctx, &sts))
+	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "tq-agent", Namespace: "task-tight"}}
+	pokeStatus(t, sts, func(s *appsv1.StatefulSet) {
+		s.Status.Replicas = 1
+		s.Status.ReadyReplicas = 1
+	})
 	eventually(t, 15*time.Second, func() bool {
 		var cur agentv1alpha1.ManagedAgent
 		return k8sClient.Get(ctx, nn, &cur) == nil && cur.Status.Phase == agentv1alpha1.PhaseReady

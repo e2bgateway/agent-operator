@@ -35,9 +35,10 @@ import (
 func staleActivity(t *testing.T, name string) {
 	t.Helper()
 	live := getSession(t, name)
-	past := metav1.NewTime(time.Now().Add(-1 * time.Hour))
-	live.Status.LastActiveTime = &past
-	require.NoError(t, k8sClient.Status().Update(ctx, live))
+	pokeStatus(t, live, func(s *agentv1alpha1.AgentSession) {
+		past := metav1.NewTime(time.Now().Add(-1 * time.Hour))
+		s.Status.LastActiveTime = &past
+	})
 }
 
 // idlePausedSession provisions a Running event-mode session with a long idle
