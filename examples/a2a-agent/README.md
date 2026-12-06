@@ -80,7 +80,11 @@ Memory is carried by the **A2A `contextId`**, end to end:
 3. The executor keeps a **per-context transcript** (`_histories`, keyed by
    `context_id`): it appends the user turn, replays the whole transcript to
    the LLM, and appends the assistant reply. Turn 2's "the same prices" is
-   answered from turn 1's history.
+   answered from turn 1's history. A per-context `asyncio.Lock` is held
+   across the **whole turn** (append user → LLM call → append assistant),
+   so concurrent AgentTask + gateway turns in one session queue instead of
+   interleaving into non-alternating roles; if the LLM call fails, the
+   user turn is dropped so no dangling message poisons the next turn.
 
 > **Honesty note on the mechanism:** the SDK's `InMemoryTaskStore` does
 > **not** replay history across `message/send` calls that return a plain
@@ -249,10 +253,10 @@ gateway** (`examples/common/gateway`, deployed by `ensure_gateway` in
 `examples/common/lib.sh`) — a synchronous HTTP front door that bypasses
 AgentTask dispatch. The queries reuse `a2a-session`, so they read and
 append the same per-context transcript as the AgentTask turns above. With
-the port-forward up (`127.0.0.1:18090`):
+the port-forward up (`127.0.0.1:18091`):
 
 ```bash
-curl -sS -X POST http://127.0.0.1:18090/v1/agents/a2a-agent/sessions/a2a-session/query \
+curl -sS -X POST http://127.0.0.1:18091/v1/agents/a2a-agent/sessions/a2a-session/query \
   -H 'Content-Type: application/json' \
   -d '{"prompt":"Using the same prices, how much more would 2 notebooks cost than 2 pens? Reply with exactly one line in the form: DIFF=<n>"}'
 # {"protocol":"a2a","response":"DIFF=2"}

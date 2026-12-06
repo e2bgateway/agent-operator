@@ -251,10 +251,10 @@ gateway** (`examples/common/gateway`, deployed by `ensure_gateway` in
 `examples/common/lib.sh`) — a synchronous HTTP front door that bypasses
 AgentTask dispatch. The queries reuse `langgraph-session`, so they read
 and append the same `MemorySaver` checkpoint as the AgentTask turns above.
-With the port-forward up (`127.0.0.1:18090`):
+With the port-forward up (`127.0.0.1:18091`):
 
 ```bash
-curl -sS -X POST http://127.0.0.1:18090/v1/agents/langgraph-agent/sessions/langgraph-session/query \
+curl -sS -X POST http://127.0.0.1:18091/v1/agents/langgraph-agent/sessions/langgraph-session/query \
   -H 'Content-Type: application/json' \
   -d '{"prompt":"Using the same prices, how much more would 2 notebooks cost than 2 pens? Reply with exactly one line in the form: DIFF=<n>"}'
 # {"framework":"langgraph","response":"DIFF=2"}

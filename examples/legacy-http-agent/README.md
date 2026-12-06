@@ -209,10 +209,10 @@ Stage 8 of `run.sh` applies `agentsession.yaml` (`demo-session`) and sends
 one query through the shared **agent gateway** (`examples/common/gateway`,
 deployed by `ensure_gateway` in `examples/common/lib.sh`), bypassing
 AgentTask dispatch. The mock runtime echoes the input back under an `echo`
-key. With the port-forward up (`127.0.0.1:18090`):
+key. With the port-forward up (`127.0.0.1:18091`):
 
 ```bash
-curl -sS -X POST http://127.0.0.1:18090/v1/agents/demo/sessions/demo-session/query \
+curl -sS -X POST http://127.0.0.1:18091/v1/agents/demo/sessions/demo-session/query \
   -H 'Content-Type: application/json' \
   -d '{"prompt":"hello via gateway"}'
 # {"echo":{"prompt":"hello via gateway"}}
@@ -232,7 +232,7 @@ for when to use which path.
 | `agenttask-append.yaml` | AgentTask | `demo-append` | `append-to-session`: append input as `user.message` to `sessionRef` |
 | `agenttask-interrupt.yaml` | AgentTask | `demo-interrupt` | `append-to-session` + `interrupt: true`: append `session.interrupted`, pause the session |
 | `agenttask-create.yaml` | AgentTask | `demo-create` | `create-session`: provision `<task>-sess` from `environmentRef`, then append |
-| `agentsession.yaml` | AgentSession | `demo-session` | Legacy-track session (Active/Idle semantics, no event stream) — not used by `run.sh` |
+| `agentsession.yaml` | AgentSession | `demo-session` | Legacy-track session (Active/Idle semantics, no event stream) — applied by `run.sh` stage 8 for the gateway query |
 | `agentsession-eventmode.yaml` | AgentSession | `demo-event-session` | Event-mode session (`execution.mode: asynchronous`): sandbox + event stream |
 | `agentenvironment.yaml` | AgentEnvironment | `demo-environment` | Sandbox environment: template ref, network policy, idle/lifetime limits |
 | `sandboxtemplate.yaml` | SandboxTemplate | `mock-sandbox` | Pod blueprint for sandboxes (agent-sandbox CRD) |

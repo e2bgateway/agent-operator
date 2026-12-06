@@ -261,10 +261,10 @@ gateway** (`examples/common/gateway`, deployed by `ensure_gateway` in
 `examples/common/lib.sh`) — a synchronous HTTP front door that bypasses
 AgentTask dispatch. The queries reuse `autogen-session`, so they read and
 append the same model context as the AgentTask turns above. With the
-port-forward up (`127.0.0.1:18090`):
+port-forward up (`127.0.0.1:18091`):
 
 ```bash
-curl -sS -X POST http://127.0.0.1:18090/v1/agents/autogen-agent/sessions/autogen-session/query \
+curl -sS -X POST http://127.0.0.1:18091/v1/agents/autogen-agent/sessions/autogen-session/query \
   -H 'Content-Type: application/json' \
   -d '{"prompt":"Using the same prices, how much more would 2 notebooks cost than 2 pens? Reply with exactly one line in the form: DIFF=<n>"}'
 # {"framework":"autogen","response":"DIFF=2"}

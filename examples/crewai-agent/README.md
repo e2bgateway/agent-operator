@@ -261,10 +261,10 @@ gateway** (`examples/common/gateway`, deployed by `ensure_gateway` in
 AgentTask dispatch. The queries reuse `crewai-session`, so they read and
 append the same per-session transcript as the AgentTask turns above. A
 crew kickoff fits inside the gateway's 170s poll deadline. With the
-port-forward up (`127.0.0.1:18090`):
+port-forward up (`127.0.0.1:18091`):
 
 ```bash
-curl -sS -X POST http://127.0.0.1:18090/v1/agents/crewai-agent/sessions/crewai-session/query \
+curl -sS -X POST http://127.0.0.1:18091/v1/agents/crewai-agent/sessions/crewai-session/query \
   -H 'Content-Type: application/json' \
   -d '{"prompt":"Using the same prices, how much more would 2 notebooks cost than 2 pens? Reply with exactly one line in the form: DIFF=<n>"}'
 # {"framework":"crewai","response":"DIFF=2"}

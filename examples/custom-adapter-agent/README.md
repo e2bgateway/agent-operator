@@ -208,10 +208,10 @@ curl -s http://127.0.0.1:18080/tasks/manual-1
 stateless, so `adapter-gw-session` need not exist as an AgentSession CR —
 the example gateway does not validate session existence; it forwards the
 session id to the runtime contract. With the port-forward up
-(`127.0.0.1:18090`):
+(`127.0.0.1:18091`):
 
 ```bash
-curl -sS -X POST http://127.0.0.1:18090/v1/agents/adapter-agent/sessions/adapter-gw-session/query \
+curl -sS -X POST http://127.0.0.1:18091/v1/agents/adapter-agent/sessions/adapter-gw-session/query \
   -H 'Content-Type: application/json' \
   -d '{"prompt":"hello via gateway"}'
 # {"response":"internal: hello via gateway","via":"custom-adapter"}

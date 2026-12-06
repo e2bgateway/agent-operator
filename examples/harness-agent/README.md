@@ -226,7 +226,7 @@ HTTP 200 — or `{"error": ...}` with 502 on failure/timeout.
 `run.sh` stage 3 calls `ensure_gateway` (`examples/common/lib.sh`), which
 builds and loads `example-agent-gateway:dev`, applies
 `../common/gateway/gateway-deployment.yaml` (Deployment + Service
-`agent-gateway`), and port-forwards it to `127.0.0.1:18090`. The two
+`agent-gateway`), and port-forwards it to `127.0.0.1:18091`. The two
 gateway queries reuse
 **`harness-session`** — the same session as the AgentTask turns above — so
 they read and append the same PVC-backed history, and the runtime's
@@ -234,12 +234,12 @@ per-session lock serializes both paths (no lost turns). With the
 port-forward up:
 
 ```bash
-curl -sS -X POST http://127.0.0.1:18090/v1/agents/harness-agent/sessions/harness-session/query \
+curl -sS -X POST http://127.0.0.1:18091/v1/agents/harness-agent/sessions/harness-session/query \
   -H 'Content-Type: application/json' \
   -d '{"prompt":"Notebooks cost 3 yuan each and pens cost 2 yuan each. I bought 7 items in total and paid exactly 18 yuan. How many notebooks and how many pens did I buy? Think it through, then reply with exactly one line in the form: NOTEBOOKS=<n> PENS=<n>"}'
 # {"model":"<your ANTHROPIC_MODEL>","response":"NOTEBOOKS=4 PENS=3"}
 
-curl -sS -X POST http://127.0.0.1:18090/v1/agents/harness-agent/sessions/harness-session/query \
+curl -sS -X POST http://127.0.0.1:18091/v1/agents/harness-agent/sessions/harness-session/query \
   -H 'Content-Type: application/json' \
   -d '{"prompt":"Using the same prices, how much more would 2 notebooks cost than 2 pens? Reply with exactly one line in the form: DIFF=<n>"}'
 # {"model":"<your ANTHROPIC_MODEL>","response":"DIFF=2"}

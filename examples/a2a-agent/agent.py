@@ -1,5 +1,6 @@
 """A2A agent: the a2a-sdk exposes a real A2A endpoint inside the pod; the
 contract shim translates operator tasks into A2A message/send calls."""
+import asyncio
 import json
 import threading
 import urllib.request
@@ -23,23 +24,42 @@ A2A_PORT = 9000
 # session id to the A2A contextId; the SDK propagates contextId but does
 # NOT replay history for message-only exchanges, so the executor keeps the
 # transcript itself, keyed by context_id. In-process only: a pod restart
-# forgets it (unlike the harness example's PVC-backed history).
+# forgets it (unlike the harness example's PVC-backed history). Each entry
+# is (transcript, whole-turn asyncio.Lock); the threading lock only guards
+# entry creation.
 _histories = {}
 _history_lock = threading.Lock()
+
+
+def _context_state(context_id):
+    with _history_lock:
+        if context_id not in _histories:
+            _histories[context_id] = ([], asyncio.Lock())
+        return _histories[context_id]
 
 
 class LLMAgentExecutor(AgentExecutor):
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
         text = context.get_user_input()
-        with _history_lock:
-            history = _histories.setdefault(context.context_id, [])
+        history, lock = _context_state(context.context_id)
+        # Hold the lock across the WHOLE turn (append user -> chat -> append
+        # assistant) so concurrent AgentTask + gateway turns in one session
+        # cannot interleave into user,user,assistant,assistant (Anthropic
+        # rejects non-alternating roles). chat() is blocking stdlib HTTP:
+        # run it in a worker thread so the lock — not a stalled event loop —
+        # is what serializes turns.
+        async with lock:
             history.append({"role": "user", "content": text})
-            messages = list(history)
-        reply = chat(messages,
-                     system="You are a concise assistant. Answer in one short sentence.")
-        with _history_lock:
-            _histories.setdefault(context.context_id, []).append(
-                {"role": "assistant", "content": reply})
+            try:
+                reply = await asyncio.to_thread(
+                    chat, list(history),
+                    system="You are a concise assistant. Answer in one short sentence.")
+            except Exception:
+                # Drop the dangling user turn so a failed chat does not
+                # poison the next turn's history (mirrors agentscope/autogen).
+                history.pop()
+                raise
+            history.append({"role": "assistant", "content": reply})
         # Enqueuing a final agent Message is enough: with no task lifecycle
         # events, message/send returns the Message directly (verified against
         # a2a-sdk 0.3.26). A TaskStatusUpdateEvent(completed, final=True) is

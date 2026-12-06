@@ -113,9 +113,9 @@ Verified in this branch:
 
 - **Single replica (the examples' default): SAFE.** The runtime's
   per-session lock serializes history read → LLM call → write for **both**
-  paths (harness: `sessMu` + a concurrency test; a2a: per-context lock;
-  agentscope: per-session `asyncio.Lock`). Concurrent submissions queue;
-  no lost turns.
+  paths (harness: `sessMu` + a concurrency test; a2a: per-context
+  whole-turn `asyncio.Lock`; agentscope: per-session `asyncio.Lock`).
+  Concurrent submissions queue; no lost turns.
 - **Multi replica: DIVERGES.** The locks are in-process and history is
   per-pod (StatefulSet PVC / in-memory). Operator dispatch uses **soft**
   session affinity only, and the gateway's Service DNS load-balances, so

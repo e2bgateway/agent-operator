@@ -123,15 +123,15 @@ ensure_gateway() {
   # Same-tag rebuild: restart so the freshly built gateway image is picked up.
   k rollout restart deployment/agent-gateway -n default
   k rollout status deployment/agent-gateway -n default --timeout=300s
-  pf_start agent-gateway default "${GATEWAY_PORT:-18090}" 8080
+  pf_start agent-gateway default "${GATEWAY_PORT:-18091}" 8080
   GATEWAY_PF_PID="$PF_PID"
-  GATEWAY_URL="http://127.0.0.1:${GATEWAY_PORT:-18090}"
+  GATEWAY_URL="http://127.0.0.1:${GATEWAY_PORT:-18091}"
   local i
   for i in $(seq 1 30); do
     # If our forward died (e.g. port already bound by a stale process), fail
     # loudly instead of probing a foreign listener on the same port.
     if ! kill -0 "$PF_PID" 2>/dev/null; then
-      echo "ERROR: gateway port-forward exited early (port ${GATEWAY_PORT:-18090} in use?)" >&2
+      echo "ERROR: gateway port-forward exited early (port ${GATEWAY_PORT:-18091} in use?)" >&2
       exit 1
     fi
     curl -sf "$GATEWAY_URL/healthz" >/dev/null 2>&1 && return 0
