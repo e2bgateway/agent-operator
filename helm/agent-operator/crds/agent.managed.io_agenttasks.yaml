@@ -284,6 +284,11 @@ spec:
               phase:
                 description: phase is the coarse task lifecycle state.
                 type: string
+              runtimeTaskID:
+                description: |-
+                  runtimeTaskID is the remote task handle assigned by a non-legacy runtime
+                  adapter (phase 2.5); absent on legacy dispatch.
+                type: string
               startTime:
                 description: startTime is when the current attempt began.
                 format: date-time

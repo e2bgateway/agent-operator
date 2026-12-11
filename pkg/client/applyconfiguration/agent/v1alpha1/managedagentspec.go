@@ -51,7 +51,7 @@ type ManagedAgentSpecApplyConfiguration struct {
 	// harness opts the agent into platform-harness Session/Event mode.
 	Harness *HarnessSpecApplyConfiguration `json:"harness,omitempty"`
 	// runtimeRef references an AgentRuntime describing the agent implementation
-	// (reserved; the AgentRuntime CRD arrives in phase 2.5).
+	// (resolved since phase 2.5; absent means the legacy-http runtime contract).
 	RuntimeRef *v1.LocalObjectReference `json:"runtimeRef,omitempty"`
 	// environmentRef references the default AgentEnvironment for sessions.
 	EnvironmentRef *v1.LocalObjectReference `json:"environmentRef,omitempty"`

@@ -141,6 +141,14 @@ ensure_gateway() {
   exit 1
 }
 
+agent_query() { # AGENT SESSION PROMPT — one SDK query through query-cli.
+  # Requires event_api_start first (EVENT_API). Runs from the repo root so
+  # `go run` resolves the main module; -context pins the examples cluster.
+  (cd "$REPO_ROOT" && go run ./examples/common/query-cli \
+    -agent "$1" -session "$2" -prompt "$3" \
+    -context "$KCTX" -event-api "$EVENT_API")
+}
+
 session_stream_id() { k get agentsession "$1" -n "${2:-default}" -o jsonpath='{.status.sessionID}'; }
 events_get() { curl -sf "$EVENT_API/v1/sessions/$1/events?namespace=${2:-default}"; }
 post_event() { # SID TYPE PAYLOAD_JSON [NS]

@@ -11,7 +11,7 @@ Implementation detail lives in [architecture.md](architecture.md).
 ## 1. Target capability model
 
 The Managed Agents model decomposes a managed agent platform into nine
-capabilities. This project maps them onto eight CRDs plus a data-plane
+capabilities. This project maps them onto nine CRDs plus a data-plane
 service:
 
 | Capability | Meaning | Project carrier |
@@ -25,11 +25,12 @@ service:
 | Sandbox | isolated execution unit per task/session | upstream SIG Apps agent-sandbox (`Sandbox`/`SandboxTemplate`), provisioned by the operator |
 | Policy | governance constraints over selected agents | `AgentPolicy` |
 | Quota | namespace consumption budgets + admission | `AgentQuota` |
-| Runtime | pluggable agent implementation protocols | legacy-http today; `AgentRuntime` CRD + adapters future (Phase 2.5) |
+| Runtime | pluggable agent implementation protocols | `AgentRuntime` CRD + adapter registry: legacy-http / a2a / agentscope / custom (Phase 2.5) |
 
 Design stance: the operator is a Kubernetes control plane, not an agent
 runtime. It renders desired state and drives contracts; agent code runs in
-user images (legacy-http) or, in future, a platform harness. Transcripts
+user images (legacy-http or a native protocol selected via AgentRuntime),
+behind an external endpoint, or, in future, a platform harness. Transcripts
 never live in CRD status — only pointers and summaries.
 
 ## 2. Resource map (implemented vs reserved vs future)
@@ -40,10 +41,11 @@ Implemented: image (required), replicas, model (endpoint/name/apiKeySecretRef),
 systemPrompt, tools (toolRef + required marker), sandbox.templateRef,
 policyRef, storage (session PVC), resources, revisionHistoryLimit;
 environmentRef (default environment for sessions); sessionDefaults
-(idleTimeoutSeconds consumed by session idle resolution); status
-phase/readyReplicas/currentRevision/conditions.
+(idleTimeoutSeconds consumed by session idle resolution); runtimeRef
+(default AgentRuntime for task dispatch, §3); status
+phase/readyReplicas/currentRevision/conditions (incl. RuntimeReady).
 
-Reserved: harness (inline platform-harness config), harness.ref, runtimeRef,
+Reserved: harness (inline platform-harness config), harness.ref,
 systemPromptRef, quotaRef (admission reads the namespace `default` quota),
 model.provider/parameters, status.harness/environment/endpoints, conditions
 HarnessReady/EnvironmentReady/ToolsReady/PolicyAccepted.
@@ -68,10 +70,11 @@ network.allowedDomains (egress gateway).
 
 Implemented: dual-track lifecycle (§4 below), desiredState
 Running/Paused/Cancelled, environmentRef, execution (presence opts into
-event-mode), sandbox status, event pointers, token usage aggregation,
+event-mode), runtimeRef (overrides the agent's runtime for tasks bound to
+this session, §3), sandbox status, event pointers, token usage aggregation,
 expiryTime snapshot, EventStoreReady condition, cleanup finalizer.
 
-Reserved: runtimeRef, input.initialMessage (recorded, not enqueued),
+Reserved: input.initialMessage (recorded, not enqueued),
 execution sub-fields (mode sync/asynchronous, streamProtocol, interruptible,
 resumable, autoStart), retention, callback, status.lastCheckpointID, phases
 Completed (harness-driven) and Pausing (counted by quota, never published).
@@ -82,11 +85,23 @@ Active/Idle + ContextPath/BoundPod/LastActiveTime PVC continuity.
 ### AgentTask
 
 Implemented: legacy dispatch (opaque input, retry, timeout, callback,
-finalizer cancel, usage), sessionRef continuity, environmentRef sandbox
-override, execution modes legacy/append-to-session/create-session +
+finalizer cancel, usage), runtimeRef adapter dispatch (pod + external
+modes, §3; status.runtimeTaskID), sessionRef continuity, environmentRef
+sandbox override, execution modes legacy/append-to-session/create-session +
 interrupt (§7 below).
 
 Reserved: priority (no scheduling yet).
+
+### AgentRuntime
+
+Implemented (Phase 2.5): protocol enum legacy-http/a2a/agentscope/custom
+(default legacy-http); exactly one of port (pod mode) or endpoint (external
+mode), CEL-enforced and re-checked by the controller; per-protocol option
+blocks (a2a.path, agentscope.processPath, custom.path) with defaults;
+timeoutSeconds (default 300) bounding each adapter HTTP request; status
+conditions (Ready) + observedGeneration. The controller renders no
+children — it validates the description and publishes Ready; agent/task/
+session controllers consume it (§3, architecture §5).
 
 ### AgentTool
 
@@ -127,27 +142,37 @@ eventsPerSession, storageBytes, estimatedCostPerDay.
 
 ### Not yet CRDs
 
-AgentRuntime (Phase 2.5), AgentHarness (post-Phase 3). The Event API is a
-service, not a CRD — deliberately, to keep the data plane stateless.
+AgentHarness (post-Phase 3). The Event API is a service, not a CRD —
+deliberately, to keep the data plane stateless.
 
 ## 3. Runtime selection principles
 
-The selection semantics are carried by additive fields; only one path is
-implemented today:
+The selection semantics are carried by additive fields:
 
-1. **`runtimeRef` set** → resolve an AgentRuntime describing the
-   implementation protocol (A2A / AgentScope / custom / legacy-http).
-   *Reserved — Phase 2.5; the field validates but nothing resolves it.*
+1. **`runtimeRef` set (implemented, Phase 2.5)** → resolve an AgentRuntime
+   describing the implementation protocol (legacy-http / a2a / agentscope /
+   custom). Precedence: `session.spec.runtimeRef` > `agent.spec.runtimeRef`.
+   The runtime must exist and be Ready — otherwise the task requeues with
+   RuntimeNotReady (never a silent legacy fallback) and the agent's Ready
+   phase is gated on RuntimeReady. Pod mode (`spec.port`) dispatches to the
+   agent's own pods on the protocol port; external mode (`spec.endpoint`)
+   dispatches to the endpoint with no sandbox, no pod selection, and no
+   pod-loss recovery (replicas-0 agents work). Adapter contracts, the
+   registry, and annotation survival: architecture §5. A succeeded
+   runtimeRef task bound to an event-mode session appends a best-effort
+   `assistant.message` carrying the task output — only when the AgentRuntime
+   still resolves at success time (a deleted/not-Ready runtime skips the
+   append).
 2. **`harness` set (inline)** → platform-harness mode: the platform runs the
    agent loop against the model API, consuming/producing session events.
    *Reserved — Phase 3; `harness.ref` points at a future AgentHarness CRD.*
-3. **image only (today's behavior)** → legacy-http: the user image implements
-   the five-endpoint runtime contract (port 8080, config
+3. **image only, no runtimeRef (the default)** → legacy-http: the user image
+   implements the five-endpoint runtime contract (port 8080, config
    `/etc/agent/config.yaml`, sessions `/data/sessions`):
    `GET /healthz`, `POST /tasks` (idempotent), `GET /tasks/{id}`,
    `GET /tasks` (in-flight), `DELETE /tasks/{id}`.
    `pkg/runtime/client.go` is the operator client; `pkg/mockruntime` the
-   reference implementation.
+   reference implementation. Dispatch is byte-identical to pre-2.5.
 
 `spec.image` remains required in all phases implemented so far; the
 harness-only shape (no runtime image) is a Phase 3 additive change.
@@ -218,7 +243,9 @@ Binding rules (each pinned by envtest):
   Cancelled/Expired (published best-effort, retried after store recovery).
   Status pointers only advance.
 - **Watches**: ManagedAgent/AgentEnvironment changes map to referencing
-  event-mode sessions, so reference loss is observed immediately.
+  event-mode sessions, so reference loss is observed immediately;
+  AgentRuntime changes re-reconcile sessions whose runtimeRef names the
+  changed runtime.
 
 Legacy track (unchanged): Active on task activity, Idle after
 `spec.idleTimeoutSeconds`, ContextPath `/data/sessions/<name>`, BoundPod soft
@@ -235,7 +262,9 @@ Source: `pkg/events` (model `event.go`, contract `store.go`, adapters
   redaction.applied}; Checkpoint{checkpointId, sessionId, sequence, state,
   createdAt}. Type constants (the minimal lifecycle/message/tool/sandbox/
   harness set, plus session.expired) cover
-  session/user/assistant/tool/sandbox/harness events; assistant/tool/harness
+  session/user/assistant/tool/sandbox/harness events. `assistant.message` is
+  produced on runtimeRef task success when the runtime still resolves
+  (§3, best-effort post-success); assistant.thinking/tool/harness
   production is Phase 3.
 - **Contract**: seven methods — Append, AppendIfAbsent, Read, Get,
   CreateCheckpoint, GetCheckpoint, Subscribe. Sequences monotonic per session
@@ -313,7 +342,7 @@ Source: `pkg/task/session_mode.go`, `controller.go`; CEL on AgentTaskSpec.
 
 | Mode | Behavior | CEL rule |
 | --- | --- | --- |
-| `legacy` (default) | runtime dispatch: gates → sandbox → POST /tasks → poll → callback/finalizer | — |
+| `legacy` (default) | runtime dispatch: gates → sandbox → submit → poll → callback/finalizer; POST /tasks without runtimeRef, protocol adapter with it (§3) | — |
 | `append-to-session` | append `user.message` (payload = opaque input, correlationId = task name) to the session stream; Succeeded once durably stored; output {eventId, sequence, sessionRef} | requires sessionRef |
 | `create-session` | provision `<task>-sess` (no ownerRef; task label + agentRef validated on reuse; >63-char names truncated + fnv hash; env from task > agent default; initialMessage from input.message), then append as above; output adds sessionName | must NOT set sessionRef |
 | `interrupt: true` | append `session.interrupted` + set desiredState=Paused (conflict-retried); output {interrupted: true}; Running/Paused gate (Paused → no-op success); legacy session refused ("session is not event-mode") | requires sessionRef and non-legacy mode |
@@ -395,14 +424,20 @@ Condensed from the former `docs/managed-agents-gap-analysis.md` (baseline
   offload); Event API data plane + operator rendering + HTTPStore; session
   lifecycle events + pointers + EventStoreReady recovery; task session modes;
   kind e2e event-mode scenarios + OpenAPI 3.0.
+- **Phase 2.5 (AgentRuntime + adapters + SDK)** — AgentRuntime CRD +
+  controller; runtimeRef resolution on ManagedAgent/AgentSession with
+  RuntimeReady/RuntimeNotReady gates; adapter registry (legacy-http/a2a/
+  agentscope/custom) + JobRegistry; pod/external dispatch modes + target
+  annotation survival + status.runtimeTaskID; best-effort assistant.message
+  on task success; cross-resource watches; protocol mocks + mock-runtime
+  `--protocol`; pkg/sdk Go module; query-cli + three native examples; e2e
+  10 → 14 tests. Limitations: unimplemented-features.md §3.
 
 ## 11. Phased roadmap (forward)
 
 Detailed scope, reserved-field inventory and declared limitations:
 [unimplemented-features.md](unimplemented-features.md).
 
-- **Phase 2.5** — AgentRuntime CRD + A2A/AgentScope/custom adapters + SDK +
-  mock servers (`runtimeRef` becomes resolvable).
 - **Phase 3** — platform-harness (inline `spec.harness`), Anthropic model
   adapter, assistant/tool event production, checkpoint-driven wake/recovery,
   `Completed` phase, session input/retention/callback behavior.

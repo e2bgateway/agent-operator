@@ -26,6 +26,8 @@ type AgentQuotaExpansion interface{}
 
 type AgentRevisionExpansion interface{}
 
+type AgentRuntimeExpansion interface{}
+
 type AgentSessionExpansion interface{}
 
 type AgentTaskExpansion interface{}

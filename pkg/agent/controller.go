@@ -50,6 +50,7 @@ type ManagedAgentReconciler struct {
 // +kubebuilder:rbac:groups=agent.managed.io,resources=agentrevisions,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=agent.managed.io,resources=agentrevisions/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=agent.managed.io,resources=agentpolicies,verbs=get;list;watch
+// +kubebuilder:rbac:groups=agent.managed.io,resources=agentruntimes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services;configmaps;persistentvolumeclaims,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;watch;create;update;patch;delete
@@ -160,6 +161,14 @@ func (r *ManagedAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 	meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionQuotaExceeded)
 
+	// Resolve the referenced runtime for the Service port and (after the
+	// re-Get below) the RuntimeReady gate. A missing runtime is not an error:
+	// it surfaces as RuntimeReady=False and gates the Ready phase.
+	rt, err := r.resolveRuntime(ctx, &a)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
 	// Apply desired children. ConfigMap/PVC use CreateOrUpdate (no
 	// server-defaulted fields at risk); StatefulSet/Service use server-side
 	// apply so API-server defaults are preserved and steady-state reconciles
@@ -189,6 +198,11 @@ func (r *ManagedAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	for _, desired := range []*corev1.Service{BuildHeadlessService(&a), BuildService(&a)} {
+		if rt != nil && rt.Spec.Port != nil {
+			// Pod mode: expose the protocol port additively. External mode
+			// (endpoint, no port) leaves the Services unchanged.
+			desired = WithRuntimePort(desired, *rt.Spec.Port)
+		}
 		desired.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "Service"}
 		if err := r.applySSA(ctx, &a, desired); err != nil {
 			return ctrl.Result{}, err
@@ -224,6 +238,26 @@ func (r *ManagedAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionQuotaExceeded)
 	meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionSandboxCRDNotInstalled)
 
+	// Re-resolve the runtime after the re-Get (cheap Get) so the condition
+	// reflects live state, then gate the Ready phase on it.
+	rt, err = r.resolveRuntime(ctx, &a)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if a.Spec.RuntimeRef != nil {
+		rtReady := rt != nil && meta.IsStatusConditionTrue(rt.Status.Conditions, agentv1alpha1.ConditionReady)
+		st, reason, msg := metav1.ConditionTrue, "Resolved", "AgentRuntime is Ready"
+		if !rtReady {
+			st, reason, msg = metav1.ConditionFalse, "RuntimeNotReady", "runtimeRef does not resolve to a Ready AgentRuntime"
+		}
+		meta.SetStatusCondition(&a.Status.Conditions, metav1.Condition{
+			Type: agentv1alpha1.ConditionRuntimeReady, Status: st, Reason: reason, Message: msg,
+			ObservedGeneration: a.Generation, LastTransitionTime: metav1.Now(),
+		})
+	} else {
+		meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionRuntimeReady)
+	}
+
 	// Status from StatefulSet.
 	var live appsv1.StatefulSet
 	if err := r.Client.Get(ctx, req.NamespacedName, &live); err != nil {
@@ -235,7 +269,9 @@ func (r *ManagedAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if a.Spec.Replicas != nil {
 		want = *a.Spec.Replicas
 	}
-	if live.Status.ReadyReplicas == want {
+	runtimeBlocks := a.Spec.RuntimeRef != nil &&
+		!meta.IsStatusConditionTrue(a.Status.Conditions, agentv1alpha1.ConditionRuntimeReady)
+	if live.Status.ReadyReplicas == want && !runtimeBlocks {
 		a.Status.Phase = agentv1alpha1.PhaseReady
 	} else {
 		a.Status.Phase = agentv1alpha1.PhasePending
@@ -244,6 +280,23 @@ func (r *ManagedAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	return ctrl.Result{}, nil
+}
+
+// resolveRuntime fetches the AgentRuntime named by spec.runtimeRef. No ref or
+// a missing runtime yields nil (the RuntimeReady gate surfaces that); other
+// API errors back off via requeue.
+func (r *ManagedAgentReconciler) resolveRuntime(ctx context.Context, a *agentv1alpha1.ManagedAgent) (*agentv1alpha1.AgentRuntime, error) {
+	if a.Spec.RuntimeRef == nil {
+		return nil, nil
+	}
+	var rt agentv1alpha1.AgentRuntime
+	if err := r.Client.Get(ctx, types.NamespacedName{Name: a.Spec.RuntimeRef.Name, Namespace: a.Namespace}, &rt); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &rt, nil
 }
 
 // applySSA applies desired state via server-side apply. Unlike full-spec
@@ -257,6 +310,25 @@ func (r *ManagedAgentReconciler) applySSA(ctx context.Context, a *agentv1alpha1.
 	return r.Client.Patch(ctx, obj, client.Apply, client.FieldOwner("agent-operator"), client.ForceOwnership)
 }
 
+// mapRuntimeToAgents wakes the agents referencing a changed AgentRuntime, so
+// runtime create/edit/delete re-evaluates their RuntimeReady gate (the
+// reverse direction of the runtime controller's agent→runtime watch).
+func (r *ManagedAgentReconciler) mapRuntimeToAgents(ctx context.Context, obj client.Object) []reconcile.Request {
+	var agents agentv1alpha1.ManagedAgentList
+	if err := r.Client.List(ctx, &agents, client.InNamespace(obj.GetNamespace())); err != nil {
+		return nil
+	}
+	var reqs []reconcile.Request
+	for _, a := range agents.Items {
+		if a.Spec.RuntimeRef != nil && a.Spec.RuntimeRef.Name == obj.GetName() {
+			reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{
+				Name: a.Name, Namespace: a.Namespace,
+			}})
+		}
+	}
+	return reqs
+}
+
 func (r *ManagedAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&agentv1alpha1.ManagedAgent{}).
@@ -264,6 +336,7 @@ func (r *ManagedAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.Service{}).
 		Owns(&corev1.ConfigMap{}).
 		Owns(&corev1.PersistentVolumeClaim{}).
+		Watches(&agentv1alpha1.AgentRuntime{}, handler.EnqueueRequestsFromMapFunc(r.mapRuntimeToAgents)).
 		Watches(&agentv1alpha1.AgentTool{}, handler.EnqueueRequestsFromMapFunc(
 			func(ctx context.Context, obj client.Object) []reconcile.Request {
 				var agents agentv1alpha1.ManagedAgentList

@@ -61,6 +61,8 @@ func (f *sharedInformerFactory) ForResource(resource schema.GroupVersionResource
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Agent().V1alpha1().AgentQuotas().Informer()}, nil
 	case v1alpha1.SchemeGroupVersion.WithResource("agentrevisions"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Agent().V1alpha1().AgentRevisions().Informer()}, nil
+	case v1alpha1.SchemeGroupVersion.WithResource("agentruntimes"):
+		return &genericInformer{resource: resource.GroupResource(), informer: f.Agent().V1alpha1().AgentRuntimes().Informer()}, nil
 	case v1alpha1.SchemeGroupVersion.WithResource("agentsessions"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Agent().V1alpha1().AgentSessions().Informer()}, nil
 	case v1alpha1.SchemeGroupVersion.WithResource("agenttasks"):

@@ -3,6 +3,7 @@ bin/
 .build/
 dist/
 cover.out
+cover-sdk.out
 *.test
 /agent-operator
 /mock-runtime

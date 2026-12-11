@@ -15,11 +15,11 @@ the first failure (systematic debugging, not workaround).
 | Change type | Gates |
 | --- | --- |
 | API types (`pkg/apis`) | `make generate manifests` + `make check-api` + `make helm-sync` + `make docs` + `make bundle` + drift checks |
-| Controllers / reconcilers | `make envtest` (7 suites) + any-Go gates |
+| Controllers / reconcilers | `make envtest` (8 suites) + any-Go gates |
 | Any Go code | `make test-unit` + `make lint` |
 | Docs / markdown | cspell (Go gates may be skipped, mirroring `changed-files` CI) |
 | Workflows (`.github/workflows/`) | `bin/actionlint` + YAML parse + cspell |
-| Release-level / behavior | `make e2e` (kind, 10 tests) |
+| Release-level / behavior | `make e2e` (kind, 14 tests) |
 | Postgres adapter (`pkg/events`) | `EVENTS_POSTGRES_DSN`-gated contract tests |
 
 ## Commands
@@ -28,7 +28,7 @@ the first failure (systematic debugging, not workaround).
 
 ```bash
 make lint          # golangci-lint v2, prom-op linter set — expect "0 issues."
-make test-unit     # go test ./pkg/... ./internal/... with coverage
+make test-unit     # pkg/... internal/... + pkg/sdk + query-cli, coverage
 ```
 
 ### API types (pkg/apis)
@@ -52,12 +52,13 @@ Commit all regenerated artifacts with the source change — CI
 ### Controllers (envtest)
 
 ```bash
-make envtest       # alias of test-envtest; 7 suites, -count=1
+make envtest       # alias of test-envtest; 8 suites, -count=1
 ```
 
 Suites: `pkg/agent`, `pkg/tool`, `pkg/task`, `pkg/governance`,
-`pkg/apiscompat`, `pkg/environment`, `pkg/eventapi` — keep this list in
-sync with Makefile `test-envtest` and `.github/workflows/checks.yaml`.
+`pkg/apiscompat`, `pkg/environment`, `pkg/eventapi`, `pkg/agentruntime` —
+keep this list in sync with Makefile `test-envtest` and
+`.github/workflows/checks.yaml`.
 The Makefile installs `setup-envtest` from the standalone `scripts/`
 module into `bin/` and sets `KUBEBUILDER_ASSETS` automatically (local
 default 1.33.x, CI 1.37.x via `.github/env`).
@@ -106,7 +107,7 @@ make e2e    # builds 4 images, creates kind cluster, runs hack/e2e.sh
 ```
 
 `hack/e2e.sh` is the **single source of truth** for the e2e procedure
-(kind cluster, helm install, agent-sandbox install, 10 tests, 15m
+(kind cluster, helm install, agent-sandbox install, 14 tests, 15m
 budget) — never duplicate its steps into a workflow or another script
 (a past inline copy in `e2e.yaml` drifted and broke CI). Requires
 docker + kind locally; if unavailable, report that the e2e workflow

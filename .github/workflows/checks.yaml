@@ -29,8 +29,8 @@ jobs:
           # Tools are pinned in the standalone scripts/ module (scripts/go.mod).
           mkdir -p bin
           (cd scripts && GOBIN=$PWD/../bin go install sigs.k8s.io/controller-runtime/tools/setup-envtest)
-          # Keep this package list in sync with Makefile test-envtest (all 7 suites).
-          KUBEBUILDER_ASSETS=$(bin/setup-envtest use ${{ env.envtest-version }} -p path) go test ./pkg/agent/... ./pkg/tool/... ./pkg/task/... ./pkg/governance/... ./pkg/apiscompat/... ./pkg/environment/... ./pkg/eventapi/... -count=1
+          # Keep this package list in sync with Makefile test-envtest (all 8 suites).
+          KUBEBUILDER_ASSETS=$(bin/setup-envtest use ${{ env.envtest-version }} -p path) go test ./pkg/agent/... ./pkg/tool/... ./pkg/task/... ./pkg/governance/... ./pkg/apiscompat/... ./pkg/environment/... ./pkg/eventapi/... ./pkg/agentruntime/... -count=1
       - name: Generated code
         run: |
           # Drift gate: regenerate deepcopy + typed clients (tools install from

@@ -1,34 +1,33 @@
 """AgentScope agent: a ReActAgent with an Anthropic-compatible model,
-bridged to the operator through the contract shim. One ReActAgent (with
-its native InMemoryMemory) per operator session id carries multi-turn
-history; the model call is a real AnthropicChatModel round-trip."""
+served natively by agentscope-runtime's AgentApp on :8090 (POST /process,
+SSE AgentResponse frames). The operator's AgentScope adapter (AgentRuntime
+protocol agentscope) consumes that stream. One ReActAgent (with its native
+InMemoryMemory) per session_id carries multi-turn history; the model call
+is a real AnthropicChatModel round-trip. A minimal /healthz listener on
+:8080 satisfies the operator's pod probes."""
 import asyncio
-import json
 import os
 import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import uvicorn
 from agentscope.agent import ReActAgent
 from agentscope.formatter import AnthropicChatFormatter
 from agentscope.memory import InMemoryMemory
 from agentscope.message import Msg
 from agentscope.model import AnthropicChatModel
-
-from contract_shim import ContractServer
+from agentscope_runtime.engine.app import AgentApp
 
 SYSTEM_PROMPT = "You are a concise assistant. Answer in one short sentence."
+PROCESS_PORT = 8090
+HEALTH_PORT = 8080
 
-# The shim runs each task in its own thread. asyncio.run() per call would
-# give every turn a fresh event loop while the AsyncAnthropic/httpx client
-# keeps pooled connections bound to the old (closed) loop. One persistent
-# loop in a background thread serves all turns instead.
-_loop = asyncio.new_event_loop()
-threading.Thread(target=_loop.run_forever, daemon=True).start()
-
-# Per-session agents: the operator's session id keys a ReActAgent whose
-# InMemoryMemory is the genuine AgentScope conversation history. In-process
-# only — a pod restart forgets it (the shim's session_dir is not used).
+# Per-session agents: the Agent API session_id (the operator's session id)
+# keys a ReActAgent whose InMemoryMemory is the genuine AgentScope
+# conversation history. In-process only — a pod restart forgets it. All
+# requests run on uvicorn's single event loop, so plain dict access and
+# per-session asyncio.Lock suffice.
 _agents = {}
-_agents_lock = threading.Lock()
 
 
 def build_agent():
@@ -49,20 +48,18 @@ def build_agent():
     )
 
 
-def agent_for(session):
-    sid = (session or {}).get("id")
-    if not sid:
-        # No session: a fresh stateless agent per task.
+def agent_for(session_id):
+    if not session_id:
+        # No session: a fresh stateless agent per request.
         return build_agent(), asyncio.Lock()
-    with _agents_lock:
-        if sid not in _agents:
-            _agents[sid] = (build_agent(), asyncio.Lock())
-        return _agents[sid]
+    if session_id not in _agents:
+        _agents[session_id] = (build_agent(), asyncio.Lock())
+    return _agents[session_id]
 
 
 async def ask(agent, lock, prompt):
-    # Serialize turns within a session so concurrent tasks cannot interleave
-    # their memory writes.
+    # Serialize turns within a session so concurrent requests cannot
+    # interleave their memory writes.
     async with lock:
         memory = agent.memory
         known = {m.id for m in await memory.get_memory()}
@@ -83,12 +80,34 @@ async def ask(agent, lock, prompt):
         return text
 
 
-def run(inp, session):
-    prompt = inp.get("prompt") or inp.get("msg") or json.dumps(inp)
-    agent, lock = agent_for(session)
-    fut = asyncio.run_coroutine_threadsafe(ask(agent, lock, prompt), _loop)
-    return {"response": fut.result(), "framework": "agentscope"}
+app = AgentApp(app_name="example-agentscope-agent")
+
+
+@app.query(framework="agentscope")
+async def handle(runner, request, response, msgs, **kwargs):
+    # The runtime converts the Agent API input messages to agentscope Msgs
+    # (msgs); the reply goes back as a TextBlock list so the runtime's
+    # stream adapter emits the completed content frame the operator's
+    # AgentScope adapter aggregates (string content skips that frame).
+    prompt = msgs[-1].get_text_content() or ""
+    agent, lock = agent_for(request.session_id)
+    text = await ask(agent, lock, prompt)
+    yield Msg("assistant", [{"type": "text", "text": text}], "assistant"), True
+
+
+def serve_healthz():
+    """GET /healthz on the operator's probe port; nothing else."""
+    class Health(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200 if self.path == "/healthz" else 404)
+            self.end_headers()
+
+    ThreadingHTTPServer(("0.0.0.0", HEALTH_PORT), Health).serve_forever()
 
 
 if __name__ == "__main__":
-    ContractServer(run).serve()
+    threading.Thread(target=serve_healthz, daemon=True).start()
+    uvicorn.run(app, host="0.0.0.0", port=PROCESS_PORT, log_level="warning")

@@ -33,6 +33,7 @@ import (
 	"github.com/e2bgateway/agent-operator/internal/goruntime"
 	"github.com/e2bgateway/agent-operator/internal/metrics"
 	agentctrl "github.com/e2bgateway/agent-operator/pkg/agent"
+	agentruntimectrl "github.com/e2bgateway/agent-operator/pkg/agentruntime"
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 	envctrl "github.com/e2bgateway/agent-operator/pkg/environment"
 	"github.com/e2bgateway/agent-operator/pkg/eventapi"
@@ -145,13 +146,18 @@ func main() {
 		ctrl.Log.Error(err, "unable to create controller", "controller", "AgentSession")
 		os.Exit(1)
 	}
+	// One client shared by the legacy path and the registry's legacy adapter
+	// (same 10s timeout).
+	runtimeClient := pkgruntime.NewClient(10 * time.Second)
 	if err := (&taskctrl.AgentTaskReconciler{
 		Client:     mgr.GetClient(),
 		Scheme:     mgr.GetScheme(),
 		RESTMapper: mgr.GetRESTMapper(),
 		Dispatcher: &taskctrl.Dispatcher{
-			Runtime: pkgruntime.NewClient(10 * time.Second),
-			URLFor:  taskctrl.DefaultURL,
+			Runtime:       runtimeClient,
+			URLFor:        taskctrl.DefaultURL,
+			Adapters:      pkgruntime.NewAdapterSet(runtimeClient),
+			RuntimeURLFor: taskctrl.DefaultRuntimeURL,
 		},
 		Events: eventStore,
 	}).SetupWithManager(mgr); err != nil {
@@ -168,6 +174,10 @@ func main() {
 	}
 	if err := (&envctrl.AgentEnvironmentReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme(), RESTMapper: mgr.GetRESTMapper()}).SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to create controller", "controller", "AgentEnvironment")
+		os.Exit(1)
+	}
+	if err := (&agentruntimectrl.AgentRuntimeReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme()}).SetupWithManager(mgr); err != nil {
+		ctrl.Log.Error(err, "unable to create controller", "controller", "AgentRuntime")
 		os.Exit(1)
 	}
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {

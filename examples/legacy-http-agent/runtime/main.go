@@ -20,20 +20,40 @@ import (
 	"net/http"
 	"os"
 
+	"github.com/e2bgateway/agent-operator/pkg/mocka2a"
+	"github.com/e2bgateway/agent-operator/pkg/mockagentscope"
+	"github.com/e2bgateway/agent-operator/pkg/mockcustom"
 	"github.com/e2bgateway/agent-operator/pkg/mockruntime"
 )
 
 func main() {
 	addr := flag.String("addr", ":8080", "listen address")
 	dir := flag.String("session-dir", "", "session storage dir (defaults to AGENT_SESSION_DIR or /data/sessions)")
+	protocol := flag.String("protocol", "legacy-http", "runtime protocol: legacy-http|a2a|agentscope|custom")
 	flag.Parse()
-	d := *dir
-	if d == "" {
-		d = os.Getenv("AGENT_SESSION_DIR")
+	var handler http.Handler
+	switch *protocol {
+	case "legacy-http":
+		d := *dir
+		if d == "" {
+			d = os.Getenv("AGENT_SESSION_DIR")
+		}
+		if d == "" {
+			d = "/data/sessions"
+		}
+		log.Printf("mock-runtime listening on %s, sessions at %s", *addr, d)
+		handler = mockruntime.NewServer(d)
+	case "a2a":
+		handler = mocka2a.NewServer()
+	case "agentscope":
+		handler = mockagentscope.NewServer()
+	case "custom":
+		handler = mockcustom.NewServer()
+	default:
+		log.Fatalf("unknown protocol %q", *protocol)
 	}
-	if d == "" {
-		d = "/data/sessions"
+	if *protocol != "legacy-http" {
+		log.Printf("mock-runtime (%s) listening on %s", *protocol, *addr)
 	}
-	log.Printf("mock-runtime listening on %s, sessions at %s", *addr, d)
-	log.Fatal(http.ListenAndServe(*addr, mockruntime.NewServer(d)))
+	log.Fatal(http.ListenAndServe(*addr, handler))
 }

@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -35,6 +36,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	agentctrl "github.com/e2bgateway/agent-operator/pkg/agent"
+	rtctrl "github.com/e2bgateway/agent-operator/pkg/agentruntime"
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 	envctrl "github.com/e2bgateway/agent-operator/pkg/environment"
 	"github.com/e2bgateway/agent-operator/pkg/events"
@@ -101,6 +103,19 @@ func (s *toggleEventStore) Subscribe(ctx context.Context, sessionID string, afte
 	return s.inner.Subscribe(ctx, sessionID, afterSequence)
 }
 
+// suiteRuntimeURL holds the current test's protocol-server URL. Every
+// runtime dispatcher's RuntimeURLFor reads it, so stale reconcilers left on
+// the shared manager resolve to the live server instead of a closed
+// httptest server (same rationale as suiteAdapters).
+var suiteRuntimeURL atomic.Pointer[string]
+
+func suiteRuntimeURLFor(*corev1.Pod, int32) string {
+	if u := suiteRuntimeURL.Load(); u != nil {
+		return *u
+	}
+	return ""
+}
+
 // newSuiteTaskReconciler builds a per-test AgentTaskReconciler wired to the
 // shared suite event store (existing tests register per-test controllers on
 // the shared manager; SkipNameValidation allows duplicates).
@@ -162,6 +177,10 @@ func TestMain(m *testing.M) {
 	}
 	// Event-mode session tests need Ready AgentEnvironments.
 	if err := (&envctrl.AgentEnvironmentReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme(), RESTMapper: mgr.GetRESTMapper()}).SetupWithManager(mgr); err != nil {
+		panic(err)
+	}
+	// Runtime-gated agents need referenced AgentRuntimes to become Ready.
+	if err := (&rtctrl.AgentRuntimeReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme()}).SetupWithManager(mgr); err != nil {
 		panic(err)
 	}
 	ctx, cancel = context.WithCancel(context.Background())

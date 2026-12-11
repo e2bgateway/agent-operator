@@ -30,8 +30,10 @@ import (
 	"sync"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -873,4 +875,106 @@ func (s *EventStream) Next(timeout time.Duration) (*events.Event, error) {
 func (s *EventStream) Close() {
 	s.cancel()
 	_ = s.resp.Body.Close()
+}
+
+// --- Phase 2.5: native runtime helpers ---
+
+// CreateRuntime creates an AgentRuntime and waits for its Ready condition.
+// port > 0 selects pod mode (protocol port on the agent's own pods); otherwise
+// endpoint selects external mode. Exactly one may be set (CRD CEL rule).
+func (f *Framework) CreateRuntime(ctx context.Context, name, protocol string, port int32, endpoint string) error {
+	rt := &agentv1alpha1.AgentRuntime{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: f.Namespace},
+		Spec:       agentv1alpha1.AgentRuntimeSpec{Protocol: protocol},
+	}
+	if port > 0 {
+		rt.Spec.Port = ptrInt32(port)
+	} else {
+		rt.Spec.Endpoint = &endpoint
+	}
+	if err := f.Client.Create(ctx, rt); err != nil && !apierrors.IsAlreadyExists(err) {
+		return err
+	}
+	return f.poll(ctx, time.Minute, func() bool {
+		var live agentv1alpha1.AgentRuntime
+		if err := f.Client.Get(ctx, types.NamespacedName{Name: name, Namespace: f.Namespace}, &live); err != nil {
+			return false
+		}
+		return meta.IsStatusConditionTrue(live.Status.Conditions, agentv1alpha1.ConditionReady)
+	})
+}
+
+// CreateAgentWithRuntime creates a ManagedAgent bound to runtimeName.
+// replicas 0 is the external-mode shape: no agent pods, dispatch targets the
+// runtime endpoint.
+func (f *Framework) CreateAgentWithRuntime(ctx context.Context, name, runtimeName string, replicas int32) error {
+	a := &agentv1alpha1.ManagedAgent{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: f.Namespace},
+		Spec: agentv1alpha1.ManagedAgentSpec{
+			Image:      "mock-runtime:dev",
+			Replicas:   ptrInt32(replicas),
+			Model:      agentv1alpha1.ModelSpec{Endpoint: "http://mock-llm.default.svc:8000/v1", Name: "mock-model"},
+			RuntimeRef: &corev1.LocalObjectReference{Name: runtimeName},
+		},
+	}
+	err := f.Client.Create(ctx, a)
+	if apierrors.IsAlreadyExists(err) {
+		return nil
+	}
+	return err
+}
+
+// CreateMockProtocolDeployment runs mock-runtime:dev with --protocol=<p> as a
+// plain Deployment + Service (ManagedAgent cannot set container args) and
+// waits for a Ready replica. Returns the in-cluster Service URL.
+func (f *Framework) CreateMockProtocolDeployment(ctx context.Context, name, protocol string) (string, error) {
+	sel := map[string]string{"app": name}
+	deploy := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: f.Namespace},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptrInt32(1),
+			Selector: &metav1.LabelSelector{MatchLabels: sel},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: sel},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name:            "runtime",
+						Image:           "mock-runtime:dev",
+						ImagePullPolicy: corev1.PullIfNotPresent,
+						Command:         []string{"/mock-runtime", "--protocol=" + protocol, "--addr=:8080"},
+						Ports:           []corev1.ContainerPort{{ContainerPort: 8080}},
+						// TCP probe: a2a/agentscope mocks do not serve /healthz.
+						ReadinessProbe: &corev1.Probe{
+							ProbeHandler: corev1.ProbeHandler{
+								TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(8080)},
+							},
+						},
+					}},
+				},
+			},
+		},
+	}
+	if err := f.Client.Create(ctx, deploy); err != nil && !apierrors.IsAlreadyExists(err) {
+		return "", err
+	}
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: f.Namespace},
+		Spec: corev1.ServiceSpec{
+			Selector: sel,
+			Ports:    []corev1.ServicePort{{Port: 8080, TargetPort: intstr.FromInt32(8080)}},
+		},
+	}
+	if err := f.Client.Create(ctx, svc); err != nil && !apierrors.IsAlreadyExists(err) {
+		return "", err
+	}
+	if err := f.poll(ctx, 2*time.Minute, func() bool {
+		var live appsv1.Deployment
+		if err := f.Client.Get(ctx, types.NamespacedName{Name: name, Namespace: f.Namespace}, &live); err != nil {
+			return false
+		}
+		return live.Status.ReadyReplicas >= 1
+	}); err != nil {
+		return "", fmt.Errorf("mock %s deployment not ready: %w", protocol, err)
+	}
+	return "http://" + name + "." + f.Namespace + ".svc:8080", nil
 }

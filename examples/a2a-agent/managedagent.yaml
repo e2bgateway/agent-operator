@@ -6,6 +6,7 @@ metadata:
 spec:
   image: example-a2a:dev
   replicas: 1
+  runtimeRef: {name: a2a-runtime}
   model:
     endpoint: __MODEL_ENDPOINT__
     name: __MODEL_NAME__

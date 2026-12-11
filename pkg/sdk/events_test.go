@@ -1,0 +1,324 @@
+// Copyright e2bgateway
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package sdk
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/e2bgateway/agent-operator/pkg/client/versioned/fake"
+)
+
+// testEvent is the canonical event served by the fake Event API below.
+var testEvent = Event{
+	EventID:   "evt_1",
+	SessionID: "s1",
+	Sequence:  1,
+	Type:      "user.message",
+	Timestamp: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+	Payload:   json.RawMessage(`{"text":"hi"}`),
+}
+
+func newFakeEventAPI(t *testing.T, h http.Handler) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func writeTestJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func TestReadEventsAndStream(t *testing.T) {
+	queries := make(chan url.Values, 4)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/sessions/{session}/events", func(w http.ResponseWriter, r *http.Request) {
+		queries <- r.URL.Query()
+		writeTestJSON(w, http.StatusOK, map[string]any{"events": []Event{testEvent}})
+	})
+	mux.HandleFunc("GET /v1/sessions/{session}/stream", func(w http.ResponseWriter, r *http.Request) {
+		queries <- r.URL.Query()
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		data, _ := json.Marshal(testEvent)
+		_, _ = fmt.Fprintf(w, ": ping\n\nid: 1\ndata: %s\n\n", data)
+		flusher.Flush()
+		<-r.Context().Done() // keep the stream open until the client leaves
+	})
+	srv := newFakeEventAPI(t, mux)
+
+	c := NewClientFromInterfaces(fake.NewSimpleClientset(), srv.URL)
+	evs, err := c.ReadEvents(context.Background(), "default", "s1", 0, 100)
+	require.NoError(t, err)
+	require.Len(t, evs, 1)
+	require.Equal(t, "user.message", evs[0].Type)
+	q := <-queries
+	require.Equal(t, "default", q.Get("namespace"))
+	require.Equal(t, "0", q.Get("afterSequence"))
+	require.Equal(t, "100", q.Get("limit"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	evCh, errCh := c.StreamEvents(ctx, "default", "s1", 0)
+	select {
+	case ev := <-evCh:
+		require.Equal(t, "evt_1", ev.EventID)
+		require.Equal(t, int64(1), ev.Sequence)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for streamed event")
+	}
+	q = <-queries
+	require.Equal(t, "0", q.Get("afterSequence"))
+	cancel()
+	// Both channels close after ctx cancellation.
+	for range evCh {
+	}
+	var errs []error
+	for err := range errCh {
+		errs = append(errs, err)
+	}
+	require.Empty(t, errs)
+}
+
+func TestStreamMultilineDataAndReconnect(t *testing.T) {
+	var mu sync.Mutex
+	conns := 0
+	resume := make(chan url.Values, 2)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/sessions/{session}/stream", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		conns++
+		n := conns
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		if n == 1 {
+			// One frame split across two data: lines; the SDK must join
+			// them with "\n" into valid JSON, then the connection drops.
+			_, _ = fmt.Fprintf(w, "id: 1\ndata: {\"eventId\":\"evt_1\",\"sessionId\":\"s1\",\"sequence\":1,\ndata: \"type\":\"user.message\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"redaction\":{\"applied\":false}}\n\n")
+			flusher.Flush()
+			return
+		}
+		resume <- r.URL.Query()
+		_, _ = fmt.Fprintf(w, "id: 2\ndata: {\"eventId\":\"evt_2\",\"sessionId\":\"s1\",\"sequence\":2,\"type\":\"assistant.message\",\"timestamp\":\"2026-01-01T00:00:01Z\",\"redaction\":{\"applied\":false}}\n\n")
+		flusher.Flush()
+		<-r.Context().Done()
+	})
+	srv := newFakeEventAPI(t, mux)
+
+	c := NewClientFromInterfaces(fake.NewSimpleClientset(), srv.URL)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	evCh, errCh := c.StreamEvents(ctx, "default", "s1", 0)
+	first := <-evCh
+	require.Equal(t, "user.message", first.Type)
+	select {
+	case second := <-evCh:
+		require.Equal(t, "evt_2", second.EventID)
+		require.Equal(t, int64(2), second.Sequence)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for post-reconnect event")
+	}
+	// The reconnect resumes after the last observed sequence.
+	q := <-resume
+	require.Equal(t, "1", q.Get("afterSequence"))
+	cancel()
+	for range evCh {
+	}
+	for range errCh {
+	}
+}
+
+func TestStreamEventsWithoutEventAPIURL(t *testing.T) {
+	c := NewClientFromInterfaces(fake.NewSimpleClientset(), "")
+	evCh, errCh := c.StreamEvents(t.Context(), "default", "s1", 0)
+	select {
+	case err := <-errCh:
+		require.Error(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected an error when no Event API URL is configured")
+	}
+	for range evCh {
+	}
+	for range errCh {
+	}
+}
+
+func TestAppendEvent(t *testing.T) {
+	type recordedAppend struct {
+		namespace string
+		body      map[string]any
+	}
+	appends := make(chan recordedAppend, 1)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/sessions/{session}/events", func(w http.ResponseWriter, r *http.Request) {
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			writeTestJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		var body map[string]any
+		if err := json.Unmarshal(data, &body); err != nil {
+			writeTestJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		appends <- recordedAppend{namespace: r.URL.Query().Get("namespace"), body: body}
+		writeTestJSON(w, http.StatusCreated, map[string]any{"eventId": "evt_9", "sequence": 7})
+	})
+	srv := newFakeEventAPI(t, mux)
+
+	c := NewClientFromInterfaces(fake.NewSimpleClientset(), srv.URL)
+	res, err := c.AppendEvent(context.Background(), "default", "s1", Event{
+		EventID:        "evt_9",
+		Type:           "user.message",
+		Payload:        json.RawMessage(`{"text":"hello"}`),
+		IdempotencyKey: "k1",
+		Producer:       "sdk-test",
+		CorrelationID:  "corr1",
+		Visibility:     "internal",
+	})
+	require.NoError(t, err)
+	require.Equal(t, AppendResult{EventID: "evt_9", Sequence: 7}, res)
+	rec := <-appends
+	require.Equal(t, "default", rec.namespace)
+	body := rec.body
+	require.Equal(t, "evt_9", body["eventId"])
+	require.Equal(t, "user.message", body["type"])
+	require.Equal(t, "k1", body["idempotencyKey"])
+	require.Equal(t, "sdk-test", body["producer"])
+	require.Equal(t, "corr1", body["correlationId"])
+	require.Equal(t, "internal", body["visibility"])
+	require.Equal(t, map[string]any{"text": "hello"}, body["payload"])
+}
+
+func TestGetEvent(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/sessions/{session}/events/{eventId}", func(w http.ResponseWriter, r *http.Request) {
+		if r.PathValue("eventId") == "evt_1" {
+			writeTestJSON(w, http.StatusOK, testEvent)
+			return
+		}
+		writeTestJSON(w, http.StatusNotFound, map[string]string{"error": "event not found"})
+	})
+	srv := newFakeEventAPI(t, mux)
+
+	c := NewClientFromInterfaces(fake.NewSimpleClientset(), srv.URL)
+	ev, err := c.GetEvent(context.Background(), "default", "s1", "evt_1")
+	require.NoError(t, err)
+	require.Equal(t, "evt_1", ev.EventID)
+	_, err = c.GetEvent(context.Background(), "default", "s1", "missing")
+	require.ErrorIs(t, err, ErrEventNotFound)
+}
+
+func TestCheckpoints(t *testing.T) {
+	var mu sync.Mutex
+	var stored *Checkpoint
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/sessions/{session}/checkpoint", func(w http.ResponseWriter, r *http.Request) {
+		var cp Checkpoint
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			writeTestJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if err := json.Unmarshal(data, &cp); err != nil {
+			writeTestJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		cp.CheckpointID = "ckpt_1"
+		cp.SessionID = "s1"
+		cp.CreatedAt = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		mu.Lock()
+		stored = &cp
+		mu.Unlock()
+		writeTestJSON(w, http.StatusCreated, cp)
+	})
+	mux.HandleFunc("GET /v1/sessions/{session}/checkpoint", func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		cp := stored
+		mu.Unlock()
+		if cp == nil {
+			writeTestJSON(w, http.StatusNotFound, map[string]string{"error": "no checkpoint for session"})
+			return
+		}
+		writeTestJSON(w, http.StatusOK, cp)
+	})
+	srv := newFakeEventAPI(t, mux)
+
+	c := NewClientFromInterfaces(fake.NewSimpleClientset(), srv.URL)
+	// 404 maps to (nil, nil).
+	cp, err := c.GetCheckpoint(context.Background(), "default", "s1")
+	require.NoError(t, err)
+	require.Nil(t, cp)
+
+	created, err := c.CreateCheckpoint(context.Background(), "default", "s1", Checkpoint{
+		Sequence: 5,
+		State:    json.RawMessage(`{"cursor":5}`),
+	})
+	require.NoError(t, err)
+	require.Equal(t, "ckpt_1", created.CheckpointID)
+	require.Equal(t, int64(5), created.Sequence)
+
+	got, err := c.GetCheckpoint(context.Background(), "default", "s1")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, "ckpt_1", got.CheckpointID)
+	require.JSONEq(t, `{"cursor":5}`, string(got.State))
+}
+
+// errReader delivers its data and then fails, simulating a connection cut
+// mid-stream.
+type errReader struct {
+	data string
+	err  error
+}
+
+func (r *errReader) Read(p []byte) (int, error) {
+	if r.data != "" {
+		n := copy(p, r.data)
+		r.data = r.data[n:]
+		return n, nil
+	}
+	return 0, r.err
+}
+
+func TestScanSSEFramesPropagatesReadError(t *testing.T) {
+	boom := errors.New("connection reset")
+	var got int
+	err := scanSSEFrames(&errReader{data: "id: 1\ndata: {}\n\n", err: boom},
+		func(string, string) bool { got++; return true }, nil)
+	require.ErrorIs(t, err, boom)
+	require.Equal(t, 1, got, "the complete frame before the cut must still dispatch")
+	// A clean EOF is not an error.
+	require.NoError(t, scanSSEFrames(strings.NewReader("id: 1\ndata: {}\n\n"),
+		func(string, string) bool { return true }, nil))
+}

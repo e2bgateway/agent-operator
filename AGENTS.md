@@ -86,12 +86,12 @@ Full matrix and commands: `.agents/skills/test-gates/SKILL.md`. Summary:
 | Go lint | `make lint` | checks |
 | API lint | `make check-api` | checks |
 | Unit tests | `make test-unit` | unit |
-| envtest (7 suites) | `make envtest` | checks |
+| envtest (8 suites) | `make envtest` | checks |
 | Helm/bundle drift | `make helm-sync` + `git diff --exit-code config/ helm/ bundle.yaml` | checks |
-| e2e (kind, 10 tests) | `make e2e` — `hack/e2e.sh` is the single source of truth | e2e |
+| e2e (kind, 14 tests) | `make e2e` — `hack/e2e.sh` is the single source of truth | e2e |
 | Workflow lint | `bin/actionlint` | actionlint |
 | Spelling | `npx cspell --config .github/workflows/cspell.json <files>` | spell-check |
-| Vulnerabilities | CI-only (4 Go modules) | govulncheck |
+| Vulnerabilities | CI-only (5 Go modules) | govulncheck |
 
 Markdown-only changes may skip the heavy Go gates (mirrors the
 `changed-files` CI gate) but spelling still applies.

@@ -51,6 +51,7 @@ type AgentSessionReconciler struct {
 // +kubebuilder:rbac:groups=agent.managed.io,resources=agentsessions/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=agent.managed.io,resources=managedagents,verbs=get;list;watch
 // +kubebuilder:rbac:groups=agent.managed.io,resources=agentenvironments,verbs=get;list;watch
+// +kubebuilder:rbac:groups=agent.managed.io,resources=agentruntimes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=agents.x-k8s.io,resources=sandboxes,verbs=get;list;watch;create;update;patch;delete
 
 func (r *AgentSessionReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -115,7 +116,25 @@ func (r *AgentSessionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// instead of waiting for a spec touch or the 30s failure requeue.
 		Watches(&agentv1alpha1.ManagedAgent{}, handler.EnqueueRequestsFromMapFunc(r.mapAgentToSessions)).
 		Watches(&agentv1alpha1.AgentEnvironment{}, handler.EnqueueRequestsFromMapFunc(r.mapEnvironmentToSessions)).
+		Watches(&agentv1alpha1.AgentRuntime{}, handler.EnqueueRequestsFromMapFunc(r.mapRuntimeToSessions)).
 		Complete(r)
+}
+
+// mapRuntimeToSessions re-reconciles the sessions whose spec.runtimeRef names
+// the changed AgentRuntime.
+func (r *AgentSessionReconciler) mapRuntimeToSessions(ctx context.Context, obj client.Object) []reconcile.Request {
+	var sessions agentv1alpha1.AgentSessionList
+	if err := r.Client.List(ctx, &sessions, client.InNamespace(obj.GetNamespace())); err != nil {
+		return nil
+	}
+	var reqs []reconcile.Request
+	for i := range sessions.Items {
+		s := &sessions.Items[i]
+		if s.Spec.RuntimeRef != nil && s.Spec.RuntimeRef.Name == obj.GetName() {
+			reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(s)})
+		}
+	}
+	return reqs
 }
 
 // mapAgentToSessions enqueues the event-mode sessions whose spec.agentRef

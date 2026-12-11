@@ -44,6 +44,10 @@ func (c *FakeAgentV1alpha1) AgentRevisions(namespace string) v1alpha1.AgentRevis
 	return newFakeAgentRevisions(c, namespace)
 }
 
+func (c *FakeAgentV1alpha1) AgentRuntimes(namespace string) v1alpha1.AgentRuntimeInterface {
+	return newFakeAgentRuntimes(c, namespace)
+}
+
 func (c *FakeAgentV1alpha1) AgentSessions(namespace string) v1alpha1.AgentSessionInterface {
 	return newFakeAgentSessions(c, namespace)
 }

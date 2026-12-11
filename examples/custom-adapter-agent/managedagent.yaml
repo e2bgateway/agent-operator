@@ -2,10 +2,11 @@ apiVersion: agent.managed.io/v1alpha1
 kind: ManagedAgent
 metadata: {name: adapter-agent, namespace: default}
 spec:
-  image: example-adapter:dev
+  image: example-internal-agent:dev
   replicas: 1
+  runtimeRef: {name: custom-runtime}
   model:
     endpoint: http://internal-agent.default.svc:9000
     name: internal-model
-  systemPrompt: "Adapter agent: forwards to the internal service."
+  systemPrompt: "Internal service agent: deterministic replies, no LLM."
   storage: {sessionSize: 1Gi}

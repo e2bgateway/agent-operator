@@ -1,0 +1,8 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentRuntime
+metadata:
+  name: custom-runtime
+  namespace: default
+spec:
+  protocol: custom
+  port: 9000

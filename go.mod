@@ -6,6 +6,8 @@ require (
 	github.com/KimMachineGun/automemlimit v1.0.2
 	github.com/cyphar/filepath-securejoin v0.7.0
 	github.com/e2bgateway/agent-operator/pkg/apis v0.0.0-00010101000000-000000000000
+	github.com/e2bgateway/agent-operator/pkg/client v0.0.0-00010101000000-000000000000
+	github.com/e2bgateway/agent-operator/pkg/sdk v0.0.0-00010101000000-000000000000
 	github.com/go-logr/logr v1.4.4
 	github.com/lib/pq v1.12.3
 	github.com/prometheus/client_golang v1.24.0
@@ -88,3 +90,5 @@ require (
 replace github.com/e2bgateway/agent-operator/pkg/apis => ./pkg/apis
 
 replace github.com/e2bgateway/agent-operator/pkg/client => ./pkg/client
+
+replace github.com/e2bgateway/agent-operator/pkg/sdk => ./pkg/sdk

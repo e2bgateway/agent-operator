@@ -32,6 +32,8 @@ type Interface interface {
 	AgentQuotas() TypedAgentQuotaInformer
 	// AgentRevisions returns a AgentRevisionInformer.
 	AgentRevisions() TypedAgentRevisionInformer
+	// AgentRuntimes returns a AgentRuntimeInformer.
+	AgentRuntimes() TypedAgentRuntimeInformer
 	// AgentSessions returns a AgentSessionInformer.
 	AgentSessions() TypedAgentSessionInformer
 	// AgentTasks returns a AgentTaskInformer.
@@ -71,6 +73,11 @@ func (v *version) AgentQuotas() TypedAgentQuotaInformer {
 // AgentRevisions returns a TypedAgentRevisionInformer.
 func (v *version) AgentRevisions() TypedAgentRevisionInformer {
 	return &agentRevisionInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
+}
+
+// AgentRuntimes returns a TypedAgentRuntimeInformer.
+func (v *version) AgentRuntimes() TypedAgentRuntimeInformer {
+	return &agentRuntimeInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
 }
 
 // AgentSessions returns a TypedAgentSessionInformer.

@@ -12,12 +12,12 @@ the Claude Code quick reference; do not duplicate AGENTS.md here.
 
 ```bash
 make build        # generate + manifests + go build ./...
-make test         # alias of test-unit (pkg/... internal/..., coverage)
-make envtest      # 7 reconciler suites against a real API server
+make test         # alias of test-unit (pkg/... internal/... + pkg/sdk + query-cli, coverage)
+make envtest      # 8 reconciler suites against a real API server
 make lint         # golangci-lint v2 (prom-op set) — expect "0 issues."
 make check-api    # kube-api-linter on pkg/apis (.golangci-kal.yml)
 make helm-sync    # sync config/ → helm chart + regenerate bundle.yaml
-make e2e          # kind + 4 images + hack/e2e.sh (10 tests, needs docker)
+make e2e          # kind + 4 images + hack/e2e.sh (14 tests, needs docker)
 ```
 
 Full gate matrix by change type: `.agents/skills/test-gates/SKILL.md`.

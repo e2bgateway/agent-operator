@@ -37,6 +37,9 @@ const (
 	// ConditionSandboxFailed reports that the per-task Sandbox could not be
 	// created from the agent's SandboxTemplate.
 	ConditionSandboxFailed = "SandboxFailed"
+	// ConditionRuntimeNotReady reports that the resolved AgentRuntime is
+	// missing or not Ready.
+	ConditionRuntimeNotReady = "RuntimeNotReady"
 )
 
 type RetryPolicy struct {
@@ -128,6 +131,10 @@ type AgentTaskStatus struct {
 	// assignedPodIP is the address of the runtime Pod running the task.
 	// +optional
 	AssignedPodIP string `json:"assignedPodIP,omitempty"`
+	// runtimeTaskID is the remote task handle assigned by a non-legacy runtime
+	// adapter (phase 2.5); absent on legacy dispatch.
+	// +optional
+	RuntimeTaskID *string `json:"runtimeTaskID,omitempty"`
 	// attempts counts how many attempts have been started.
 	// +optional
 	Attempts int32 `json:"attempts,omitempty"`
