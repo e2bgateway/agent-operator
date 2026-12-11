@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
+	rtctrl "github.com/e2bgateway/agent-operator/pkg/agentruntime"
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 	tool "github.com/e2bgateway/agent-operator/pkg/tool"
 )
@@ -77,6 +78,10 @@ func TestMain(m *testing.M) {
 	if err := (&tool.AgentToolReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme()}).SetupWithManager(mgr); err != nil {
 		panic(err)
 	}
+	// Runtime-gate tests need referenced AgentRuntimes to become Ready.
+	if err := (&rtctrl.AgentRuntimeReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme()}).SetupWithManager(mgr); err != nil {
+		panic(err)
+	}
 	ctx, cancel = context.WithCancel(context.Background())
 	go func() {
 		if err := mgr.Start(ctx); err != nil {
@@ -106,4 +111,19 @@ func eventually(t *testing.T, timeout time.Duration, cond func() bool) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	t.Fatal("condition not met within timeout")
+}
+
+// pokeStatus applies mutate to the live version of obj and writes its status,
+// re-Getting and retrying on conflict. Reconcilers on the shared manager write
+// status concurrently, so a one-shot Get+Update can lose the resourceVersion
+// race and fail the test spuriously (pattern: pkg/task suite helper).
+func pokeStatus[T client.Object](t *testing.T, obj T, mutate func(T)) {
+	t.Helper()
+	eventually(t, 15*time.Second, func() bool {
+		if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+			return false
+		}
+		mutate(obj)
+		return k8sClient.Status().Update(ctx, obj) == nil
+	})
 }

@@ -32,7 +32,8 @@ type AgentSessionSpecApplyConfiguration struct {
 	// environmentRef references the AgentEnvironment this session runs in.
 	// Setting it (or execution) opts the session into the event-mode lifecycle.
 	EnvironmentRef *v1.LocalObjectReference `json:"environmentRef,omitempty"`
-	// runtimeRef references an AgentRuntime (reserved for phase 2.5).
+	// runtimeRef references an AgentRuntime overriding the agent's runtime for
+	// tasks bound to this session (resolved since phase 2.5).
 	RuntimeRef *v1.LocalObjectReference `json:"runtimeRef,omitempty"`
 	// input carries the initial user message.
 	Input *SessionInputApplyConfiguration `json:"input,omitempty"`

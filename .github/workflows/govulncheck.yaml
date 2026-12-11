@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      # This repo has 4 Go modules; govulncheck only scans one module per run,
+      # This repo has 5 Go modules; govulncheck only scans one module per run,
       # so use work-dir to scan each module separately.
       matrix:
         module:
@@ -27,6 +27,8 @@ jobs:
             dir: pkg/apis
           - name: client
             dir: pkg/client
+          - name: sdk
+            dir: pkg/sdk
           - name: scripts
             dir: scripts
             scan: module
@@ -71,5 +73,5 @@ jobs:
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: govulncheck-${{ matrix.module.name }}.sarif
-          # Per-module category so the four uploads do not overwrite each other.
+          # Per-module category so the five uploads do not overwrite each other.
           category: govulncheck-${{ matrix.module.name }}

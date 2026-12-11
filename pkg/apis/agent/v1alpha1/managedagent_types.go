@@ -32,6 +32,8 @@ const (
 	ConditionToolNotFound       = "ToolNotFound"
 	ConditionInvalidSpec        = "InvalidSpec"
 	ConditionRuntimeUnreachable = "RuntimeUnreachable"
+	// ConditionRuntimeReady reports that spec.runtimeRef resolves to a Ready AgentRuntime.
+	ConditionRuntimeReady = "RuntimeReady"
 	// ConditionSandboxCRDNotInstalled reports that spec.sandbox is set but
 	// the agent-sandbox CRDs are absent from the cluster.
 	ConditionSandboxCRDNotInstalled = "SandboxCRDNotInstalled"
@@ -269,7 +271,7 @@ type ManagedAgentSpec struct {
 	// +optional
 	Harness *HarnessSpec `json:"harness,omitempty"`
 	// runtimeRef references an AgentRuntime describing the agent implementation
-	// (reserved; the AgentRuntime CRD arrives in phase 2.5).
+	// (resolved since phase 2.5; absent means the legacy-http runtime contract).
 	// +optional
 	RuntimeRef *corev1.LocalObjectReference `json:"runtimeRef,omitempty"`
 	// environmentRef references the default AgentEnvironment for sessions.

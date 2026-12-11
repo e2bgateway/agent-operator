@@ -316,7 +316,7 @@ spec:
               runtimeRef:
                 description: |-
                   runtimeRef references an AgentRuntime describing the agent implementation
-                  (reserved; the AgentRuntime CRD arrives in phase 2.5).
+                  (resolved since phase 2.5; absent means the legacy-http runtime contract).
                 properties:
                   name:
                     default: ""

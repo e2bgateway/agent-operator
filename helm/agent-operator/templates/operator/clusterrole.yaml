@@ -35,6 +35,7 @@ rules:
   - agentpolicies
   - agentquotas
   - agentrevisions
+  - agentruntimes
   - agentsessions
   - agenttasks
   - agenttools
@@ -54,6 +55,7 @@ rules:
   - agentpolicies/status
   - agentquotas/status
   - agentrevisions/status
+  - agentruntimes/status
   - agentsessions/status
   - agenttasks/status
   - agenttools/status

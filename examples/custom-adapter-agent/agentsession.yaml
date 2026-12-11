@@ -1,0 +1,7 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentSession
+metadata:
+  name: adapter-query-session
+  namespace: default
+spec:
+  agentRef: {name: adapter-agent}

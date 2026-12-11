@@ -38,8 +38,8 @@ see [docs/architecture.md](docs/architecture.md).
 
 ## Features
 
-- **8 CRDs** — ManagedAgent, AgentTask, AgentSession, AgentEnvironment,
-  AgentTool, AgentRevision, AgentPolicy, AgentQuota.
+- **9 CRDs** — ManagedAgent, AgentTask, AgentSession, AgentEnvironment,
+  AgentTool, AgentRevision, AgentPolicy, AgentQuota, AgentRuntime.
 - **Dual-track sessions** — legacy PVC-backed continuity (Active/Idle) or
   event-mode lifecycle (pause/resume/cancel/expiry) with task session modes
   (append-to-session, create-session, interrupt).
@@ -91,7 +91,7 @@ More examples: event-mode sessions, environments, policies, quotas,
 sandbox templates and the builtin tool catalog under `examples/legacy-http-agent/`.
 See [examples/README.md](examples/README.md) for the per-type example index.
 
-For the full kind-based e2e suite (10 tests) see [test/e2e](test/e2e) and
+For the full kind-based e2e suite (14 tests) see [test/e2e](test/e2e) and
 [TESTING.md](TESTING.md):
 
 ```bash
@@ -101,11 +101,14 @@ make e2e
 ## CRD overview
 
 All kinds live in `agent.managed.io/v1alpha1` (details:
-[docs/architecture.md §3](docs/architecture.md#3-api-surface-agentmanagediov1alpha1)).
+[docs/architecture.md §3](docs/architecture.md#3-api-surface-agentmanagediov1alpha1);
+relationship diagram and per-kind reference:
+[docs/crd-relationships.md](docs/crd-relationships.md)).
 
 | Kind | Purpose |
 | --- | --- |
 | `ManagedAgent` | Agent workload: image, model, tools, sandbox, storage, policy and environment/session defaults. |
+| `AgentRuntime` | Reusable runtime protocol description (legacy-http / a2a / agentscope / custom); pod port or external endpoint. |
 | `AgentTask` | One-shot task: input, retry, timeout, callback, usage; session execution modes. |
 | `AgentSession` | Dual-track session: legacy PVC continuity or event-mode lifecycle state machine. |
 | `AgentEnvironment` | Reusable execution environment: sandbox template, network boundary, lifecycle/cleanup policy. |
@@ -117,6 +120,7 @@ All kinds live in `agent.managed.io/v1alpha1` (details:
 ## Documentation
 
 - [docs/architecture.md](docs/architecture.md) — implemented architecture, control loops, event store.
+- [docs/crd-relationships.md](docs/crd-relationships.md) — CRD relationship diagram and per-kind reference.
 - [docs/managed-agents-spec.md](docs/managed-agents-spec.md) — Claude Managed Agents capability mapping and contracts.
 - [docs/unimplemented-features.md](docs/unimplemented-features.md) — reserved fields, known limitations, roadmap.
 - [Documentation/api-reference.md](Documentation/api-reference.md) — generated CRD API reference.
@@ -137,7 +141,7 @@ Common make targets:
 | `make lint` | golangci-lint (prom-op linter set + gci). |
 | `make check-api` | kube-api-linter (Kubernetes API conventions). |
 | `make helm-sync` | Sync `config/` into the helm chart + `bundle.yaml` (CI drift-gated). |
-| `make e2e` | Build images, provision kind, run the 10-test e2e suite. |
+| `make e2e` | Build images, provision kind, run the 14-test e2e suite. |
 
 Build tools (controller-gen, setup-envtest, golangci-lint, code-generator)
 are pinned in the standalone `scripts/` module (`scripts/go.mod` +

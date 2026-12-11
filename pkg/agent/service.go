@@ -46,3 +46,23 @@ func BuildService(a *agentv1alpha1.ManagedAgent) *corev1.Service {
 		},
 	}
 }
+
+// WithRuntimePort additively exposes the AgentRuntime protocol port on an
+// agent Service so gateway HTTPRoutes can target native protocols. A port
+// equal to RuntimePort is a no-op (the legacy port already covers it).
+func WithRuntimePort(svc *corev1.Service, port int32) *corev1.Service {
+	if port == RuntimePort {
+		return svc
+	}
+	for i := range svc.Spec.Ports {
+		if svc.Spec.Ports[i].Name == "runtime" {
+			svc.Spec.Ports[i].Port = port
+			svc.Spec.Ports[i].TargetPort = intstr.FromInt32(port)
+			return svc
+		}
+	}
+	svc.Spec.Ports = append(svc.Spec.Ports, corev1.ServicePort{
+		Name: "runtime", Port: port, TargetPort: intstr.FromInt32(port),
+	})
+	return svc
+}

@@ -32,6 +32,8 @@ import (
 func ForKind(kind schema.GroupVersionKind) interface{} {
 	switch kind {
 	// Group=agent.managed.io, Version=v1alpha1
+	case v1alpha1.SchemeGroupVersion.WithKind("A2AOptions"):
+		return &agentv1alpha1.A2AOptionsApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("AgentEndpoints"):
 		return &agentv1alpha1.AgentEndpointsApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("AgentEnvironment"):
@@ -58,6 +60,14 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &agentv1alpha1.AgentRevisionSpecApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("AgentRevisionStatus"):
 		return &agentv1alpha1.AgentRevisionStatusApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("AgentRuntime"):
+		return &agentv1alpha1.AgentRuntimeApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("AgentRuntimeSpec"):
+		return &agentv1alpha1.AgentRuntimeSpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("AgentRuntimeStatus"):
+		return &agentv1alpha1.AgentRuntimeStatusApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("AgentScopeOptions"):
+		return &agentv1alpha1.AgentScopeOptionsApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("AgentSession"):
 		return &agentv1alpha1.AgentSessionApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("AgentSessionSpec"):
@@ -88,6 +98,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &agentv1alpha1.CredentialPolicyApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("CredentialSecretRef"):
 		return &agentv1alpha1.CredentialSecretRefApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("CustomOptions"):
+		return &agentv1alpha1.CustomOptionsApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("EgressRule"):
 		return &agentv1alpha1.EgressRuleApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("EnvironmentCredentials"):

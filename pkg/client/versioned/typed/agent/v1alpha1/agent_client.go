@@ -32,6 +32,7 @@ type AgentV1alpha1Interface interface {
 	AgentPoliciesGetter
 	AgentQuotasGetter
 	AgentRevisionsGetter
+	AgentRuntimesGetter
 	AgentSessionsGetter
 	AgentTasksGetter
 	AgentToolsGetter
@@ -57,6 +58,10 @@ func (c *AgentV1alpha1Client) AgentQuotas(namespace string) AgentQuotaInterface 
 
 func (c *AgentV1alpha1Client) AgentRevisions(namespace string) AgentRevisionInterface {
 	return newAgentRevisions(c, namespace)
+}
+
+func (c *AgentV1alpha1Client) AgentRuntimes(namespace string) AgentRuntimeInterface {
+	return newAgentRuntimes(c, namespace)
 }
 
 func (c *AgentV1alpha1Client) AgentSessions(namespace string) AgentSessionInterface {

@@ -1,0 +1,8 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentRuntime
+metadata:
+  name: a2a-runtime
+  namespace: default
+spec:
+  protocol: a2a
+  port: 9000

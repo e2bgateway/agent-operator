@@ -1,6 +1,0 @@
-FROM python:3.12-slim
-WORKDIR /app
-COPY common/shim/contract_shim.py ./
-COPY custom-adapter-agent/adapter.py ./
-EXPOSE 8080
-CMD ["python", "adapter.py"]

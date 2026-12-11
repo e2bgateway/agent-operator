@@ -76,8 +76,7 @@ sessions PVC. The agent's system prompt mirrors `spec.systemPrompt`.
 The shim runs each task in its own thread, but the AutoGen model client is
 async (`AsyncAnthropic` under the hood). Calling `asyncio.run()` per task
 would give every turn a fresh event loop while the httpx connection pool
-stays bound to the old (closed) loop. Instead — exactly as in the
-[AgentScope example](../agentscope-agent/agent.py) — one **persistent
+stays bound to the old (closed) loop. Instead, one **persistent
 event loop** runs in a background thread, and every task submits its
 coroutine with `asyncio.run_coroutine_threadsafe`. All per-session agents
 share the one model client, which is safe because every call runs on that

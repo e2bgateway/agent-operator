@@ -6,6 +6,7 @@ metadata:
 spec:
   image: example-agentscope:dev
   replicas: 1
+  runtimeRef: {name: agentscope-runtime}
   model:
     endpoint: __MODEL_ENDPOINT__
     name: __MODEL_NAME__

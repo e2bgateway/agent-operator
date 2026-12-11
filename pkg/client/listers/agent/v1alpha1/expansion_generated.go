@@ -50,6 +50,14 @@ type AgentRevisionListerExpansion interface{}
 // AgentRevisionNamespaceLister.
 type AgentRevisionNamespaceListerExpansion interface{}
 
+// AgentRuntimeListerExpansion allows custom methods to be added to
+// AgentRuntimeLister.
+type AgentRuntimeListerExpansion interface{}
+
+// AgentRuntimeNamespaceListerExpansion allows custom methods to be added to
+// AgentRuntimeNamespaceLister.
+type AgentRuntimeNamespaceListerExpansion interface{}
+
 // AgentSessionListerExpansion allows custom methods to be added to
 // AgentSessionLister.
 type AgentSessionListerExpansion interface{}

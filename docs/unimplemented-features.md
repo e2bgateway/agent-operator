@@ -12,20 +12,6 @@ boundary.
 
 ## 1. Phased roadmap (not yet implemented)
 
-### Phase 2.5 — AgentRuntime + runtime adapters
-
-- **AgentRuntime CRD + controller**: a reusable description of an agent
-  implementation (protocol, endpoint, adapter). `ManagedAgent.spec.runtimeRef`
-  and `AgentSession.spec.runtimeRef` are reserved placeholders; nothing
-  resolves them today. The only runtime path is legacy-http (§5 of the
-  architecture doc).
-- **Adapter registry**: A2A, AgentScope, and custom-protocol adapters mapping
-  their task/message contracts onto the operator's dispatch + event model.
-- **SDK**: client SDK for the platform API surface (sessions/events) beyond
-  the raw Event API.
-- **Mock servers**: protocol-faithful mock A2A/AgentScope servers for
-  envtest/e2e, analogous to `pkg/mockruntime` for legacy-http.
-
 ### Phase 3 — platform-harness
 
 - **platform-harness mode**: `ManagedAgent.spec.harness` (inline image,
@@ -38,10 +24,14 @@ boundary.
   `model.parameters` are recorded and rendered into snapshots but the runtime
   config still carries only the model name; provider-specific request
   handling belongs to the harness/model adapter.
-- **Harness event production + consumption**: assistant.message /
-  assistant.thinking.* / tool.call.* / harness.* event type constants exist
-  in `pkg/events` but nothing produces them; the harness consuming
-  user.message events and driving the session is Phase 3.
+- **Harness event production + consumption**: `assistant.message` is
+  produced by the task controller on runtimeRef task success when the
+  runtime still resolves (Phase 2.5, best-effort post-success);
+  assistant.thinking.* / tool.call.* / harness.*
+  constants exist in `pkg/events` but nothing produces them. The harness
+  consuming user.message events and driving the session is Phase 3 —
+  append-to-session still only stores the event, it never reaches the
+  runtime.
 - **Checkpoint-driven wake/recovery**: checkpoint store/API exists and is
   hardened (redaction + offload), but no component creates checkpoints from
   agent state, `status.lastCheckpointID` is never set, and
@@ -104,7 +94,6 @@ additive.
 
 | Field | State |
 | --- | --- |
-| `ManagedAgent.spec.runtimeRef` | reserved (AgentRuntime CRD, Phase 2.5) |
 | `ManagedAgent.spec.harness` (incl. `harness.ref`) | reserved (platform-harness, Phase 3); inline fields are the intended first path, `ref` a later CRD |
 | `ManagedAgent.spec.systemPromptRef` | reserved — config rendering reads only `spec.systemPrompt` |
 | `ManagedAgent.spec.quotaRef` | recorded for governance; admission always reads the namespace's `default` AgentQuota |
@@ -112,7 +101,6 @@ additive.
 | Conditions `HarnessReady` / `EnvironmentReady` / `ToolsReady` / `PolicyAccepted` | constants declared, never set |
 | `ManagedAgent.spec.model.provider` / `.parameters` | recorded + snapshotted; runtime config carries only the model name |
 | `ManagedAgent.spec.storage.retainOnDelete` | inert: the session PVC always carries a controller ownerReference and is garbage-collected with the agent |
-| `AgentSession.spec.runtimeRef` | reserved (Phase 2.5) |
 | `AgentSession.spec.input.initialMessage` | recorded (create-session fills it from the task input) but never enqueued into the event stream |
 | `AgentSession.spec.execution` sub-fields | presence opts into event-mode; mode/streamProtocol/interruptible/resumable/autoStart do not change behavior |
 | `AgentSession.spec.retention`, `.callback` | reserved (Phase 3) |
@@ -179,6 +167,29 @@ Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
 - **`--event-api-disabled` falls back to legacy dispatch for session-mode
   tasks**: with no store configured, `execution.mode` is ignored and the task
   dispatches to the runtime (the mode fields still validate).
+- **Non-legacy pod selection has no load signal**: a2a/agentscope/custom
+  pod-mode dispatch picks the session's BoundPod when Ready, else the first
+  Ready pod — the `GET /tasks` in-flight load signal is legacy-http only.
+- **agentscope/custom in-flight jobs are in-memory**: the shared JobRegistry
+  lives in the operator process; a restart loses running jobs and Poll
+  returns ErrTaskNotFound. With the default maxRetries=0 the task ends
+  terminal Failed; with retries configured it re-dispatches as a fresh
+  submit (no dedupe of remote side effects).
+  A2A tasks survive restarts: the remote handle (`status.runtimeTaskID`) and
+  the `agent.managed.io/runtime-target` annotation reconstruct the poll
+  target.
+- **Assistant append is best-effort post-success**: a succeeded runtimeRef
+  task appends `assistant.message` after the status write, only when the
+  AgentRuntime still resolves at success time — poll-time resolution is
+  lenient, so a runtime deleted/not-Ready mid-task (the annotation-survival
+  scenario) skips the append. A store failure also drops the event (the
+  task stays Succeeded, no retry — the terminal short-circuit never
+  re-polls). The `task-assistant:<UID>` idempotency key dedupes any
+  re-append.
+- **AgentScope adapter is terminal-event scoped**: only the completed
+  content frames and the terminal response are aggregated into the task
+  output; intermediate SSE deltas are not streamed into the event store
+  (Phase 3 harness streaming).
 
 ## 4. Open review minors
 
@@ -211,6 +222,16 @@ completed-history summary below. Still open:
   rendering + HTTPStore; session lifecycle events + pointers +
   EventStoreReady recovery; task session modes; kind e2e event-mode +
   OpenAPI.
+- **Phase 2.5 (all complete)**: AgentRuntime CRD + controller (Ready
+  condition, port/endpoint CEL + re-check); runtimeRef resolution
+  (session > agent > legacy) with RuntimeReady/RuntimeNotReady gates;
+  adapter registry (legacy-http/a2a/agentscope/custom) + JobRegistry;
+  pod/external dispatch modes, runtime-target annotation survival,
+  status.runtimeTaskID; best-effort assistant.message on task success;
+  agent/task/session/runtime cross-watches; protocol mocks
+  (pkg/mocka2a/mockagentscope/mockcustom) + mock-runtime `--protocol`;
+  pkg/sdk Go module; query-cli + a2a/agentscope/custom native examples;
+  e2e 10 → 14 tests (native runtime dispatch). Declared boundaries: §3.
 - **Phase 2 review minors (all complete)**: memory O(1) indexing;
   LimitingStore orphan cleanup / PathEscape keys / no HTML re-escape / atomic
   filesystem Put; postgres LISTEN/NOTIFY + pool tuning + rate-limited error

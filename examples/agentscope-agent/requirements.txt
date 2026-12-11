@@ -8,3 +8,6 @@ tqdm==4.70.1
 # agentscope imports sqlalchemy.ext.asyncio at package load; sqlalchemy 2.1
 # made greenlet optional, so it must be requested explicitly.
 greenlet==3.5.6
+# Native serving stack: AgentApp exposes POST /process (Agent API SSE).
+# Latest stable at conversion time; verified against agentscope 1.0.21.
+agentscope-runtime==1.1.6.post2

@@ -169,11 +169,13 @@ test: test-unit ## Run unit tests with coverage.
 .PHONY: test-unit
 test-unit: generate manifests ## Run unit tests with coverage.
 	go test ./pkg/... ./internal/... -coverprofile cover.out
+	cd pkg/sdk && go test ./... -coverprofile cover-sdk.out
+	go test ./examples/common/query-cli/...
 
 .PHONY: test-envtest
 test-envtest: generate manifests $(SETUP_ENVTEST) ## Run envtest integration tests.
 	$(SETUP_ENVTEST) use $(ENVTEST_K8S_VERSION) || $(SETUP_ENVTEST) use -i $(ENVTEST_K8S_VERSION)
-	KUBEBUILDER_ASSETS=$$($(SETUP_ENVTEST) use -i $(ENVTEST_K8S_VERSION) -p path) go test ./pkg/agent/... ./pkg/tool/... ./pkg/task/... ./pkg/governance/... ./pkg/apiscompat/... ./pkg/environment/... ./pkg/eventapi/... -count=1
+	KUBEBUILDER_ASSETS=$$($(SETUP_ENVTEST) use -i $(ENVTEST_K8S_VERSION) -p path) go test ./pkg/agent/... ./pkg/tool/... ./pkg/task/... ./pkg/governance/... ./pkg/apiscompat/... ./pkg/environment/... ./pkg/eventapi/... ./pkg/agentruntime/... -count=1
 
 .PHONY: envtest
 envtest: test-envtest ## Alias for test-envtest (kept for existing workflows).

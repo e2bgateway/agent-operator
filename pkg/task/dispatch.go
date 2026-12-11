@@ -36,10 +36,21 @@ var (
 type Dispatcher struct {
 	Runtime *runtime.Client
 	URLFor  func(pod *corev1.Pod) string
+	// Adapters routes runtimeRef dispatch by protocol; nil keeps legacy-only
+	// behavior.
+	Adapters *runtime.AdapterSet
+	// RuntimeURLFor builds the protocol base URL for a pod; injectable like
+	// URLFor. nil means DefaultRuntimeURL.
+	RuntimeURLFor func(pod *corev1.Pod, port int32) string
 }
 
 func DefaultURL(pod *corev1.Pod) string {
 	return fmt.Sprintf("http://%s:%d", pod.Status.PodIP, agent.RuntimePort)
+}
+
+// DefaultRuntimeURL addresses the protocol port on the pod's own IP.
+func DefaultRuntimeURL(pod *corev1.Pod, port int32) string {
+	return fmt.Sprintf("http://%s:%d", pod.Status.PodIP, port)
 }
 
 func podReady(p *corev1.Pod) bool {

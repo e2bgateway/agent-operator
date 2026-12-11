@@ -9,7 +9,9 @@ This document describes what is implemented today. The Claude Managed Agents
 compatibility model (capability mapping, contracts, compatibility guarantees)
 lives in [managed-agents-spec.md](managed-agents-spec.md); everything known but
 not yet implemented is tracked in
-[unimplemented-features.md](unimplemented-features.md).
+[unimplemented-features.md](unimplemented-features.md). A per-kind CRD
+reference with the relationship diagram lives in
+[crd-relationships.md](crd-relationships.md).
 
 ## 1. System overview
 
@@ -17,7 +19,7 @@ not yet implemented is tracked in
 
 *Platform-level context: Agent Gateway entry, agent-operator control plane,
 data-plane execution, Kubernetes foundation. (Chinese-labeled; predates
-AgentEnvironment — it shows 7 CRDs, the current surface has 8, see §3.)*
+AgentEnvironment — it shows 7 CRDs, the current surface has 9, see §3.)*
 The ASCII diagram below is the operator-internal view.
 
 ```
@@ -33,6 +35,7 @@ The ASCII diagram below is the operator-internal view.
  AgentEnvironment ─► │ env ctrl ─────► template/network gates + egress NP │
  AgentPolicy ──────► │ governance ───► tool whitelist + egress NP         │
  AgentQuota ───────► │ governance ───► admission budgets                  │
+ AgentRuntime ─────► │ runtime ctrl ─► protocol description Ready gate    │
  AgentRevision ◄───► │ revision snapshot/rollback (in agent ctrl)         │
                      │ eventapi ─────► event-api Deployment/Service/      │
                      │                 ingress NP (SSA, drift re-apply)   │
@@ -98,10 +101,20 @@ pkg/
   eventapi/        operator-rendered agent-event-api singleton (leader-elected
                    SSA Runnable: Deployment + Service + ingress NP, drift re-apply)
   apiscompat/      envtest CRD schema compatibility suites (session,
-                   task/tool, environment, validation hardening)
+                   task/tool, agentruntime, environment, validation
+                   hardening)
   governance/      AgentPolicy + AgentQuota reconcilers (admission gates)
-  runtime/         HTTP client for the runtime contract
+  agentruntime/    AgentRuntime reconciler (Ready condition, agent/session
+                   watches)
+  runtime/         runtime-contract HTTP client + protocol adapter registry
+                   (legacy-http/a2a/agentscope/custom), async JobRegistry,
+                   runtimeRef/target resolution
   mockruntime/     in-process reference runtime for tests
+  mocka2a/         in-process A2A v0.3 JSON-RPC mock for tests
+  mockagentscope/  in-process agentscope Agent API SSE mock for tests
+  mockcustom/      in-process custom-contract mock for tests
+  sdk/             SEPARATE MODULE: Go client SDK — sessions/tasks via
+                   pkg/client, events via the Event API (HTTP/SSE)
   toolserver/      tool handlers (bash/read/write/edit/glob/grep/web-fetch/
                    web-search/todo-write/mark-artifacts), MCP adapter,
                    SafePath workspace containment, SSRF guard, config hot reload
@@ -117,10 +130,12 @@ hack/              e2e.sh, kind-smoke.sh, install-agent-sandbox.sh,
                    helm-sync.sh, boilerplate
 scripts/           standalone tools module (go.mod/go.sum + build-tag
                    tools.go), generate-bundle.sh
-test/              e2e suite + framework (kind-based; legacy + event-mode)
+test/              e2e suite + framework (kind-based; legacy + event-mode +
+                   native runtime dispatch)
 examples/          eight *-agent dirs, one per integration type (index:
                    examples/README.md); common/ holds shared kind helpers,
-                   the python contract shim and the example agent gateway;
+                   the python contract shim, the example agent gateway and
+                   query-cli (SDK synchronous query front end);
                    legacy-http-agent/ holds the HTTP-contract manifests
                    (agent, tools, builtin catalog, policy, quota,
                    sandboxtemplate, environment, event-mode session) plus
@@ -132,7 +147,9 @@ examples/          eight *-agent dirs, one per integration type (index:
 ```
 github.com/e2bgateway/agent-operator          (main module)
   ├── replace pkg/apis   => ./pkg/apis        (API types only, k8s deps)
-  └── replace pkg/client => ./pkg/client      (generated client; requires pkg/apis)
+  ├── replace pkg/client => ./pkg/client      (generated client; requires pkg/apis)
+  └── replace pkg/sdk    => ./pkg/sdk         (Go client SDK)
+github.com/e2bgateway/agent-operator/pkg/sdk  (SDK module; replaces apis/client)
 github.com/e2bgateway/agent-operator/scripts  (standalone build-tools module)
 ```
 
@@ -151,16 +168,17 @@ labels and the environment label are mirrored inline). `pkg/task` imports
 
 ## 3. API surface (agent.managed.io/v1alpha1)
 
-Eight CRDs. "Reserved" fields validate and are snapshotted but have no
+Nine CRDs. "Reserved" fields validate and are snapshotted but have no
 controller behavior yet — the full list is in
 [unimplemented-features.md](unimplemented-features.md).
 
 | Kind | Purpose | Key status |
 | --- | --- | --- |
-| ManagedAgent | agent workload definition (image, model, tools, sandbox, storage, policyRef; harness, environmentRef, sessionDefaults, systemPromptRef/runtimeRef/quotaRef reserved) | phase, readyReplicas, currentRevision, conditions; harness/environment/endpoints summaries reserved |
+| ManagedAgent | agent workload definition (image, model, tools, sandbox, storage, policyRef, environmentRef, sessionDefaults, runtimeRef; harness, systemPromptRef/quotaRef reserved) | phase, readyReplicas, currentRevision, conditions (incl. RuntimeReady); harness/environment/endpoints summaries reserved |
+| AgentRuntime | reusable runtime description: protocol (legacy-http/a2a/agentscope/custom), pod port or external endpoint (exactly one), per-protocol options, timeoutSeconds | conditions (Ready), observedGeneration |
 | AgentTool | tool registry entry: http / mcp / shell / builtin; enabled, approvalPolicy; version/capability/execution/audit recorded (capability/execution/audit not yet enforced) | ready, InvalidSpec condition; builtin policies rendered to toolserver config |
 | AgentTask | one-shot task: input (opaque RawExtension), retry, timeout, callback, environmentRef, execution (legacy / append-to-session / create-session, interrupt) | phase (Pending/Running/Succeeded/Failed/Timeout), attempts, output, usage, event pointers as output for session modes, conditions (QuotaExceeded/SessionNotRunning/EnvironmentNotReady/…) |
-| AgentSession | dual-track: legacy PVC continuity (Active/Idle) + event-mode state machine opted into via environmentRef/execution, driven by desiredState (Running/Paused/Cancelled) | phase (Pending/Starting/Running/Paused/Resuming, recoverable Failed, terminal Completed/Cancelled/Expired), sandbox (name/phase/endpoint), event pointers (sessionID/eventSequence/lastEventID/lastCheckpointID), usage, expiryTime snapshot, conditions (incl. EventStoreReady) |
+| AgentSession | dual-track: legacy PVC continuity (Active/Idle) + event-mode state machine opted into via environmentRef/execution, driven by desiredState (Running/Paused/Cancelled); runtimeRef overrides the agent's runtime for bound tasks | phase (Pending/Starting/Running/Paused/Resuming, recoverable Failed, terminal Cancelled/Expired; Completed reserved), sandbox (name/phase/endpoint), event pointers (sessionID/eventSequence/lastEventID/lastCheckpointID), usage, expiryTime snapshot, conditions (incl. EventStoreReady) |
 | AgentEnvironment | reusable execution environment: mode, sandbox templateRef, network boundary (allowedCIDRs enforced, allowedDomains recorded), lifecycle (idleTimeout/maxLifetime/cleanupPolicy); credentials/filesystem/resources recorded | phase (Ready/Degraded), sandboxTemplateReady, networkPolicyReady, conditions |
 | AgentRevision | immutable spec snapshot `<agent>-rev-<n>` (full ManagedAgentSpec JSON — new spec fields are covered automatically) | hash-deduplicated, pruned to revisionHistoryLimit |
 | AgentPolicy | selector + allowedTools whitelist + deniedTools + CIDR egress rules; allowedEgressDomains/session/harness/credentials/approvals recorded | appliedAgents; NetworkPolicies rendered |
@@ -172,7 +190,7 @@ prom-op linters). Documented exemptions: `nobools` (AgentToolSpec.Enabled
 contract; conditions migration would be breaking). Conventions that shape the
 types: durations are `*Seconds int64` (`nodurations`), temperature/cost are
 decimal strings (`nofloats`), no map fields (`nomaps`), every field carries
-+optional/+required markers, status fields are all optional, and all eight
++optional/+required markers, status fields are all optional, and all nine
 kinds' `conditions` are `+listType=map`/`+listMapKey=type`. Cross-field rules
 are CEL `XValidation` on AgentTaskSpec (§4, task session modes). New numeric
 fields carry `Minimum=1`; `ModelParameters.Temperature` carries a decimal
@@ -200,7 +218,9 @@ Reconcile order (`controller.go`):
    CreateOrUpdate (PVC spec is immutable: populated only on create);
    StatefulSet and both Services (headless + ClusterIP) via server-side apply
    (field manager `agent-operator`, force ownership) so API-server defaults
-   survive and steady-state reconciles issue no full-spec updates.
+   survive and steady-state reconciles issue no full-spec updates. A resolved
+   pod-mode AgentRuntime (`spec.port`) additively exposes the protocol port
+   on both Services (`WithRuntimePort`); external mode leaves them unchanged.
    ResourceCaps overlay the built workload, never the spec — revision
    snapshots keep the user's declared resources.
 6. **Revisions** (`revision.go`) — `SpecHash` is fnv64a over the whole spec
@@ -210,8 +230,12 @@ Reconcile order (`controller.go`):
    current revision is always kept). The `agent.managed.io/rollback-to`
    annotation restores a snapshot's spec and clears the annotation in the
    same Update.
-7. **Status** — phase Ready when `readyReplicas == spec.replicas`, else
-   Pending.
+7. **Status** — phase Ready when `readyReplicas == spec.replicas` AND the
+   RuntimeReady gate passes, else Pending. With `spec.runtimeRef` set, the
+   referenced AgentRuntime must resolve and be Ready (condition
+   `RuntimeReady`, reason RuntimeNotReady otherwise); without a ref the
+   condition is absent. AgentRuntime changes wake referencing agents
+   (`mapRuntimeToAgents`).
 
 `BuildConfigMap` (`config.go`) renders `config.yaml`: systemPrompt, model
 name, outputFilter, and one entry per tool after filtering (enabled=false →
@@ -225,6 +249,16 @@ unit-tested without a cluster. The StatefulSet mounts the ConfigMap at
 `/etc/agent` and the shared session PVC at `/data/sessions`, and passes
 `AGENT_MODEL_ENDPOINT`/`AGENT_MODEL_NAME`/`AGENT_CONFIG_PATH`/
 `AGENT_SESSION_DIR` (+ `AGENT_MODEL_API_KEY` from the Secret ref when set).
+
+### AgentRuntime (pkg/agentruntime)
+
+Description-only reconciler: CEL rejects invalid shapes at admission
+(exactly one of port/endpoint; option blocks match the protocol), and the
+controller re-checks port/endpoint exclusivity so pre-webhook objects still
+surface a truthful Ready condition (Ready=True/Valid or
+False/InvalidSpec) + observedGeneration. No children, no requeue. Watches
+ManagedAgents/AgentSessions so referencing objects wake the runtime; the
+agent/task/session controllers watch AgentRuntime in the reverse direction.
 
 ### AgentTool (pkg/tool)
 
@@ -245,6 +279,11 @@ Legacy dispatch path (`controller.go`, `dispatch.go`):
   resolve (SessionNotFound); an event-mode session must pass the session gate
   (below); quota admission `CheckQuota(addTasks=1)` (QuotaExceeded — denied
   tasks never dispatch).
+- **Runtime gate** (first in `dispatch`): `session.runtimeRef` >
+  `agent.runtimeRef` > legacy default. An unresolvable or not-Ready
+  AgentRuntime requeues with RuntimeNotReady — never a silent legacy
+  fallback. AgentRuntime edits/deletes wake referencing non-terminal tasks
+  (`mapRuntimeToTasks`, effective ref = session override > agent).
 - **Session gate / wake-on-task** (`session_mode.go: sessionBlocksDispatch`):
   Running passes; an idle-paused session (phase Paused while desiredState is
   still Running) passes — the binding write refreshes `lastActiveTime` and
@@ -263,26 +302,44 @@ Legacy dispatch path (`controller.go`, `dispatch.go`):
   by the `agent.managed.io/sandbox-wait-start` annotation (RFC3339Nano);
   configuration failures (missing template / absent CRDs) are terminal
   (consume the retry budget), transient API errors requeue.
-- **Dispatch**: `ReadyPods` (label selector, PodReady) → `SelectPod` (session
-  `BoundPod` soft affinity, else the reachable Pod with the fewest in-flight
-  tasks via `GET /tasks`) → idempotent `POST /tasks` with
-  `{taskId, input, session?, sandbox?}` → phase Running, assignedPod/IP,
-  attempts++, fresh StartTime on retries. Session binding writes
-  BoundPod/LastActiveTime/ContextPath; `Active` is written only for legacy
-  sessions — event-mode phases are owned exclusively by the session
-  controller.
+- **Dispatch (no runtimeRef — byte-identical legacy path)**: `ReadyPods`
+  (label selector, PodReady) → `SelectPod` (session `BoundPod` soft affinity,
+  else the reachable Pod with the fewest in-flight tasks via `GET /tasks`) →
+  idempotent `POST /tasks` with `{taskId, input, session?, sandbox?}` →
+  phase Running, assignedPod/IP, attempts++, fresh StartTime on retries.
+  Session binding writes BoundPod/LastActiveTime/ContextPath; `Active` is
+  written only for legacy sessions — event-mode phases are owned exclusively
+  by the session controller.
+- **Adapter dispatch (runtimeRef set, §5)**: pod mode keeps the sandbox gate
+  and selects a pod — legacy-http keeps load-aware `SelectPod`; other
+  protocols use BoundPod affinity else the first Ready pod (no load signal).
+  External mode (`spec.endpoint`) skips sandbox provisioning and pod
+  selection/binding entirely (a replicas-0 agent dispatches fine). The
+  protocol adapter submits; the returned handle lands in
+  `status.runtimeTaskID` and the target (baseURL + protocol) in the
+  `agent.managed.io/runtime-target` annotation, so poll/cancel survive
+  AgentRuntime deletion (a live runtime refreshes options, timeout, pod IP).
 - **Poll** (5s): re-bind a lost session binding; enforce
   `timeoutSeconds` (default 300) with a runtime cancel; pod lost / task lost
   on runtime → Failed + PodLost (retryable); runtime unreachable → requeue;
   succeeded → output + usage + callback, and for event-mode sessions the
   token usage is aggregated into `session.status.usage` with conflict retry
-  (a racing session-controller write cannot drop tokens).
+  (a racing session-controller write cannot drop tokens). Adapter-path tasks
+  poll via the annotation target + `status.runtimeTaskID` handle; pod-loss
+  recovery applies only to pod-mode tasks. A succeeded runtimeRef task bound
+  to an event-mode session appends `assistant.message` (payload = task
+  output, correlationId = task name, idempotency key `task-assistant:<UID>`)
+  best-effort AFTER the status write — only when the AgentRuntime still
+  resolves at success time (poll-time resolution is lenient: a deleted or
+  not-Ready runtime yields nil and the append is skipped); a store failure
+  never fails the task.
 - **Retries** (`finishOrRetry`): `attempts <= maxRetries` → back to Pending
   with a fresh sandbox-wait window and backoff (default 10s); else the final
   phase (Failed/Timeout) + condition + callback.
 - **Deletion**: the `agent.managed.io/task-cleanup` finalizer best-effort
-  cancels the runtime task (`DELETE /tasks/{id}`) before release; terminal
-  tasks release immediately.
+  cancels the runtime task before release — adapter Cancel via the recorded
+  target for runtimeRef tasks (§5), legacy `DELETE /tasks/{id}` otherwise;
+  terminal tasks release immediately.
 - **Callback** (`callback.go`): best-effort POST of
   `{taskId, phase, output, usage}` with optional bearer token from a Secret;
   failure sets CallbackFailed but never changes the phase.
@@ -406,7 +463,8 @@ legacy while carrying the finalizer).
 **Watches**: the session controller maps ManagedAgent/AgentEnvironment
 changes to the event-mode sessions referencing them (directly or via the
 agent default), so reference loss is observed immediately instead of waiting
-for the failure requeue.
+for the failure requeue. AgentRuntime changes re-reconcile the sessions whose
+`spec.runtimeRef` names the changed runtime.
 
 ### AgentPolicy / AgentQuota (pkg/governance)
 
@@ -432,7 +490,9 @@ Sandbox CRD availability is probed at reconcile time via the RESTMapper
 installed and picks the CRDs up dynamically. Only a NoMatch means "absent";
 other discovery errors are transient and backoff-requeue.
 
-## 5. Runtime contract (legacy-http)
+## 5. Runtime contracts and adapters
+
+### legacy-http contract (the default path)
 
 Agent images implement (port 8080, config at `/etc/agent/config.yaml`,
 sessions at `/data/sessions`):
@@ -448,9 +508,86 @@ sessions at `/data/sessions`):
 production); `pkg/mockruntime` is the contract-faithful reference
 implementation behind the `mock-runtime:dev` image used by e2e and the
 examples (idempotent submit, session directory continuity, tool-call
-forwarding). This is the only runtime path implemented today;
-`runtimeRef`/harness selection is reserved
-([managed-agents-spec.md §runtime selection](managed-agents-spec.md)).
+forwarding). Its `--protocol` flag switches the same binary to faithful
+a2a/agentscope/custom mocks (also available in-process as
+`pkg/mocka2a`/`pkg/mockagentscope`/`pkg/mockcustom` for tests).
+
+### Adapter registry (pkg/runtime)
+
+`Adapter` maps a protocol onto `Submit`/`Poll`/`Cancel`;
+`NewAdapterSet(legacyClient)` registers all four protocols and
+`Lookup(protocol)` returns nil for unknown ones. `Poll` returns
+`ErrTaskNotFound` for an unknown handle (the task-lost retry path); `Cancel`
+is idempotent.
+
+| Protocol | Submit | Poll | Cancel | Handle |
+| --- | --- | --- | --- | --- |
+| `legacy-http` | `POST /tasks` (existing Client) | `GET /tasks/{id}` | `DELETE /tasks/{id}` | task name |
+| `a2a` | JSON-RPC `message/send` (`blocking=false`) at `{base}{a2a.path}` (default `/`) | `tasks/get`: completed → text parts of artifacts joined into `output.text` + raw `artifacts`; failed/rejected/canceled → Failed; other states → Running | `tasks/cancel` (unknown/terminal task = success) | remote A2A task id |
+| `agentscope` | async job: `POST {base}{agentscope.processPath}` (default `/process`) with `{input:[{role:user,content}], stream:true, session_id?}`; consumes the SSE stream | JobRegistry: Running until the stream ends; completed content frames aggregate into `output.text`/`output.content`, terminal response carries usage; failed response → Failed | cancel the job context | task name |
+| `custom` | async job: `POST {base}{custom.path}` (default `/tasks`), synchronous contract below | JobRegistry: Running until the response; `error` field → Failed, else Succeeded with `output`/`usage` | cancel the job context | task name |
+
+A2A details: the message carries `contextId` = operator session name,
+`metadata.taskId` = task name; `input.prompt` becomes a text part, other
+input a data part. RPC error -32001 maps to `ErrTaskNotFound`.
+`timeoutSeconds` (default 300) bounds each a2a/agentscope/custom HTTP
+request; legacy-http keeps the client's own timeout.
+
+The async-job adapters (agentscope, custom) share one in-memory
+`JobRegistry` (10-minute TTL on terminal jobs): operator restart loses
+in-flight jobs, Poll then returns `ErrTaskNotFound` and the task-lost retry
+path applies. A2A needs no registry — the remote task id in
+`status.runtimeTaskID` plus the target annotation survive restarts.
+
+### Custom contract definition
+
+One synchronous endpoint, repo-defined:
+
+```
+POST {base}{path}   {"taskId", "input", "session"?: {id, dir}}
+                →   {"output"?, "error"?, "usage"?}
+```
+
+200 with `output` → Succeeded; a non-empty `error` (or non-200) → Failed;
+a 200 with neither output nor error also succeeds (empty output). No
+polling endpoint — the operator wraps the call in a JobRegistry job. The
+adapter marshals the full TaskRequest, so extra fields
+(sandbox/tools/policy) may be present; endpoints ignore unknown fields.
+
+### AgentRuntime coordination
+
+- **Precedence**: `session.spec.runtimeRef` > `agent.spec.runtimeRef` >
+  no ref (byte-identical legacy dispatch). An unresolvable or not-Ready
+  runtime is a RuntimeNotReady requeue, never a silent legacy fallback.
+- **Conditions**: AgentRuntime publishes Ready (port/endpoint exclusivity);
+  ManagedAgent gates its Ready phase on RuntimeReady; AgentTask requeues
+  with RuntimeNotReady / RuntimeUnreachable.
+- **Modes**: `spec.port` = pod mode (protocol port on the agent's own pods,
+  exposed additively on both Services); `spec.endpoint` = external mode —
+  no sandbox provisioning, no pod selection/binding, no pod-loss recovery,
+  and the agent may run replicas 0.
+- **Annotation survival**: dispatch records
+  `agent.managed.io/runtime-target` (JSON `{baseURL, protocol}`); poll and
+  cancel reconstruct the target from it when the AgentRuntime is gone
+  (per-protocol defaults, 10s timeout), and refresh options/pod IP from a
+  live runtime otherwise. `status.runtimeTaskID` carries the remote handle.
+- **Watches**: runtime → referencing agents/sessions (re-gate) and
+  agent/session → runtime (wake); task controller maps runtime changes to
+  non-terminal tasks by effective ref.
+
+### SDK and examples query flow
+
+`pkg/sdk` (separate Go module) is the client for sessions/tasks (Kubernetes
+API via pkg/client) and events (Event API HTTP/SSE). The examples'
+`query-cli` (examples/common/query-cli) is a synchronous front end on
+governed dispatch: it resolves the named AgentSession (auto-creating an
+event-mode session when absent), submits the prompt as a session-bound
+AgentTask in the **default dispatch mode**, waits for the terminal phase,
+and prints `status.output`. It does NOT use append-to-session — that mode
+only stores a `user.message` event until Phase 3 and never reaches the
+runtime. Auto-created sessions stay Pending without an environmentRef, and
+each auto-create yields a fresh generated-name session (no cross-call
+continuity).
 
 ## 6. Tool server
 
@@ -499,7 +636,7 @@ Two paths, one source of truth:
 
 - **kustomize** (`config/default`, `bundle.yaml`): development and GitOps.
   `config/kind-e2e` overlays the toolserver PVC to RWO for kind local-path.
-- **helm** (`helm/agent-operator`): `crds/` (8 CRDs) and ClusterRole rules
+- **helm** (`helm/agent-operator`): `crds/` (9 CRDs) and ClusterRole rules
   are synced from `config/` by `hack/helm-sync.sh` (`make helm-sync`);
   CI fails on drift (`make manifests` + config diff, `git add -N helm/` +
   diff over `helm/` and `bundle.yaml`). Helm installs CRDs but never upgrades
@@ -528,9 +665,9 @@ node — Pod restart loses events; use postgres for anything durable.
 
 | Layer | Tooling | Scope |
 | --- | --- | --- |
-| Unit | go test | pure builders, dispatch logic, tool handlers, goruntime/metrics, session cleanup finalizer (delete/retain/CRD-absent/transient-error); events: shared store contract suite (memory always; postgres gated on EVENTS_POSTGRES_DSN), append-if-absent/replay, redaction, size limits + offload, HTTPStore (against a real httptest handler), event-api handler, eventapi singleton renderer |
-| Integration | envtest (setup-envtest; Makefile default 1.33.x, CI 1.37.x) | reconcilers against a real API server; sandbox status driven by hand; suites: pkg/agent, pkg/tool, pkg/task, pkg/governance, pkg/apiscompat (CRD schema: session, task/tool, environment, validation hardening), pkg/environment (gates, degraded → recovery, NP ownership/TOCTOU), pkg/eventapi (singleton rendering, ingress NP, image pinning); session event-mode lifecycle (Starting → Running, pause/resume, cancel-over-quota, admission retention, expiry snapshot, reference loss) + task dispatch gating / session sandbox reuse / environmentRef template source; session lifecycle events + status pointers + EventStoreReady failure/recovery; task session modes (append-to-session/create-session/interrupt) |
-| e2e | kind + helm install + real images | 10 tests: task, session, pod-loss recovery, builtin tools, file tools, rollback, quota, sandboxed task, MCP adapter, event-mode (environment + session → Running on the real agent-sandbox controller; sandbox Pod environment label matched by the `<env>-egress` NetworkPolicy podSelector; event-api append/list/SSE via in-process port-forward; append-to-session task; pause/resume with lifecycle events in the store) |
+| Unit | go test | pure builders, dispatch logic, tool handlers, goruntime/metrics, session cleanup finalizer (delete/retain/CRD-absent/transient-error); runtime adapters + JobRegistry + protocol mocks, SDK (separate module), query-cli; events: shared store contract suite (memory always; postgres gated on EVENTS_POSTGRES_DSN), append-if-absent/replay, redaction, size limits + offload, HTTPStore (against a real httptest handler), event-api handler, eventapi singleton renderer |
+| Integration | envtest (setup-envtest; Makefile default 1.33.x, CI 1.37.x) | reconcilers against a real API server; sandbox status driven by hand; suites: pkg/agent, pkg/tool, pkg/task, pkg/governance, pkg/apiscompat (CRD schema: session, task/tool, agentruntime, environment, validation hardening), pkg/environment (gates, degraded → recovery, NP ownership/TOCTOU), pkg/eventapi (singleton rendering, ingress NP, image pinning), pkg/agentruntime (Ready condition, watches); session event-mode lifecycle (Starting → Running, pause/resume, cancel-over-quota, admission retention, expiry snapshot, reference loss) + task dispatch gating / session sandbox reuse / environmentRef template source; session lifecycle events + status pointers + EventStoreReady failure/recovery; task session modes (append-to-session/create-session/interrupt); runtimeRef dispatch (pod + external modes, annotation survival, assistant.message) |
+| e2e | kind + helm install + real images | 14 tests: task, session, pod-loss recovery, builtin tools, file tools, rollback, quota, sandboxed task, MCP adapter, event-mode (environment + session → Running on the real agent-sandbox controller; sandbox Pod environment label matched by the `<env>-egress` NetworkPolicy podSelector; event-api append/list/SSE via in-process port-forward; append-to-session task; pause/resume with lifecycle events in the store), native runtime dispatch (pod-mode legacy-http runtimeRef; external a2a/agentscope/custom runtimes on plain mock-runtime Deployments, assistant.message in the event store; custom fail injection → Failed) |
 
 The event-mode kind scenarios cover what envtest cannot: real sandbox Pod
 labels built by the upstream controller from the operator-merged podTemplate,
@@ -544,7 +681,7 @@ KAL), **unit** (`make test-unit`, incl. internal/), **e2e** (kind, helm
 path, agent-sandbox install, full suite via hack/e2e.sh), **actionlint**
 (workflow lint, triggered on `.github/workflows/**` changes),
 **changed-files** (reusable `workflow_call` gate: checks/unit skip
-markdown-only changes), **govulncheck** (all four Go modules, SARIF
+markdown-only changes), **govulncheck** (all five Go modules, SARIF
 uploaded to the Security tab even when findings fail the scan),
 **spell-check** (cspell over md/yaml/yml with a project dictionary in
 `.github/workflows/cspell.json`), **stale** (60/120/180-day issue/PR
@@ -559,7 +696,7 @@ Shared tool versions live in `.github/env` (golang 1.26, kind v0.31.0,
 envtest 1.37.x), imported via `cat .github/env >> $GITHUB_ENV`. All
 actions are SHA-pinned with version comments; test workflows use
 concurrency groups with cancel-in-progress, publish/release serialize
-per ref without cancelling. Dependabot covers all four go modules
+per ref without cancelling. Dependabot covers all five go modules
 (k8s-libs grouped) + GitHub Actions.
 
 ## 10. Engineering conventions (prom-op lineage)
@@ -589,8 +726,10 @@ idempotencyKey/payload/visibility/redaction) and `Checkpoint`
 (checkpointId/sessionId/sequence/state/createdAt). Event IDs are
 `evt_` + 16 random bytes hex; checkpoint IDs `ckpt_`. The type constant set
 covers session lifecycle, user/assistant messages, tool calls (incl.
-approval events), sandbox and harness events — constants for not-yet-produced
-types (assistant/tool/harness) exist for forward compatibility.
+approval events), sandbox and harness events. `assistant.message` is
+produced by the task controller on runtimeRef task success when the runtime
+still resolves (§4); constants for not-yet-produced types
+(assistant.thinking/tool/harness) exist for forward compatibility.
 
 The seven-method `EventStore` contract (`store.go`):
 
@@ -793,6 +932,10 @@ consumption of events (assistant/tool event production, checkpoints driving
   finalizer / retry / timeout; `spec.input` stays an opaque RawExtension.
   With the event store disabled, session-mode tasks fall back to legacy
   dispatch.
+- **runtimeRef is opt-in**: objects without it dispatch byte-identically
+  (pinned by apiscompat + snapshot key-absence tests); a set but
+  unresolvable/not-Ready ref requeues RuntimeNotReady — never a silent
+  legacy fallback.
 - **`spec.image` stays required** (harness-only agents are Phase 3).
 - **`AgentPolicy.spec.egress` stays `[]EgressRule` (CIDR)**; the domain
   whitelist is the additive `allowedEgressDomains` field.

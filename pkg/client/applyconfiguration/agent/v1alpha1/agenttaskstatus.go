@@ -33,6 +33,9 @@ type AgentTaskStatusApplyConfiguration struct {
 	AssignedPod *string `json:"assignedPod,omitempty"`
 	// assignedPodIP is the address of the runtime Pod running the task.
 	AssignedPodIP *string `json:"assignedPodIP,omitempty"`
+	// runtimeTaskID is the remote task handle assigned by a non-legacy runtime
+	// adapter (phase 2.5); absent on legacy dispatch.
+	RuntimeTaskID *string `json:"runtimeTaskID,omitempty"`
 	// attempts counts how many attempts have been started.
 	Attempts *int32 `json:"attempts,omitempty"`
 	// output is the runtime-reported result payload on success.
@@ -76,6 +79,14 @@ func (b *AgentTaskStatusApplyConfiguration) WithAssignedPod(value string) *Agent
 // If called multiple times, the AssignedPodIP field is set to the value of the last call.
 func (b *AgentTaskStatusApplyConfiguration) WithAssignedPodIP(value string) *AgentTaskStatusApplyConfiguration {
 	b.AssignedPodIP = &value
+	return b
+}
+
+// WithRuntimeTaskID sets the RuntimeTaskID field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the RuntimeTaskID field is set to the value of the last call.
+func (b *AgentTaskStatusApplyConfiguration) WithRuntimeTaskID(value string) *AgentTaskStatusApplyConfiguration {
+	b.RuntimeTaskID = &value
 	return b
 }
 

@@ -1,0 +1,8 @@
+apiVersion: agent.managed.io/v1alpha1
+kind: AgentRuntime
+metadata:
+  name: agentscope-runtime
+  namespace: default
+spec:
+  protocol: agentscope
+  port: 8090
