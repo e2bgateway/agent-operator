@@ -57,16 +57,14 @@ func BuildStatefulSet(a *agentv1alpha1.ManagedAgent) *appsv1.StatefulSet {
 		})
 	}
 	probe := &corev1.Probe{
-		ProbeHandler: corev1.ProbeHandler{
-			HTTPGet: &corev1.HTTPGetAction{
-				Path: "/healthz",
-				Port: intstr.FromInt32(RuntimePort),
-			},
+		HTTPGet: &corev1.HTTPGetAction{
+			Path: "/healthz",
+			Port: intstr.FromInt32(RuntimePort),
 		},
 		PeriodSeconds: 5,
 	}
 	return &appsv1.StatefulSet{
-		ObjectMeta: metav1.ObjectMeta{Name: a.Name, Namespace: a.Namespace, Labels: labels},
+		Name: a.Name, Namespace: a.Namespace, Labels: labels,
 		Spec: appsv1.StatefulSetSpec{
 			Replicas:    &replicas,
 			ServiceName: a.Name + "-headless",
@@ -89,14 +87,12 @@ func BuildStatefulSet(a *agentv1alpha1.ManagedAgent) *appsv1.StatefulSet {
 						},
 					}},
 					Volumes: []corev1.Volume{
-						{Name: "config", VolumeSource: corev1.VolumeSource{
+						{Name: "config",
 							ConfigMap: &corev1.ConfigMapVolumeSource{
-								LocalObjectReference: corev1.LocalObjectReference{Name: ConfigMapName(a)},
-							},
-						}},
-						{Name: "sessions", VolumeSource: corev1.VolumeSource{
-							PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: PVCName(a)},
-						}},
+								Name: ConfigMapName(a),
+							}},
+						{Name: "sessions",
+							PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: PVCName(a)}},
 					},
 				},
 			},

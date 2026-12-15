@@ -32,7 +32,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -70,7 +69,7 @@ func run(ctx context.Context, c *sdk.Client, ns, agent, session, prompt string) 
 		return nil, err
 	}
 	task, err := c.CreateTask(ctx, ns, &agentv1alpha1.AgentTask{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+		Name: name, Namespace: ns,
 		Spec: agentv1alpha1.AgentTaskSpec{
 			AgentRef:   corev1.LocalObjectReference{Name: agent},
 			SessionRef: &corev1.LocalObjectReference{Name: sess.Name},

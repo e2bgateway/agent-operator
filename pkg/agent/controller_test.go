@@ -38,7 +38,7 @@ import (
 func createToolAndAgent(t *testing.T, name string) *agentv1alpha1.ManagedAgent {
 	t.Helper()
 	tool := &agentv1alpha1.AgentTool{
-		ObjectMeta: metav1.ObjectMeta{Name: name + "-tool", Namespace: "default"},
+		Name: name + "-tool", Namespace: "default",
 		Spec: agentv1alpha1.AgentToolSpec{
 			Type: "http",
 			HTTP: &agentv1alpha1.HTTPToolSpec{URL: "http://echo:9000"},
@@ -163,7 +163,7 @@ func TestDegradedRecoveryWhenToolAppears(t *testing.T) {
 		return k8sClient.Get(ctx, nn, &got) == nil && got.Status.Phase == agentv1alpha1.PhaseDegraded
 	})
 	tool := &agentv1alpha1.AgentTool{
-		ObjectMeta: metav1.ObjectMeta{Name: "late-tool", Namespace: "default"},
+		Name: "late-tool", Namespace: "default",
 		Spec: agentv1alpha1.AgentToolSpec{
 			Type: "http",
 			HTTP: &agentv1alpha1.HTTPToolSpec{URL: "http://late:9000"},
@@ -295,7 +295,7 @@ func TestRollbackRestoresSpec(t *testing.T) {
 func TestPolicyRefAppliesCapsAndWhitelist(t *testing.T) {
 	skipWithoutEnvtest(t)
 	pol := &agentv1alpha1.AgentPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "caps-pol", Namespace: "default"},
+		Name: "caps-pol", Namespace: "default",
 		Spec: agentv1alpha1.AgentPolicySpec{
 			Selector:     metav1.LabelSelector{MatchLabels: map[string]string{"tier": "capped"}},
 			AllowedTools: []string{"other"},
@@ -308,7 +308,7 @@ func TestPolicyRefAppliesCapsAndWhitelist(t *testing.T) {
 	}
 	require.NoError(t, k8sClient.Create(ctx, pol))
 	tool := &agentv1alpha1.AgentTool{
-		ObjectMeta: metav1.ObjectMeta{Name: "capped-tool", Namespace: "default"},
+		Name: "capped-tool", Namespace: "default",
 		Spec: agentv1alpha1.AgentToolSpec{
 			Type: "http",
 			HTTP: &agentv1alpha1.HTTPToolSpec{URL: "http://echo:9000"},
@@ -349,16 +349,16 @@ func TestPolicyRefAppliesCapsAndWhitelist(t *testing.T) {
 func TestFirstAgentAdmittedAtAgentsLimit(t *testing.T) {
 	skipWithoutEnvtest(t)
 	const ns = "first-agent-quota"
-	require.NoError(t, k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}))
+	require.NoError(t, k8sClient.Create(ctx, &corev1.Namespace{Name: ns}))
 	q := &agentv1alpha1.AgentQuota{
-		ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: ns},
-		Spec:       agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{Agents: 1}},
+		Name: "default", Namespace: ns,
+		Spec: agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{Agents: 1}},
 	}
 	require.NoError(t, k8sClient.Create(ctx, q))
 
 	newAgent := func(name string) *agentv1alpha1.ManagedAgent {
 		return &agentv1alpha1.ManagedAgent{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+			Name: name, Namespace: ns,
 			Spec: agentv1alpha1.ManagedAgentSpec{
 				Image: "mock-runtime:dev",
 				Model: agentv1alpha1.ModelSpec{Endpoint: "http://llm:8000/v1", Name: "m"},

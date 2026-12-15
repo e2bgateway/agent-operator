@@ -19,7 +19,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
@@ -58,7 +57,7 @@ func TestBuildServices(t *testing.T) {
 }
 
 func TestWithRuntimePort(t *testing.T) {
-	a := &agentv1alpha1.ManagedAgent{ObjectMeta: metav1.ObjectMeta{Name: "ag", Namespace: "default"}}
+	a := &agentv1alpha1.ManagedAgent{Name: "ag", Namespace: "default"}
 	svc := WithRuntimePort(BuildService(a), 9000)
 	require.Len(t, svc.Spec.Ports, 2)
 	require.Equal(t, "runtime", svc.Spec.Ports[1].Name)

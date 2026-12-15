@@ -116,7 +116,7 @@ func (r *AgentEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	env.Status.NetworkPolicyReady = true
 	if env.Spec.Network != nil && len(env.Spec.Network.AllowedCIDRs) > 0 {
 		desired := BuildEnvironmentNetworkPolicy(&env)
-		np := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: desired.Name, Namespace: desired.Namespace}}
+		np := &networkingv1.NetworkPolicy{Name: desired.Name, Namespace: desired.Namespace}
 		if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, np, func() error {
 			np.Labels = desired.Labels
 			np.Spec = desired.Spec

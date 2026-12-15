@@ -40,13 +40,13 @@ func TestBuildStatefulSet(t *testing.T) {
 			Scenario: "model API key secret env",
 			Mutate: func(a *agentv1alpha1.ManagedAgent) {
 				a.Spec.Model.APIKeySecretRef = &corev1.SecretKeySelector{
-					LocalObjectReference: corev1.LocalObjectReference{Name: "llm-key"},
-					Key:                  "token",
+					Name: "llm-key",
+					Key:  "token",
 				}
 			},
 			ExpectAPIKeySecret: &corev1.SecretKeySelector{
-				LocalObjectReference: corev1.LocalObjectReference{Name: "llm-key"},
-				Key:                  "token",
+				Name: "llm-key",
+				Key:  "token",
 			},
 		},
 		{

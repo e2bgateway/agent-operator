@@ -45,7 +45,7 @@ func TestCallbackPostsResult(t *testing.T) {
 	defer srv.Close()
 
 	secret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "cb-auth", Namespace: "default"},
+		Name: "cb-auth", Namespace: "default",
 		StringData: map[string]string{"token": "tok"},
 	}
 	require.NoError(t, k8sClient.Create(ctx, secret))
@@ -54,8 +54,8 @@ func TestCallbackPostsResult(t *testing.T) {
 	task.Spec.Callback = &agentv1alpha1.CallbackSpec{
 		URL: srv.URL,
 		SecretRef: &corev1.SecretKeySelector{
-			LocalObjectReference: corev1.LocalObjectReference{Name: "cb-auth"},
-			Key:                  "token",
+			Name: "cb-auth",
+			Key:  "token",
 		},
 	}
 	task.Status.Phase = agentv1alpha1.TaskPhaseSucceeded

@@ -24,7 +24,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -41,7 +40,7 @@ func TestSandboxCRDNotInstalledDegradesAgent(t *testing.T) {
 	s := runtime.NewScheme()
 	require.NoError(t, agentv1alpha1.AddToScheme(s))
 	a := &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: "sbx-degraded", Namespace: "default"},
+		Name: "sbx-degraded", Namespace: "default",
 		Spec: agentv1alpha1.ManagedAgentSpec{
 			Image:   "mock-runtime:dev",
 			Model:   agentv1alpha1.ModelSpec{Endpoint: "http://llm:8000/v1", Name: "m"},
@@ -74,7 +73,7 @@ func TestSandboxCRDProbeTransientError(t *testing.T) {
 	s := runtime.NewScheme()
 	require.NoError(t, agentv1alpha1.AddToScheme(s))
 	a := &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: "sbx-transient", Namespace: "default"},
+		Name: "sbx-transient", Namespace: "default",
 		Spec: agentv1alpha1.ManagedAgentSpec{
 			Image:   "mock-runtime:dev",
 			Model:   agentv1alpha1.ModelSpec{Endpoint: "http://llm:8000/v1", Name: "m"},

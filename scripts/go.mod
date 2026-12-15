@@ -1,10 +1,10 @@
 module github.com/e2bgateway/agent-operator/scripts
 
-go 1.26.0
+go 1.27.0
 
 require (
 	github.com/golangci/golangci-lint/v2 v2.15.0
-	k8s.io/code-generator v0.37.3
+	k8s.io/code-generator v0.37.4
 	sigs.k8s.io/controller-runtime/tools/setup-envtest v0.25.4-0.20261123171039-055e78270477
 	sigs.k8s.io/controller-tools v0.23.0
 )
@@ -248,8 +248,8 @@ require (
 	honnef.co/go/tools v0.8.2 // indirect
 	k8s.io/api v0.37.0 // indirect
 	k8s.io/apiextensions-apiserver v0.37.0 // indirect
-	k8s.io/apimachinery v0.37.3 // indirect
-	k8s.io/gengo/v2 v2.0.0-20260408192533-25e2208e0dc3 // indirect
+	k8s.io/apimachinery v0.37.4 // indirect
+	k8s.io/gengo/v2 v2.0.0-20261201014101-14b0fe469b16 // indirect
 	k8s.io/klog/v2 v2.140.0 // indirect
 	k8s.io/kube-openapi v0.0.0-20260721132016-d427ff9ee9ad // indirect
 	k8s.io/utils v0.0.0-20260626114624-be93311217bd // indirect

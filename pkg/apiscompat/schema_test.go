@@ -19,7 +19,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
@@ -50,7 +49,7 @@ func createSchemaObject(t *testing.T, obj client.Object, expectInvalid bool) boo
 // defaulting at the API server (event-mode, desiredState enum, legacy shape).
 func TestAgentSessionSchema(t *testing.T) {
 	skipWithoutEnvtest(t)
-	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "sess-schema"}}
+	ns := &corev1.Namespace{Name: "sess-schema"}
 	if err := k8sClient.Create(ctx, ns); err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +64,7 @@ func TestAgentSessionSchema(t *testing.T) {
 			Scenario: "event-mode session accepted with Running default",
 			Build: func() *agentv1alpha1.AgentSession {
 				return &agentv1alpha1.AgentSession{
-					ObjectMeta: metav1.ObjectMeta{Name: "ev", Namespace: ns.Name},
+					Name: "ev", Namespace: ns.Name,
 					Spec: agentv1alpha1.AgentSessionSpec{
 						AgentRef:       corev1.LocalObjectReference{Name: "a"},
 						EnvironmentRef: &corev1.LocalObjectReference{Name: "env"},
@@ -87,7 +86,7 @@ func TestAgentSessionSchema(t *testing.T) {
 			Scenario: "out-of-enum desiredState rejected",
 			Build: func() *agentv1alpha1.AgentSession {
 				return &agentv1alpha1.AgentSession{
-					ObjectMeta: metav1.ObjectMeta{Name: "bad", Namespace: "default"},
+					Name: "bad", Namespace: "default",
 					Spec: agentv1alpha1.AgentSessionSpec{
 						AgentRef:     corev1.LocalObjectReference{Name: "a"},
 						DesiredState: "Bogus",
@@ -100,7 +99,7 @@ func TestAgentSessionSchema(t *testing.T) {
 			Scenario: "legacy session accepted and not event-mode",
 			Build: func() *agentv1alpha1.AgentSession {
 				return &agentv1alpha1.AgentSession{
-					ObjectMeta: metav1.ObjectMeta{Name: "legacy", Namespace: "default"},
+					Name: "legacy", Namespace: "default",
 					Spec: agentv1alpha1.AgentSessionSpec{
 						AgentRef: corev1.LocalObjectReference{Name: "a"},
 					},

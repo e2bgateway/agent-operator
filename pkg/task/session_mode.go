@@ -264,11 +264,9 @@ func (r *AgentTaskReconciler) ensureTaskSession(ctx context.Context, t *agentv1a
 		envRef = a.Spec.EnvironmentRef
 	}
 	s = agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      nn.Name,
-			Namespace: nn.Namespace,
-			Labels:    map[string]string{taskSessionLabel: t.Name},
-		},
+		Name:      nn.Name,
+		Namespace: nn.Namespace,
+		Labels:    map[string]string{taskSessionLabel: t.Name},
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef:       t.Spec.AgentRef,
 			EnvironmentRef: envRef,

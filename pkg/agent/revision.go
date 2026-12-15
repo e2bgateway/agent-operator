@@ -25,7 +25,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -105,11 +104,9 @@ func (r *ManagedAgentReconciler) reconcileRevision(ctx context.Context, a *agent
 		return err
 	}
 	rev := &agentv1alpha1.AgentRevision{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      fmt.Sprintf("%s-rev-%d", a.Name, next),
-			Namespace: a.Namespace,
-			Labels:    Labels(a),
-		},
+		Name:      fmt.Sprintf("%s-rev-%d", a.Name, next),
+		Namespace: a.Namespace,
+		Labels:    Labels(a),
 		Spec: agentv1alpha1.AgentRevisionSpec{
 			AgentRef:     corev1.LocalObjectReference{Name: a.Name},
 			Revision:     next,

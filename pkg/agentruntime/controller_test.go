@@ -24,7 +24,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -36,7 +35,7 @@ import (
 func TestRuntimeReadyCondition(t *testing.T) {
 	skipWithoutEnvtest(t)
 	rt := &agentv1alpha1.AgentRuntime{
-		ObjectMeta: metav1.ObjectMeta{Name: "rt-ready", Namespace: "default"},
+		Name: "rt-ready", Namespace: "default",
 		Spec: agentv1alpha1.AgentRuntimeSpec{
 			Protocol: agentv1alpha1.RuntimeProtocolA2A,
 			Port:     new(int32(9000)),
@@ -61,8 +60,8 @@ func TestRuntimeInvalidSpecReadyFalse(t *testing.T) {
 	s := runtime.NewScheme()
 	require.NoError(t, agentv1alpha1.AddToScheme(s))
 	rt := &agentv1alpha1.AgentRuntime{
-		ObjectMeta: metav1.ObjectMeta{Name: "rt-invalid", Namespace: "default"},
-		Spec:       agentv1alpha1.AgentRuntimeSpec{},
+		Name: "rt-invalid", Namespace: "default",
+		Spec: agentv1alpha1.AgentRuntimeSpec{},
 	}
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(rt).WithStatusSubresource(rt).Build()
 	r := &AgentRuntimeReconciler{Client: c, Scheme: s}
@@ -83,13 +82,13 @@ func TestRuntimeInvalidSpecReadyFalse(t *testing.T) {
 func TestMapAgentToRuntime(t *testing.T) {
 	s := runtime.NewScheme()
 	require.NoError(t, agentv1alpha1.AddToScheme(s))
-	rt := &agentv1alpha1.AgentRuntime{ObjectMeta: metav1.ObjectMeta{Name: "rt", Namespace: "default"}}
-	otherNS := &agentv1alpha1.AgentRuntime{ObjectMeta: metav1.ObjectMeta{Name: "rt", Namespace: "elsewhere"}}
+	rt := &agentv1alpha1.AgentRuntime{Name: "rt", Namespace: "default"}
+	otherNS := &agentv1alpha1.AgentRuntime{Name: "rt", Namespace: "elsewhere"}
 	ref := &corev1.LocalObjectReference{Name: "rt"}
 	agent := func(name, ns string, runtimeRef *corev1.LocalObjectReference) *agentv1alpha1.ManagedAgent {
 		return &agentv1alpha1.ManagedAgent{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
-			Spec:       agentv1alpha1.ManagedAgentSpec{RuntimeRef: runtimeRef},
+			Name: name, Namespace: ns,
+			Spec: agentv1alpha1.ManagedAgentSpec{RuntimeRef: runtimeRef},
 		}
 	}
 	referencing := agent("a-ref", "default", ref)
@@ -97,7 +96,7 @@ func TestMapAgentToRuntime(t *testing.T) {
 	r := &AgentRuntimeReconciler{Client: c, Scheme: s}
 
 	reqs := r.mapAgentToRuntime(context.Background(), referencing)
-	require.Equal(t, []reconcile.Request{{NamespacedName: types.NamespacedName{Name: "rt", Namespace: "default"}}}, reqs)
+	require.Equal(t, []reconcile.Request{{Name: "rt", Namespace: "default"}}, reqs)
 
 	// No runtimeRef: nothing to wake.
 	require.Empty(t, r.mapAgentToRuntime(context.Background(), agent("a-plain", "default", nil)))
@@ -111,11 +110,11 @@ func TestMapAgentToRuntime(t *testing.T) {
 func TestMapSessionToRuntime(t *testing.T) {
 	s := runtime.NewScheme()
 	require.NoError(t, agentv1alpha1.AddToScheme(s))
-	rt := &agentv1alpha1.AgentRuntime{ObjectMeta: metav1.ObjectMeta{Name: "rt", Namespace: "default"}}
+	rt := &agentv1alpha1.AgentRuntime{Name: "rt", Namespace: "default"}
 	ref := &corev1.LocalObjectReference{Name: "rt"}
 	session := func(name, ns string, runtimeRef *corev1.LocalObjectReference) *agentv1alpha1.AgentSession {
 		return &agentv1alpha1.AgentSession{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+			Name: name, Namespace: ns,
 			Spec: agentv1alpha1.AgentSessionSpec{
 				AgentRef:   corev1.LocalObjectReference{Name: "a"},
 				RuntimeRef: runtimeRef,
@@ -127,7 +126,7 @@ func TestMapSessionToRuntime(t *testing.T) {
 	r := &AgentRuntimeReconciler{Client: c, Scheme: s}
 
 	reqs := r.mapSessionToRuntime(context.Background(), referencing)
-	require.Equal(t, []reconcile.Request{{NamespacedName: types.NamespacedName{Name: "rt", Namespace: "default"}}}, reqs)
+	require.Equal(t, []reconcile.Request{{Name: "rt", Namespace: "default"}}, reqs)
 
 	require.Empty(t, r.mapSessionToRuntime(context.Background(), session("s-plain", "default", nil)))
 	require.Empty(t, r.mapSessionToRuntime(context.Background(), session("s-dangling", "default", &corev1.LocalObjectReference{Name: "absent"})))

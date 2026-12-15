@@ -30,7 +30,7 @@ import (
 func TestPolicyCreatesNetworkPolicy(t *testing.T) {
 	skipWithoutEnvtest(t)
 	a := &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: "pol-agent", Namespace: "default", Labels: map[string]string{"tier": "restricted"}},
+		Name: "pol-agent", Namespace: "default", Labels: map[string]string{"tier": "restricted"},
 		Spec: agentv1alpha1.ManagedAgentSpec{
 			Image: "mock-runtime:dev",
 			Model: agentv1alpha1.ModelSpec{Endpoint: "http://llm:8000/v1", Name: "m"},
@@ -38,7 +38,7 @@ func TestPolicyCreatesNetworkPolicy(t *testing.T) {
 	}
 	require.NoError(t, k8sClient.Create(ctx, a))
 	p := &agentv1alpha1.AgentPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "strict", Namespace: "default"},
+		Name: "strict", Namespace: "default",
 		Spec: agentv1alpha1.AgentPolicySpec{
 			Selector: metav1.LabelSelector{MatchLabels: map[string]string{"tier": "restricted"}},
 			Egress:   []agentv1alpha1.EgressRule{{CIDR: "10.0.0.0/8", Ports: []int32{443}}},
@@ -63,7 +63,7 @@ func TestPolicyCreatesNetworkPolicy(t *testing.T) {
 func TestPolicyDeletesStaleNetworkPolicy(t *testing.T) {
 	skipWithoutEnvtest(t)
 	a := &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: "stale-agent", Namespace: "default", Labels: map[string]string{"tier": "stale"}},
+		Name: "stale-agent", Namespace: "default", Labels: map[string]string{"tier": "stale"},
 		Spec: agentv1alpha1.ManagedAgentSpec{
 			Image: "mock-runtime:dev",
 			Model: agentv1alpha1.ModelSpec{Endpoint: "http://llm:8000/v1", Name: "m"},
@@ -71,7 +71,7 @@ func TestPolicyDeletesStaleNetworkPolicy(t *testing.T) {
 	}
 	require.NoError(t, k8sClient.Create(ctx, a))
 	p := &agentv1alpha1.AgentPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "stale-pol", Namespace: "default"},
+		Name: "stale-pol", Namespace: "default",
 		Spec: agentv1alpha1.AgentPolicySpec{
 			Selector: metav1.LabelSelector{MatchLabels: map[string]string{"tier": "stale"}},
 			Egress:   []agentv1alpha1.EgressRule{{CIDR: "10.0.0.0/8"}},
@@ -104,14 +104,12 @@ func TestPolicyDeletesStaleNetworkPolicy(t *testing.T) {
 func TestPolicyPreservesEnvironmentNetworkPolicy(t *testing.T) {
 	skipWithoutEnvtest(t)
 	const ns = "env-np-keep"
-	require.NoError(t, k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}))
+	require.NoError(t, k8sClient.Create(ctx, &corev1.Namespace{Name: ns}))
 	// Mirror environment.EnvironmentLabel inline: pkg/environment imports
 	// governance (BuildEgress), so governance must not import pkg/environment.
 	envNP := &networkingv1.NetworkPolicy{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "keep-env-egress", Namespace: ns,
-			Labels: map[string]string{"agent.managed.io/environment": "keep-env"},
-		},
+		Name: "keep-env-egress", Namespace: ns,
+		Labels: map[string]string{"agent.managed.io/environment": "keep-env"},
 		Spec: networkingv1.NetworkPolicySpec{
 			PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"agent.managed.io/environment": "keep-env"}},
 			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
@@ -121,10 +119,8 @@ func TestPolicyPreservesEnvironmentNetworkPolicy(t *testing.T) {
 	ghostNN := types.NamespacedName{Name: "ghost-agent-egress", Namespace: ns}
 	newGhost := func() *networkingv1.NetworkPolicy {
 		return &networkingv1.NetworkPolicy{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: "ghost-agent-egress", Namespace: ns,
-				Labels: map[string]string{"app.kubernetes.io/name": "managed-agent", "agent.managed.io/agent": "ghost-agent"},
-			},
+			Name: "ghost-agent-egress", Namespace: ns,
+			Labels: map[string]string{"app.kubernetes.io/name": "managed-agent", "agent.managed.io/agent": "ghost-agent"},
 			Spec: networkingv1.NetworkPolicySpec{
 				PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"agent.managed.io/agent": "ghost-agent"}},
 				PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
@@ -133,7 +129,7 @@ func TestPolicyPreservesEnvironmentNetworkPolicy(t *testing.T) {
 	}
 	require.NoError(t, k8sClient.Create(ctx, newGhost()))
 	p := &agentv1alpha1.AgentPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "keep-pol", Namespace: ns},
+		Name: "keep-pol", Namespace: ns,
 		Spec: agentv1alpha1.AgentPolicySpec{
 			Selector: metav1.LabelSelector{MatchLabels: map[string]string{"tier": "none"}},
 			Egress:   []agentv1alpha1.EgressRule{{CIDR: "10.0.0.0/8"}},
@@ -168,9 +164,9 @@ func TestPolicyPreservesEnvironmentNetworkPolicy(t *testing.T) {
 func TestPolicyAppliesToLaterAgent(t *testing.T) {
 	skipWithoutEnvtest(t)
 	const ns = "late-agent"
-	require.NoError(t, k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}))
+	require.NoError(t, k8sClient.Create(ctx, &corev1.Namespace{Name: ns}))
 	p := &agentv1alpha1.AgentPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "late-pol", Namespace: ns},
+		Name: "late-pol", Namespace: ns,
 		Spec: agentv1alpha1.AgentPolicySpec{
 			Selector: metav1.LabelSelector{MatchLabels: map[string]string{"tier": "late"}},
 			Egress:   []agentv1alpha1.EgressRule{{CIDR: "10.0.0.0/8", Ports: []int32{443}}},
@@ -178,7 +174,7 @@ func TestPolicyAppliesToLaterAgent(t *testing.T) {
 	}
 	require.NoError(t, k8sClient.Create(ctx, p))
 	a := &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: "late-agent", Namespace: ns, Labels: map[string]string{"tier": "late"}},
+		Name: "late-agent", Namespace: ns, Labels: map[string]string{"tier": "late"},
 		Spec: agentv1alpha1.ManagedAgentSpec{
 			Image: "mock-runtime:dev",
 			Model: agentv1alpha1.ModelSpec{Endpoint: "http://llm:8000/v1", Name: "m"},

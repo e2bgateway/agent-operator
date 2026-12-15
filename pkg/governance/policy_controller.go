@@ -66,7 +66,7 @@ func (r *AgentPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			"app.kubernetes.io/name": "managed-agent",
 			"agent.managed.io/agent": a.Name,
 		}
-		np := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: a.Name + "-egress", Namespace: a.Namespace}}
+		np := &networkingv1.NetworkPolicy{Name: a.Name + "-egress", Namespace: a.Namespace}
 		_, err := controllerutil.CreateOrUpdate(ctx, r.Client, np, func() error {
 			np.Labels = lbls
 			np.Spec = networkingv1.NetworkPolicySpec{

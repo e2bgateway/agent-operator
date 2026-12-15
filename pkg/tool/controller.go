@@ -107,7 +107,7 @@ func (r *AgentToolReconciler) aggregateToolserverConfig(ctx context.Context, ns 
 		}
 		policies[t.Spec.Builtin.Name] = toolPolicy{Enabled: enabled, ApprovalPolicy: policy}
 	}
-	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: ToolserverConfigMapName, Namespace: ns}}
+	cm := &corev1.ConfigMap{Name: ToolserverConfigMapName, Namespace: ns}
 	if len(policies) == 0 {
 		return client.IgnoreNotFound(r.Client.Delete(ctx, cm))
 	}

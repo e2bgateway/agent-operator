@@ -19,7 +19,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/yaml"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
@@ -27,7 +26,7 @@ import (
 
 func testAgent() *agentv1alpha1.ManagedAgent {
 	return &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "default"},
+		Name: "demo", Namespace: "default",
 		Spec: agentv1alpha1.ManagedAgentSpec{
 			Image:        "mock-runtime:dev",
 			SystemPrompt: "You are helpful.",
@@ -39,7 +38,7 @@ func testAgent() *agentv1alpha1.ManagedAgent {
 
 func httpTool(name, namespace, url, method string) *agentv1alpha1.AgentTool {
 	return &agentv1alpha1.AgentTool{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Name: name, Namespace: namespace,
 		Spec: agentv1alpha1.AgentToolSpec{
 			Type: "http",
 			HTTP: &agentv1alpha1.HTTPToolSpec{URL: url, Method: method},
@@ -49,7 +48,7 @@ func httpTool(name, namespace, url, method string) *agentv1alpha1.AgentTool {
 
 func builtinTool(name, namespace, builtin string) *agentv1alpha1.AgentTool {
 	return &agentv1alpha1.AgentTool{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Name: name, Namespace: namespace,
 		Spec: agentv1alpha1.AgentToolSpec{
 			Type:    "builtin",
 			Builtin: &agentv1alpha1.BuiltinToolSpec{Name: builtin},
@@ -90,7 +89,7 @@ func TestBuildConfigMap(t *testing.T) {
 			Scenario: "mcp tool renders endpoint",
 			Agent:    testAgent(),
 			Tools: []*agentv1alpha1.AgentTool{{
-				ObjectMeta: metav1.ObjectMeta{Name: "echo"},
+				Name: "echo",
 				Spec: agentv1alpha1.AgentToolSpec{
 					Type: "mcp",
 					MCP:  &agentv1alpha1.MCPToolSpec{Endpoint: "http://mcp:3000", Transport: "http"},
@@ -104,8 +103,8 @@ func TestBuildConfigMap(t *testing.T) {
 			Tools: func() []*agentv1alpha1.AgentTool {
 				tool := httpTool("echo", "default", "http://echo:9000", "GET")
 				tool.Spec.AuthSecretRef = &corev1.SecretKeySelector{
-					LocalObjectReference: corev1.LocalObjectReference{Name: "echo-auth"},
-					Key:                  "token",
+					Name: "echo-auth",
+					Key:  "token",
 				}
 				return []*agentv1alpha1.AgentTool{tool}
 			}(),

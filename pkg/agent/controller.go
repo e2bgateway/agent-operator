@@ -177,7 +177,7 @@ func (r *ManagedAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: desiredCM.Name, Namespace: desiredCM.Namespace}}
+	cm := &corev1.ConfigMap{Name: desiredCM.Name, Namespace: desiredCM.Namespace}
 	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, cm, func() error {
 		cm.Labels = desiredCM.Labels
 		cm.Data = desiredCM.Data
@@ -210,7 +210,7 @@ func (r *ManagedAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	desiredPVC := BuildPVC(&a)
-	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: desiredPVC.Name, Namespace: desiredPVC.Namespace}}
+	pvc := &corev1.PersistentVolumeClaim{Name: desiredPVC.Name, Namespace: desiredPVC.Namespace}
 	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, pvc, func() error {
 		pvc.Labels = desiredPVC.Labels
 		if pvc.ResourceVersion == "" {
@@ -321,9 +321,8 @@ func (r *ManagedAgentReconciler) mapRuntimeToAgents(ctx context.Context, obj cli
 	var reqs []reconcile.Request
 	for _, a := range agents.Items {
 		if a.Spec.RuntimeRef != nil && a.Spec.RuntimeRef.Name == obj.GetName() {
-			reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{
-				Name: a.Name, Namespace: a.Namespace,
-			}})
+			reqs = append(reqs, reconcile.Request{
+				Name: a.Name, Namespace: a.Namespace})
 		}
 	}
 	return reqs
@@ -347,9 +346,8 @@ func (r *ManagedAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				for _, a := range agents.Items {
 					for _, ref := range a.Spec.Tools {
 						if ref.ToolRef.Name == obj.GetName() {
-							reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{
-								Name: a.Name, Namespace: a.Namespace,
-							}})
+							reqs = append(reqs, reconcile.Request{
+								Name: a.Name, Namespace: a.Namespace})
 							break
 						}
 					}

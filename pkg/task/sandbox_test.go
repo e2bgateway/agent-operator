@@ -66,7 +66,7 @@ func createSandboxTemplate(t *testing.T, name, ns string) {
 func createReadySandboxAgent(t *testing.T, name, templateName string) {
 	t.Helper()
 	a := &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+		Name: name, Namespace: "default",
 		Spec: agentv1alpha1.ManagedAgentSpec{
 			Image:   "mock-runtime:dev",
 			Model:   agentv1alpha1.ModelSpec{Endpoint: "http://llm:8000/v1", Name: "m"},
@@ -79,7 +79,7 @@ func createReadySandboxAgent(t *testing.T, name, templateName string) {
 		var sts appsv1.StatefulSet
 		return k8sClient.Get(ctx, nn, &sts) == nil
 	})
-	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"}}
+	sts := &appsv1.StatefulSet{Name: name, Namespace: "default"}
 	pokeStatus(t, sts, func(s *appsv1.StatefulSet) {
 		s.Status.Replicas = 1
 		s.Status.ReadyReplicas = 1
@@ -108,7 +108,7 @@ func TestEnsureSandboxLifecycle(t *testing.T) {
 	skipWithoutEnvtest(t)
 	createSandboxTemplate(t, "sbx-tmpl", "default")
 	a := &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: "sbx-agent", Namespace: "default"},
+		Name: "sbx-agent", Namespace: "default",
 		Spec: agentv1alpha1.ManagedAgentSpec{
 			Image:   "mock-runtime:dev",
 			Model:   agentv1alpha1.ModelSpec{Endpoint: "http://llm:8000/v1", Name: "m"},
@@ -149,8 +149,8 @@ func TestEnsureSandboxFromTemplateExtraLabels(t *testing.T) {
 	createSandboxTemplate(t, "lbl-tmpl", "default")
 	// owner must be a real object: ownerRef needs a live UID.
 	s := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "lbl-sess", Namespace: "default"},
-		Spec:       agentv1alpha1.AgentSessionSpec{AgentRef: corev1.LocalObjectReference{Name: "a"}},
+		Name: "lbl-sess", Namespace: "default",
+		Spec: agentv1alpha1.AgentSessionSpec{AgentRef: corev1.LocalObjectReference{Name: "a"}},
 	}
 	require.NoError(t, k8sClient.Create(ctx, s))
 	endpoint, ready, err := EnsureSandboxFromTemplate(ctx, k8sClient, mgrRef.GetRESTMapper(), s,
@@ -207,8 +207,8 @@ func TestEnsureSandboxFromTemplatePodTemplateLabels(t *testing.T) {
 	}}
 	require.NoError(t, k8sClient.Create(ctx, tmpl))
 	s := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "ptlbl-sess", Namespace: "default"},
-		Spec:       agentv1alpha1.AgentSessionSpec{AgentRef: corev1.LocalObjectReference{Name: "a"}},
+		Name: "ptlbl-sess", Namespace: "default",
+		Spec: agentv1alpha1.AgentSessionSpec{AgentRef: corev1.LocalObjectReference{Name: "a"}},
 	}
 	require.NoError(t, k8sClient.Create(ctx, s))
 	_, _, err := EnsureSandboxFromTemplate(ctx, k8sClient, mgrRef.GetRESTMapper(), s,
@@ -275,7 +275,7 @@ func TestSandboxCRDProbeErrorClassification(t *testing.T) {
 			s := runtime.NewScheme()
 			require.NoError(t, agentv1alpha1.AddToScheme(s))
 			a := &agentv1alpha1.ManagedAgent{
-				ObjectMeta: metav1.ObjectMeta{Name: "sbx-probe-agent", Namespace: "default"},
+				Name: "sbx-probe-agent", Namespace: "default",
 				Spec: agentv1alpha1.ManagedAgentSpec{
 					Image:   "mock-runtime:dev",
 					Model:   agentv1alpha1.ModelSpec{Endpoint: "http://llm:8000/v1", Name: "m"},
@@ -333,7 +333,7 @@ func TestSandboxProvisioningErrorHandling(t *testing.T) {
 			s := runtime.NewScheme()
 			require.NoError(t, agentv1alpha1.AddToScheme(s))
 			a := &agentv1alpha1.ManagedAgent{
-				ObjectMeta: metav1.ObjectMeta{Name: "sbx-unit-agent", Namespace: "default"},
+				Name: "sbx-unit-agent", Namespace: "default",
 				Spec: agentv1alpha1.ManagedAgentSpec{
 					Image:   "mock-runtime:dev",
 					Model:   agentv1alpha1.ModelSpec{Endpoint: "http://llm:8000/v1", Name: "m"},

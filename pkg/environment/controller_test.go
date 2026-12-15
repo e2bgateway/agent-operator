@@ -47,7 +47,7 @@ func cleanupObject(t *testing.T, obj client.Object) {
 }
 
 func cleanupEgressPolicy(t *testing.T, envName string) {
-	cleanupObject(t, &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: envName + "-egress", Namespace: "default"}})
+	cleanupObject(t, &networkingv1.NetworkPolicy{Name: envName + "-egress", Namespace: "default"})
 }
 
 // newSandboxTemplate builds a minimal valid SandboxTemplate: the vendored CRD
@@ -117,7 +117,7 @@ func TestEnvironmentReadyWithTemplate(t *testing.T) {
 	cleanupObject(t, tmpl)
 	cleanupEgressPolicy(t, "ready-env")
 	env := &agentv1alpha1.AgentEnvironment{
-		ObjectMeta: metav1.ObjectMeta{Name: "ready-env", Namespace: "default"},
+		Name: "ready-env", Namespace: "default",
 		Spec: agentv1alpha1.AgentEnvironmentSpec{
 			Sandbox: &agentv1alpha1.EnvironmentSandbox{
 				TemplateRef: corev1.LocalObjectReference{Name: "env-tmpl"},
@@ -146,7 +146,7 @@ func TestEnvironmentReadyWithTemplate(t *testing.T) {
 func TestEnvironmentMissingTemplateDegraded(t *testing.T) {
 	skipWithoutEnvtest(t)
 	env := &agentv1alpha1.AgentEnvironment{
-		ObjectMeta: metav1.ObjectMeta{Name: "bad-env", Namespace: "default"},
+		Name: "bad-env", Namespace: "default",
 		Spec: agentv1alpha1.AgentEnvironmentSpec{
 			Sandbox: &agentv1alpha1.EnvironmentSandbox{
 				TemplateRef: corev1.LocalObjectReference{Name: "no-such-template"},
@@ -177,7 +177,7 @@ func TestEnvironmentMissingTemplateDegraded(t *testing.T) {
 func TestEnvironmentMissingPolicyRefDegradedAndRecovers(t *testing.T) {
 	skipWithoutEnvtest(t)
 	env := &agentv1alpha1.AgentEnvironment{
-		ObjectMeta: metav1.ObjectMeta{Name: "npref-env", Namespace: "default"},
+		Name: "npref-env", Namespace: "default",
 		Spec: agentv1alpha1.AgentEnvironmentSpec{
 			Network: &agentv1alpha1.EnvironmentNetwork{
 				PolicyRef: &corev1.LocalObjectReference{Name: "late-np"},
@@ -201,7 +201,7 @@ func TestEnvironmentMissingPolicyRefDegradedAndRecovers(t *testing.T) {
 
 	// Recovery: the referenced NP appears; poke to reconcile immediately.
 	np := &networkingv1.NetworkPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "late-np", Namespace: "default"},
+		Name: "late-np", Namespace: "default",
 		Spec: networkingv1.NetworkPolicySpec{
 			PodSelector: metav1.LabelSelector{},
 			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
@@ -229,7 +229,7 @@ func TestEnvironmentMissingPolicyRefDegradedAndRecovers(t *testing.T) {
 func TestEnvironmentTemplateRecovery(t *testing.T) {
 	skipWithoutEnvtest(t)
 	env := &agentv1alpha1.AgentEnvironment{
-		ObjectMeta: metav1.ObjectMeta{Name: "recover-env", Namespace: "default"},
+		Name: "recover-env", Namespace: "default",
 		Spec: agentv1alpha1.AgentEnvironmentSpec{
 			Sandbox: &agentv1alpha1.EnvironmentSandbox{
 				TemplateRef: corev1.LocalObjectReference{Name: "recover-tmpl"},
@@ -281,15 +281,15 @@ func TestEnvironmentEgressPolicyForeignSurvives(t *testing.T) {
 	// Unowned NP exists before the env is created, so the env's very first
 	// reconcile pass sees it in the CIDR-clearing branch.
 	foreignNP := &networkingv1.NetworkPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "foreign-env-egress", Namespace: "default"},
-		Spec:       npSpec,
+		Name: "foreign-env-egress", Namespace: "default",
+		Spec: npSpec,
 	}
 	if err := k8sClient.Create(ctx, foreignNP); err != nil {
 		t.Fatal(err)
 	}
 	cleanupObject(t, foreignNP)
 	env := &agentv1alpha1.AgentEnvironment{
-		ObjectMeta: metav1.ObjectMeta{Name: "foreign-env", Namespace: "default"},
+		Name: "foreign-env", Namespace: "default",
 	}
 	if err := k8sClient.Create(ctx, env); err != nil {
 		t.Fatal(err)
@@ -306,16 +306,14 @@ func TestEnvironmentEgressPolicyForeignSurvives(t *testing.T) {
 	// Controller ownerRef with a foreign UID (points at foreign-env, not at
 	// wronguid-env): also none of this env's business.
 	wrongNP := &networkingv1.NetworkPolicy{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "wronguid-env-egress", Namespace: "default",
-			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: agentv1alpha1.GroupVersion.String(),
-				Kind:       "AgentEnvironment",
-				Name:       "foreign-env",
-				UID:        getEnv(t, "foreign-env").UID,
-				Controller: new(true),
-			}},
-		},
+		Name: "wronguid-env-egress", Namespace: "default",
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: agentv1alpha1.GroupVersion.String(),
+			Kind:       "AgentEnvironment",
+			Name:       "foreign-env",
+			UID:        getEnv(t, "foreign-env").UID,
+			Controller: new(true),
+		}},
 		Spec: npSpec,
 	}
 	if err := k8sClient.Create(ctx, wrongNP); err != nil {
@@ -323,7 +321,7 @@ func TestEnvironmentEgressPolicyForeignSurvives(t *testing.T) {
 	}
 	cleanupObject(t, wrongNP)
 	env2 := &agentv1alpha1.AgentEnvironment{
-		ObjectMeta: metav1.ObjectMeta{Name: "wronguid-env", Namespace: "default"},
+		Name: "wronguid-env", Namespace: "default",
 	}
 	if err := k8sClient.Create(ctx, env2); err != nil {
 		t.Fatal(err)
@@ -343,7 +341,7 @@ func TestEnvironmentEgressPolicyForeignSurvives(t *testing.T) {
 func TestEnvironmentEgressPolicyRemovedWhenCIDRsCleared(t *testing.T) {
 	skipWithoutEnvtest(t)
 	env := &agentv1alpha1.AgentEnvironment{
-		ObjectMeta: metav1.ObjectMeta{Name: "npdel-env", Namespace: "default"},
+		Name: "npdel-env", Namespace: "default",
 		Spec: agentv1alpha1.AgentEnvironmentSpec{
 			Network: &agentv1alpha1.EnvironmentNetwork{AllowedCIDRs: []string{"10.0.0.0/8"}},
 		},
@@ -392,19 +390,17 @@ func TestEnvironmentEgressDeleteUIDPrecondition(t *testing.T) {
 		t.Fatal(err)
 	}
 	env := &agentv1alpha1.AgentEnvironment{
-		ObjectMeta: metav1.ObjectMeta{Name: "precond-env", Namespace: "default", UID: types.UID("env-uid-1")},
+		Name: "precond-env", Namespace: "default", UID: types.UID("env-uid-1"),
 	}
 	np := &networkingv1.NetworkPolicy{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "precond-env-egress", Namespace: "default", UID: types.UID("np-uid-1"),
-			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: agentv1alpha1.GroupVersion.String(),
-				Kind:       "AgentEnvironment",
-				Name:       env.Name,
-				UID:        env.UID,
-				Controller: new(true),
-			}},
-		},
+		Name: "precond-env-egress", Namespace: "default", UID: types.UID("np-uid-1"),
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: agentv1alpha1.GroupVersion.String(),
+			Kind:       "AgentEnvironment",
+			Name:       env.Name,
+			UID:        env.UID,
+			Controller: new(true),
+		}},
 		Spec: networkingv1.NetworkPolicySpec{
 			PodSelector: metav1.LabelSelector{},
 			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
@@ -431,7 +427,7 @@ func TestEnvironmentEgressDeleteUIDPrecondition(t *testing.T) {
 			return cw.Delete(ctx, obj, opts...)
 		},
 	})
-	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: env.Name, Namespace: env.Namespace}}
+	req := ctrl.Request{Name: env.Name, Namespace: env.Namespace}
 	r := &AgentEnvironmentReconciler{Client: conflictClient, Scheme: sch}
 	if _, err := r.Reconcile(context.Background(), req); err != nil {
 		t.Fatalf("precondition Conflict must be a graceful skip, got error: %v", err)

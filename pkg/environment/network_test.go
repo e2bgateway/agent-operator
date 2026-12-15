@@ -18,7 +18,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 )
@@ -27,14 +26,14 @@ import (
 // nil instead of dereferencing Spec.Network.
 func TestBuildEnvironmentNetworkPolicyNilNetwork(t *testing.T) {
 	env := &agentv1alpha1.AgentEnvironment{
-		ObjectMeta: metav1.ObjectMeta{Name: "nilnet", Namespace: "default"},
+		Name: "nilnet", Namespace: "default",
 	}
 	require.Nil(t, BuildEnvironmentNetworkPolicy(env))
 }
 
 func TestBuildEnvironmentNetworkPolicySelector(t *testing.T) {
 	env := &agentv1alpha1.AgentEnvironment{
-		ObjectMeta: metav1.ObjectMeta{Name: "sel-env", Namespace: "default"},
+		Name: "sel-env", Namespace: "default",
 		Spec: agentv1alpha1.AgentEnvironmentSpec{
 			Network: &agentv1alpha1.EnvironmentNetwork{AllowedCIDRs: []string{"10.0.0.0/8"}},
 		},

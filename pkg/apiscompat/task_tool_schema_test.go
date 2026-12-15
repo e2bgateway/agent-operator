@@ -18,7 +18,6 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
@@ -27,7 +26,7 @@ import (
 // schemaTask builds a minimal AgentTask for the schema tables.
 func schemaTask(name string, execution *agentv1alpha1.TaskExecution, sessionRef *corev1.LocalObjectReference) *agentv1alpha1.AgentTask {
 	return &agentv1alpha1.AgentTask{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+		Name: name, Namespace: "default",
 		Spec: agentv1alpha1.AgentTaskSpec{
 			AgentRef:   corev1.LocalObjectReference{Name: "a"},
 			Input:      runtime.RawExtension{Raw: []byte(`{}`)},
@@ -132,7 +131,7 @@ func TestAgentToolDefaults(t *testing.T) {
 			Scenario: "builtin tool execution and audit defaults",
 			Build: func() *agentv1alpha1.AgentTool {
 				return &agentv1alpha1.AgentTool{
-					ObjectMeta: metav1.ObjectMeta{Name: "cap-tool", Namespace: "default"},
+					Name: "cap-tool", Namespace: "default",
 					Spec: agentv1alpha1.AgentToolSpec{
 						Type:    "builtin",
 						Builtin: &agentv1alpha1.BuiltinToolSpec{Name: "bash"},

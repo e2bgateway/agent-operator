@@ -17,8 +17,6 @@ package apiscompat
 import (
 	"testing"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 )
 
@@ -26,7 +24,7 @@ import (
 // given model temperature string for the pattern-validation rows.
 func managedAgentWithTemperature(name, temperature string) *agentv1alpha1.ManagedAgent {
 	return &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+		Name: name, Namespace: "default",
 		Spec: agentv1alpha1.ManagedAgentSpec{
 			Image: "runtime:1",
 			Model: agentv1alpha1.ModelSpec{
@@ -116,7 +114,7 @@ func TestManagedAgentSchema(t *testing.T) {
 			Scenario: "harness.maxTurns=0 rejected",
 			Build: func() *agentv1alpha1.ManagedAgent {
 				return &agentv1alpha1.ManagedAgent{
-					ObjectMeta: metav1.ObjectMeta{Name: "turns-zero", Namespace: "default"},
+					Name: "turns-zero", Namespace: "default",
 					Spec: agentv1alpha1.ManagedAgentSpec{
 						Image:   "runtime:1",
 						Model:   agentv1alpha1.ModelSpec{Endpoint: "http://m:8000/v1", Name: "test"},
@@ -130,7 +128,7 @@ func TestManagedAgentSchema(t *testing.T) {
 			Scenario: "harness.maxDurationSeconds=0 rejected",
 			Build: func() *agentv1alpha1.ManagedAgent {
 				return &agentv1alpha1.ManagedAgent{
-					ObjectMeta: metav1.ObjectMeta{Name: "duration-zero", Namespace: "default"},
+					Name: "duration-zero", Namespace: "default",
 					Spec: agentv1alpha1.ManagedAgentSpec{
 						Image:   "runtime:1",
 						Model:   agentv1alpha1.ModelSpec{Endpoint: "http://m:8000/v1", Name: "test"},

@@ -31,7 +31,7 @@ import (
 func TestAgentToolBecomesReady(t *testing.T) {
 	skipWithoutEnvtest(t)
 	tool := &agentv1alpha1.AgentTool{
-		ObjectMeta: metav1.ObjectMeta{Name: "echo", Namespace: "default"},
+		Name: "echo", Namespace: "default",
 		Spec: agentv1alpha1.AgentToolSpec{
 			Type: "http",
 			HTTP: &agentv1alpha1.HTTPToolSpec{URL: "http://echo:9000"},
@@ -50,8 +50,8 @@ func TestAgentToolBecomesReady(t *testing.T) {
 func TestAgentToolInvalidSpec(t *testing.T) {
 	skipWithoutEnvtest(t)
 	tool := &agentv1alpha1.AgentTool{
-		ObjectMeta: metav1.ObjectMeta{Name: "bad", Namespace: "default"},
-		Spec:       agentv1alpha1.AgentToolSpec{Type: "mcp"}, // missing mcp.endpoint
+		Name: "bad", Namespace: "default",
+		Spec: agentv1alpha1.AgentToolSpec{Type: "mcp"}, // missing mcp.endpoint
 	}
 	require.NoError(t, k8sClient.Create(ctx, tool))
 	eventually(t, 10*time.Second, func() bool {
@@ -71,7 +71,7 @@ func TestAgentToolInvalidSpec(t *testing.T) {
 func TestAgentToolBuiltinReady(t *testing.T) {
 	skipWithoutEnvtest(t)
 	tool := &agentv1alpha1.AgentTool{
-		ObjectMeta: metav1.ObjectMeta{Name: "builtin-bash", Namespace: "default"},
+		Name: "builtin-bash", Namespace: "default",
 		Spec: agentv1alpha1.AgentToolSpec{
 			Type:    "builtin",
 			Builtin: &agentv1alpha1.BuiltinToolSpec{Name: "bash"},
@@ -91,7 +91,7 @@ func TestAgentToolBuiltinReady(t *testing.T) {
 func TestToolserverConfigAggregated(t *testing.T) {
 	skipWithoutEnvtest(t)
 	tool := &agentv1alpha1.AgentTool{
-		ObjectMeta: metav1.ObjectMeta{Name: "agg-bash", Namespace: "default"},
+		Name: "agg-bash", Namespace: "default",
 		Spec: agentv1alpha1.AgentToolSpec{
 			Type: "builtin", Builtin: &agentv1alpha1.BuiltinToolSpec{Name: "bash"},
 		},
@@ -110,7 +110,7 @@ func TestToolserverConfigAggregated(t *testing.T) {
 func TestToolserverConfigDeletedWithLastTool(t *testing.T) {
 	skipWithoutEnvtest(t)
 	tool := &agentv1alpha1.AgentTool{
-		ObjectMeta: metav1.ObjectMeta{Name: "last-tool", Namespace: "default"},
+		Name: "last-tool", Namespace: "default",
 		Spec: agentv1alpha1.AgentToolSpec{
 			Type: "builtin", Builtin: &agentv1alpha1.BuiltinToolSpec{Name: "glob"},
 		},
@@ -139,8 +139,8 @@ func TestToolserverConfigDeletedWithLastTool(t *testing.T) {
 func TestAgentToolBuiltinInvalid(t *testing.T) {
 	skipWithoutEnvtest(t)
 	tool := &agentv1alpha1.AgentTool{
-		ObjectMeta: metav1.ObjectMeta{Name: "builtin-bad", Namespace: "default"},
-		Spec:       agentv1alpha1.AgentToolSpec{Type: "builtin"}, // missing builtin.name
+		Name: "builtin-bad", Namespace: "default",
+		Spec: agentv1alpha1.AgentToolSpec{Type: "builtin"}, // missing builtin.name
 	}
 	require.NoError(t, k8sClient.Create(ctx, tool))
 	eventually(t, 10*time.Second, func() bool {

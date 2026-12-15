@@ -692,7 +692,7 @@ tags publish version + :latest, main/release-* publish sha-<short> only)
 and **release** (on release creation: upload bundle.yaml + packaged helm
 chart tgz; the tgz name follows Chart.yaml `version`, currently 0.1.0,
 which lags VERSION 0.2.0 — bump the chart version on the next release).
-Shared tool versions live in `.github/env` (golang 1.26, kind v0.31.0,
+Shared tool versions live in `.github/env` (golang 1.27, kind v0.31.0,
 envtest 1.37.x), imported via `cat .github/env >> $GITHUB_ENV`. All
 actions are SHA-pinned with version comments; test workflows use
 concurrency groups with cancel-in-progress, publish/release serialize
