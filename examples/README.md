@@ -36,7 +36,7 @@ README says so explicitly.
 ## Prerequisites
 
 - docker, kind, helm, kubectl installed locally.
-- Go 1.26+ for the native examples' SDK query CLI (`go run` from the repo
+- Go 1.27+ for the native examples' SDK query CLI (`go run` from the repo
   root).
 - The shared examples cluster, up once per machine:
 

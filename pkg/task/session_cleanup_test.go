@@ -58,11 +58,9 @@ func sandboxMapper() meta.RESTMapper {
 func newDeletingSession(name string) *agentv1alpha1.AgentSession {
 	now := metav1.Now()
 	return &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: name, Namespace: "default", UID: types.UID("uid-" + name),
-			Finalizers:        []string{sessionCleanupFinalizer},
-			DeletionTimestamp: &now,
-		},
+		Name: name, Namespace: "default", UID: types.UID("uid-" + name),
+		Finalizers:        []string{sessionCleanupFinalizer},
+		DeletionTimestamp: &now,
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef:       corev1.LocalObjectReference{Name: name + "-agent"},
 			EnvironmentRef: &corev1.LocalObjectReference{Name: name + "-env"},
@@ -72,7 +70,7 @@ func newDeletingSession(name string) *agentv1alpha1.AgentSession {
 
 func newRetainEnv(name string) *agentv1alpha1.AgentEnvironment {
 	return &agentv1alpha1.AgentEnvironment{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+		Name: name, Namespace: "default",
 		Spec: agentv1alpha1.AgentEnvironmentSpec{
 			Lifecycle: &agentv1alpha1.EnvironmentLifecycle{CleanupPolicy: "retain"},
 		},
@@ -94,7 +92,7 @@ func newOwnedSandbox(s *agentv1alpha1.AgentSession) *unstructured.Unstructured {
 func reconcileSession(t *testing.T, r *AgentSessionReconciler, name string) error {
 	t.Helper()
 	_, err := r.Reconcile(context.Background(), ctrl.Request{
-		NamespacedName: types.NamespacedName{Name: name, Namespace: "default"},
+		Name: name, Namespace: "default",
 	})
 	return err
 }
@@ -163,7 +161,7 @@ func TestFinalizeSessionTransientErrorRetries(t *testing.T) {
 				s.Spec.EnvironmentRef = nil
 				s.Spec.Execution = &agentv1alpha1.SessionExecution{} // still event-mode
 				objs = append(objs, &agentv1alpha1.ManagedAgent{
-					ObjectMeta: metav1.ObjectMeta{Name: s.Name + "-agent", Namespace: "default"},
+					Name: s.Name + "-agent", Namespace: "default",
 					Spec: agentv1alpha1.ManagedAgentSpec{
 						EnvironmentRef: &corev1.LocalObjectReference{Name: s.Name + "-env"},
 					},

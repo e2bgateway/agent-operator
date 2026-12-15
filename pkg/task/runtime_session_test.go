@@ -22,7 +22,6 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
@@ -51,7 +50,7 @@ func TestSessionRuntimeRefWatch(t *testing.T) {
 
 	cleanupSession(t, "rsw-sess", "default")
 	s := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "rsw-sess", Namespace: "default"},
+		Name: "rsw-sess", Namespace: "default",
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef:       corev1.LocalObjectReference{Name: "rsw-agent"},
 			EnvironmentRef: &corev1.LocalObjectReference{Name: "rsw-env"},
@@ -83,7 +82,7 @@ func TestSessionRuntimeRefWatch(t *testing.T) {
 	// Delete the runtime: only the watch can re-gate the task inside 5s
 	// (the session-gate requeue fires at 10s).
 	require.NoError(t, k8sClient.Delete(ctx, &agentv1alpha1.AgentRuntime{
-		ObjectMeta: metav1.ObjectMeta{Name: "rsw-rt", Namespace: "default"},
+		Name: "rsw-rt", Namespace: "default",
 	}))
 	eventually(t, 15*time.Second, func() bool {
 		var rt agentv1alpha1.AgentRuntime

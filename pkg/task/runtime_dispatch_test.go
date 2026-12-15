@@ -70,11 +70,11 @@ func newRuntimeDispatcher(legacyURL, protoURL string) *Dispatcher {
 func createAgentRuntime(t *testing.T, name string, spec agentv1alpha1.AgentRuntimeSpec) {
 	t.Helper()
 	rt := &agentv1alpha1.AgentRuntime{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
-		Spec:       spec,
+		Name: name, Namespace: "default",
+		Spec: spec,
 	}
 	require.NoError(t, k8sClient.Create(ctx, rt))
-	cleanupObject(t, &agentv1alpha1.AgentRuntime{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"}})
+	cleanupObject(t, &agentv1alpha1.AgentRuntime{Name: name, Namespace: "default"})
 	eventually(t, 15*time.Second, func() bool {
 		var live agentv1alpha1.AgentRuntime
 		return k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, &live) == nil &&
@@ -87,7 +87,7 @@ func createAgentRuntime(t *testing.T, name string, spec agentv1alpha1.AgentRunti
 func createRuntimeAgent(t *testing.T, name, rtName string, replicas int32) {
 	t.Helper()
 	a := &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+		Name: name, Namespace: "default",
 		Spec: agentv1alpha1.ManagedAgentSpec{
 			Image:      "mock-runtime:dev",
 			Model:      agentv1alpha1.ModelSpec{Endpoint: "http://llm:8000/v1", Name: "m"},
@@ -103,7 +103,7 @@ func createRuntimeAgent(t *testing.T, name, rtName string, replicas int32) {
 		return k8sClient.Get(ctx, nn, &sts) == nil
 	})
 	if replicas > 0 {
-		sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"}}
+		sts := &appsv1.StatefulSet{Name: name, Namespace: "default"}
 		pokeStatus(t, sts, func(s *appsv1.StatefulSet) {
 			s.Status.Replicas = replicas
 			s.Status.ReadyReplicas = replicas
@@ -207,7 +207,7 @@ func TestRuntimeRefExternalMode(t *testing.T) {
 	cleanupTemplate(t, "rte-tmpl", "default")
 	zero := int32(0)
 	a := &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: "rte-agent", Namespace: "default"},
+		Name: "rte-agent", Namespace: "default",
 		Spec: agentv1alpha1.ManagedAgentSpec{
 			Image:      "mock-runtime:dev",
 			Model:      agentv1alpha1.ModelSpec{Endpoint: "http://llm:8000/v1", Name: "m"},
@@ -272,7 +272,7 @@ func TestRuntimeRefSessionOverride(t *testing.T) {
 
 	cleanupSession(t, "rto-sess", "default")
 	s := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "rto-sess", Namespace: "default"},
+		Name: "rto-sess", Namespace: "default",
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef:       corev1.LocalObjectReference{Name: "rto-agent"},
 			EnvironmentRef: &corev1.LocalObjectReference{Name: "rto-env"},
@@ -315,7 +315,7 @@ func TestRuntimeNotReadyGate(t *testing.T) {
 	require.NoError(t, r.SetupWithManager(mgrRef))
 
 	a := &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: "rtg-agent", Namespace: "default"},
+		Name: "rtg-agent", Namespace: "default",
 		Spec: agentv1alpha1.ManagedAgentSpec{
 			Image:      "mock-runtime:dev",
 			Model:      agentv1alpha1.ModelSpec{Endpoint: "http://llm:8000/v1", Name: "m"},
@@ -329,7 +329,7 @@ func TestRuntimeNotReadyGate(t *testing.T) {
 		var sts appsv1.StatefulSet
 		return k8sClient.Get(ctx, nn, &sts) == nil
 	})
-	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "rtg-agent", Namespace: "default"}}
+	sts := &appsv1.StatefulSet{Name: "rtg-agent", Namespace: "default"}
 	pokeStatus(t, sts, func(s *appsv1.StatefulSet) { s.Status.Replicas = 1; s.Status.ReadyReplicas = 1 })
 	eventually(t, 15*time.Second, func() bool {
 		var got agentv1alpha1.ManagedAgent
@@ -382,7 +382,7 @@ func TestRuntimeNotReadySessionOverride(t *testing.T) {
 
 	cleanupSession(t, "rtg2-sess", "default")
 	s := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "rtg2-sess", Namespace: "default"},
+		Name: "rtg2-sess", Namespace: "default",
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef:       corev1.LocalObjectReference{Name: "rtg2-agent"},
 			EnvironmentRef: &corev1.LocalObjectReference{Name: "rtg2-env"},
@@ -435,7 +435,7 @@ func TestRuntimeRefAssistantEvent(t *testing.T) {
 
 	cleanupSession(t, "rta-sess", "default")
 	s := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "rta-sess", Namespace: "default"},
+		Name: "rta-sess", Namespace: "default",
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef:       corev1.LocalObjectReference{Name: "rta-agent"},
 			EnvironmentRef: &corev1.LocalObjectReference{Name: "rta-env"},
@@ -479,7 +479,7 @@ func TestRuntimeRefAssistantEvent(t *testing.T) {
 	// duplicate the append. Stale reconcilers on the shared manager race
 	// the terminal finalizer removal, so a conflict here is benign.
 	for range 3 {
-		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "rta-task", Namespace: "default"}})
+		_, err := r.Reconcile(ctx, ctrl.Request{Name: "rta-task", Namespace: "default"})
 		if err != nil {
 			require.True(t, apierrors.IsConflict(err), "unexpected reconcile error: %v", err)
 		}
@@ -612,7 +612,7 @@ func TestRuntimeRefSurvivesRuntimeDeletion(t *testing.T) {
 	handle := *running.Status.RuntimeTaskID
 
 	require.NoError(t, k8sClient.Delete(ctx, &agentv1alpha1.AgentRuntime{
-		ObjectMeta: metav1.ObjectMeta{Name: "rsv-rt", Namespace: "default"},
+		Name: "rsv-rt", Namespace: "default",
 	}))
 	eventually(t, 15*time.Second, func() bool {
 		var rt agentv1alpha1.AgentRuntime
@@ -660,7 +660,7 @@ func TestRuntimeRefCancelViaRecord(t *testing.T) {
 	handle := *running.Status.RuntimeTaskID
 
 	require.NoError(t, k8sClient.Delete(ctx, &agentv1alpha1.AgentRuntime{
-		ObjectMeta: metav1.ObjectMeta{Name: "rsc-rt", Namespace: "default"},
+		Name: "rsc-rt", Namespace: "default",
 	}))
 	eventually(t, 15*time.Second, func() bool {
 		var rt agentv1alpha1.AgentRuntime
@@ -670,7 +670,7 @@ func TestRuntimeRefCancelViaRecord(t *testing.T) {
 	// Delete by name (no resourceVersion precondition): polls may have
 	// touched the object since the Running snapshot.
 	require.NoError(t, k8sClient.Delete(ctx, &agentv1alpha1.AgentTask{
-		ObjectMeta: metav1.ObjectMeta{Name: "rsc-task", Namespace: "default"},
+		Name: "rsc-task", Namespace: "default",
 	}))
 	eventually(t, 30*time.Second, func() bool {
 		var got agentv1alpha1.AgentTask

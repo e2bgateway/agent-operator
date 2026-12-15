@@ -36,7 +36,7 @@ func BuildEnvironmentNetworkPolicy(env *agentv1alpha1.AgentEnvironment) *network
 		rules = append(rules, agentv1alpha1.EgressRule{CIDR: cidr})
 	}
 	return &networkingv1.NetworkPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: env.Name + "-egress", Namespace: env.Namespace, Labels: lbls},
+		Name: env.Name + "-egress", Namespace: env.Namespace, Labels: lbls,
 		Spec: networkingv1.NetworkPolicySpec{
 			PodSelector: metav1.LabelSelector{MatchLabels: lbls},
 			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},

@@ -69,7 +69,7 @@ func newEventSessionFixture(t *testing.T, prefix, ip string) {
 	cleanupAgent(t, prefix+"-agent", "default")
 	cleanupSession(t, prefix+"-sess", "default")
 	s := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: prefix + "-sess", Namespace: "default"},
+		Name: prefix + "-sess", Namespace: "default",
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef:       corev1.LocalObjectReference{Name: prefix + "-agent"},
 			EnvironmentRef: &corev1.LocalObjectReference{Name: prefix + "-env"},
@@ -330,7 +330,7 @@ func TestLegacySessionNoEvents(t *testing.T) {
 	cleanupAgent(t, "evleg-agent", "default")
 	cleanupSession(t, "evleg-sess", "default")
 	s := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "evleg-sess", Namespace: "default"},
+		Name: "evleg-sess", Namespace: "default",
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef: corev1.LocalObjectReference{Name: "evleg-agent"},
 		},
@@ -356,7 +356,7 @@ func TestEventSessionUsageAggregation(t *testing.T) {
 	cleanupAgent(t, "evu-agent", "default")
 	cleanupSession(t, "evu-sess", "default")
 	s := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "evu-sess", Namespace: "default"},
+		Name: "evu-sess", Namespace: "default",
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef:       corev1.LocalObjectReference{Name: "evu-agent"},
 			EnvironmentRef: &corev1.LocalObjectReference{Name: "evu-env"},

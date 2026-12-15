@@ -33,7 +33,7 @@ func TestWaitForTaskPhaseFailsFastOnTerminalFailure(t *testing.T) {
 	s := runtime.NewScheme()
 	require.NoError(t, agentv1alpha1.AddToScheme(s))
 	task := &agentv1alpha1.AgentTask{
-		ObjectMeta: metav1.ObjectMeta{Name: "t1", Namespace: "default"},
+		Name: "t1", Namespace: "default",
 		Status: agentv1alpha1.AgentTaskStatus{
 			Phase: agentv1alpha1.TaskPhaseFailed,
 			Conditions: []metav1.Condition{{
@@ -74,8 +74,8 @@ func TestSessionStreamKey(t *testing.T) {
 	s := runtime.NewScheme()
 	require.NoError(t, agentv1alpha1.AddToScheme(s))
 	sess := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "s1", Namespace: "team-a"},
-		Status:     agentv1alpha1.AgentSessionStatus{SessionID: "sess_uid1"},
+		Name: "s1", Namespace: "team-a",
+		Status: agentv1alpha1.AgentSessionStatus{SessionID: "sess_uid1"},
 	}
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(sess).Build()
 	f := &Framework{Client: c, Namespace: "default"}

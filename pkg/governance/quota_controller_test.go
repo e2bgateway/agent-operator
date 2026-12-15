@@ -20,7 +20,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
@@ -29,12 +28,12 @@ import (
 func TestQuotaAggregatesUsage(t *testing.T) {
 	skipWithoutEnvtest(t)
 	q := &agentv1alpha1.AgentQuota{
-		ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: "default"},
-		Spec:       agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{Agents: 5, ConcurrentTasks: 2, TokensPerDay: 1000}},
+		Name: "default", Namespace: "default",
+		Spec: agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{Agents: 5, ConcurrentTasks: 2, TokensPerDay: 1000}},
 	}
 	require.NoError(t, k8sClient.Create(ctx, q))
 	a := &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: "quota-agent", Namespace: "default"},
+		Name: "quota-agent", Namespace: "default",
 		Spec: agentv1alpha1.ManagedAgentSpec{
 			Image: "mock-runtime:dev",
 			Model: agentv1alpha1.ModelSpec{Endpoint: "http://llm:8000/v1", Name: "m"},
@@ -51,14 +50,14 @@ func TestCheckQuotaDeniesOverLimit(t *testing.T) {
 	skipWithoutEnvtest(t)
 	// Hard.ConcurrentTasks: 0 would mean unlimited, so exercise denial via
 	// the agents dimension: hard=1 with one existing agent denies addAgents=1.
-	require.NoError(t, k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tight"}}))
+	require.NoError(t, k8sClient.Create(ctx, &corev1.Namespace{Name: "tight"}))
 	q := &agentv1alpha1.AgentQuota{
-		ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: "tight"},
-		Spec:       agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{Agents: 1}},
+		Name: "default", Namespace: "tight",
+		Spec: agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{Agents: 1}},
 	}
 	require.NoError(t, k8sClient.Create(ctx, q))
 	a := &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: "tight-agent", Namespace: "tight"},
+		Name: "tight-agent", Namespace: "tight",
 		Spec: agentv1alpha1.ManagedAgentSpec{
 			Image: "mock-runtime:dev",
 			Model: agentv1alpha1.ModelSpec{Endpoint: "http://llm:8000/v1", Name: "m"},

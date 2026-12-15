@@ -1,6 +1,6 @@
 module github.com/e2bgateway/agent-operator/pkg/sdk
 
-go 1.26.0
+go 1.27.0
 
 replace github.com/e2bgateway/agent-operator/pkg/apis => ../apis
 
@@ -10,8 +10,8 @@ require (
 	github.com/e2bgateway/agent-operator/pkg/apis v0.0.0-00010101000000-000000000000
 	github.com/e2bgateway/agent-operator/pkg/client v0.0.0-00010101000000-000000000000
 	github.com/stretchr/testify v1.12.1
-	k8s.io/api v0.37.3
-	k8s.io/apimachinery v0.37.3
+	k8s.io/api v0.37.4
+	k8s.io/apimachinery v0.37.4
 	k8s.io/client-go v0.37.3
 )
 

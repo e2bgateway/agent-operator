@@ -97,7 +97,7 @@ func g4GetSession(t *testing.T, c client.Client, name string) *agentv1alpha1.Age
 
 // ctrlRequest builds a default-namespace reconcile request.
 func ctrlRequest(name string) ctrl.Request {
-	return ctrl.Request{NamespacedName: types.NamespacedName{Name: name, Namespace: "default"}}
+	return ctrl.Request{Name: name, Namespace: "default"}
 }
 
 // TestTerminalAppendFailureExemption verifies that terminal target phases
@@ -577,8 +577,8 @@ func TestSessionWatchMapping(t *testing.T) {
 	s3.Spec.AgentRef = corev1.LocalObjectReference{Name: "wb-agent"}
 	s3.Spec.EnvironmentRef = &corev1.LocalObjectReference{Name: "wa-env1"}
 	s4 := &agentv1alpha1.AgentSession{ // legacy: excluded from the agent watch
-		ObjectMeta: metav1.ObjectMeta{Name: "wa-s4", Namespace: "default"},
-		Spec:       agentv1alpha1.AgentSessionSpec{AgentRef: corev1.LocalObjectReference{Name: "wa-agent"}},
+		Name: "wa-s4", Namespace: "default",
+		Spec: agentv1alpha1.AgentSessionSpec{AgentRef: corev1.LocalObjectReference{Name: "wa-agent"}},
 	}
 	s5 := hardeningSession("wa-s5", "") // explicit env2
 	s5.Spec.AgentRef = corev1.LocalObjectReference{Name: "wb-agent"}
@@ -707,9 +707,9 @@ func TestUsageAggregationRetriesOnConflict(t *testing.T) {
 // not a phase-based refusal.
 func TestInterruptLegacySessionMessage(t *testing.T) {
 	sess := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "ilg-sess", Namespace: "default"},
-		Spec:       agentv1alpha1.AgentSessionSpec{AgentRef: corev1.LocalObjectReference{Name: "ilg-agent"}},
-		Status:     agentv1alpha1.AgentSessionStatus{Phase: agentv1alpha1.SessionPhaseActive},
+		Name: "ilg-sess", Namespace: "default",
+		Spec:   agentv1alpha1.AgentSessionSpec{AgentRef: corev1.LocalObjectReference{Name: "ilg-agent"}},
+		Status: agentv1alpha1.AgentSessionStatus{Phase: agentv1alpha1.SessionPhaseActive},
 	}
 	task := newTask("ilg-task", "ilg-agent")
 	task.Spec.SessionRef = &corev1.LocalObjectReference{Name: "ilg-sess"}

@@ -51,7 +51,7 @@ func idlePausedSession(t *testing.T, prefix, ip string) {
 	cleanupSession(t, prefix+"-sess", "default")
 	idle := int64(3600)
 	s := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: prefix + "-sess", Namespace: "default"},
+		Name: prefix + "-sess", Namespace: "default",
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef:           corev1.LocalObjectReference{Name: prefix + "-agent"},
 			EnvironmentRef:     &corev1.LocalObjectReference{Name: prefix + "-env"},
@@ -152,7 +152,7 @@ func TestEventSessionIdlePauseWithoutSandbox(t *testing.T) {
 	// Environment without spec.sandbox: the session Running path has no
 	// sandbox gate, but idle auto-pause must still apply.
 	env := &agentv1alpha1.AgentEnvironment{
-		ObjectMeta: metav1.ObjectMeta{Name: "nsidle-env", Namespace: "default"},
+		Name: "nsidle-env", Namespace: "default",
 	}
 	require.NoError(t, k8sClient.Create(ctx, env))
 	cleanupEnv(t, "nsidle-env", "default")
@@ -166,7 +166,7 @@ func TestEventSessionIdlePauseWithoutSandbox(t *testing.T) {
 	cleanupSession(t, "nsidle-sess", "default")
 	idle := int64(3600)
 	s := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "nsidle-sess", Namespace: "default"},
+		Name: "nsidle-sess", Namespace: "default",
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef:           corev1.LocalObjectReference{Name: "nsidle-agent"},
 			EnvironmentRef:     &corev1.LocalObjectReference{Name: "nsidle-env"},

@@ -20,7 +20,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -31,7 +30,7 @@ import (
 // eventSession builds a Running event-mode session (EnvironmentRef opts it in).
 func eventSession(name string) *agentv1alpha1.AgentSession {
 	return &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns"},
+		Name: name, Namespace: "ns",
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef:       corev1.LocalObjectReference{Name: "a"},
 			EnvironmentRef: &corev1.LocalObjectReference{Name: "env"},
@@ -56,7 +55,7 @@ func sessionQuotaClient(t *testing.T, objs ...client.Object) client.Client {
 
 func sessionQuota(sessions, concurrent int64) *agentv1alpha1.AgentQuota {
 	return &agentv1alpha1.AgentQuota{
-		ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: "ns"},
+		Name: "default", Namespace: "ns",
 		Spec: agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{
 			Sessions: sessions, ConcurrentSessions: concurrent,
 		}},

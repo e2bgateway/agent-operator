@@ -38,23 +38,23 @@ func cleanupObject(t *testing.T, obj client.Object) {
 }
 
 func cleanupSession(t *testing.T, name, ns string) {
-	cleanupObject(t, &agentv1alpha1.AgentSession{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns}})
+	cleanupObject(t, &agentv1alpha1.AgentSession{Name: name, Namespace: ns})
 }
 
 func cleanupAgent(t *testing.T, name, ns string) {
-	cleanupObject(t, &agentv1alpha1.ManagedAgent{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns}})
+	cleanupObject(t, &agentv1alpha1.ManagedAgent{Name: name, Namespace: ns})
 }
 
 func cleanupEnv(t *testing.T, name, ns string) {
-	cleanupObject(t, &agentv1alpha1.AgentEnvironment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns}})
+	cleanupObject(t, &agentv1alpha1.AgentEnvironment{Name: name, Namespace: ns})
 }
 
 func cleanupTask(t *testing.T, name, ns string) {
-	cleanupObject(t, &agentv1alpha1.AgentTask{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns}})
+	cleanupObject(t, &agentv1alpha1.AgentTask{Name: name, Namespace: ns})
 }
 
 func cleanupPod(t *testing.T, name, ns string) {
-	cleanupObject(t, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns}})
+	cleanupObject(t, &corev1.Pod{Name: name, Namespace: ns})
 }
 
 func cleanupTemplate(t *testing.T, name, ns string) {
@@ -82,7 +82,7 @@ func createEnvWithTemplate(t *testing.T, envName, tmplName string) {
 	cleanupTemplate(t, tmplName, "default")
 	cleanupEnv(t, envName, "default")
 	env := &agentv1alpha1.AgentEnvironment{
-		ObjectMeta: metav1.ObjectMeta{Name: envName, Namespace: "default"},
+		Name: envName, Namespace: "default",
 		Spec: agentv1alpha1.AgentEnvironmentSpec{
 			Sandbox: &agentv1alpha1.EnvironmentSandbox{TemplateRef: corev1.LocalObjectReference{Name: tmplName}},
 		},
@@ -140,7 +140,7 @@ func TestEventSessionStartingUntilSandboxReady(t *testing.T) {
 	cleanupAgent(t, "lc-agent", "default")
 	cleanupSession(t, "lc-sess", "default")
 	s := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "lc-sess", Namespace: "default"},
+		Name: "lc-sess", Namespace: "default",
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef:       corev1.LocalObjectReference{Name: "lc-agent"},
 			EnvironmentRef: &corev1.LocalObjectReference{Name: "lc-env"},
@@ -175,7 +175,7 @@ func TestEventSessionPauseResume(t *testing.T) {
 	cleanupAgent(t, "pr-agent", "default")
 	cleanupSession(t, "pr-sess", "default")
 	s := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "pr-sess", Namespace: "default"},
+		Name: "pr-sess", Namespace: "default",
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef:       corev1.LocalObjectReference{Name: "pr-agent"},
 			EnvironmentRef: &corev1.LocalObjectReference{Name: "pr-env"},
@@ -224,7 +224,7 @@ func TestEventSessionDeleteCleansSandbox(t *testing.T) {
 	cleanupAgent(t, "del-agent", "default")
 	cleanupSession(t, "del-sess", "default")
 	s := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "del-sess", Namespace: "default"},
+		Name: "del-sess", Namespace: "default",
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef:       corev1.LocalObjectReference{Name: "del-agent"},
 			EnvironmentRef: &corev1.LocalObjectReference{Name: "del-env"},
@@ -276,23 +276,23 @@ func hasQuotaExceeded(s *agentv1alpha1.AgentSession) bool {
 // quota tests never pollute the shared "default" namespace.
 func createQuotaSessionFixture(t *testing.T, ns, prefix string, hardSessions int64) {
 	t.Helper()
-	if err := k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
+	if err := k8sClient.Create(ctx, &corev1.Namespace{Name: ns}); err != nil {
 		t.Fatal(err)
 	}
-	cleanupObject(t, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}})
+	cleanupObject(t, &corev1.Namespace{Name: ns})
 	if err := k8sClient.Create(ctx, &agentv1alpha1.AgentQuota{
-		ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: ns},
-		Spec:       agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{Sessions: hardSessions}},
+		Name: "default", Namespace: ns,
+		Spec: agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{Sessions: hardSessions}},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	cleanupObject(t, &agentv1alpha1.AgentQuota{ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: ns}})
+	cleanupObject(t, &agentv1alpha1.AgentQuota{Name: "default", Namespace: ns})
 	createSandboxTemplate(t, prefix+"-tmpl", ns)
 	cleanupTemplate(t, prefix+"-tmpl", ns)
 	cleanupEnv(t, prefix+"-env", ns)
 	cleanupAgent(t, prefix+"-agent", ns)
 	env := &agentv1alpha1.AgentEnvironment{
-		ObjectMeta: metav1.ObjectMeta{Name: prefix + "-env", Namespace: ns},
+		Name: prefix + "-env", Namespace: ns,
 		Spec: agentv1alpha1.AgentEnvironmentSpec{
 			Sandbox: &agentv1alpha1.EnvironmentSandbox{TemplateRef: corev1.LocalObjectReference{Name: prefix + "-tmpl"}},
 		},
@@ -306,7 +306,7 @@ func createQuotaSessionFixture(t *testing.T, ns, prefix string, hardSessions int
 			live.Status.Phase == agentv1alpha1.PhaseReady
 	})
 	a := &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: prefix + "-agent", Namespace: ns},
+		Name: prefix + "-agent", Namespace: ns,
 		Spec: agentv1alpha1.ManagedAgentSpec{
 			Image: "mock-runtime:dev",
 			Model: agentv1alpha1.ModelSpec{Endpoint: "http://llm:8000/v1", Name: "m"},
@@ -321,7 +321,7 @@ func newEventSessionInNS(t *testing.T, name, ns, prefix string) *agentv1alpha1.A
 	t.Helper()
 	cleanupSession(t, name, ns)
 	return &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+		Name: name, Namespace: ns,
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef:       corev1.LocalObjectReference{Name: prefix + "-agent"},
 			EnvironmentRef: &corev1.LocalObjectReference{Name: prefix + "-env"},
@@ -403,7 +403,7 @@ func TestEventSessionResumePersistsResuming(t *testing.T) {
 	cleanupAgent(t, "rzl-agent", "default")
 	cleanupSession(t, "rzl-sess", "default")
 	s := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "rzl-sess", Namespace: "default"},
+		Name: "rzl-sess", Namespace: "default",
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef:       corev1.LocalObjectReference{Name: "rzl-agent"},
 			EnvironmentRef: &corev1.LocalObjectReference{Name: "rzl-env"},
@@ -459,7 +459,7 @@ func TestEventSessionExpirySnapshotSurvivesEnvDeletion(t *testing.T) {
 	cleanupEnv(t, "exp-env", "default")
 	max := int64(3600)
 	env := &agentv1alpha1.AgentEnvironment{
-		ObjectMeta: metav1.ObjectMeta{Name: "exp-env", Namespace: "default"},
+		Name: "exp-env", Namespace: "default",
 		Spec: agentv1alpha1.AgentEnvironmentSpec{
 			Sandbox:   &agentv1alpha1.EnvironmentSandbox{TemplateRef: corev1.LocalObjectReference{Name: "exp-tmpl"}},
 			Lifecycle: &agentv1alpha1.EnvironmentLifecycle{MaxLifetimeSeconds: &max},
@@ -475,7 +475,7 @@ func TestEventSessionExpirySnapshotSurvivesEnvDeletion(t *testing.T) {
 	cleanupAgent(t, "exp-agent", "default")
 	cleanupSession(t, "exp-sess", "default")
 	s := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "exp-sess", Namespace: "default"},
+		Name: "exp-sess", Namespace: "default",
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef:       corev1.LocalObjectReference{Name: "exp-agent"},
 			EnvironmentRef: &corev1.LocalObjectReference{Name: "exp-env"},
@@ -541,7 +541,7 @@ func TestEventSessionRunningKeepsPhaseOnAgentDeletion(t *testing.T) {
 	cleanupAgent(t, "agl-agent", "default")
 	cleanupSession(t, "agl-sess", "default")
 	s := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "agl-sess", Namespace: "default"},
+		Name: "agl-sess", Namespace: "default",
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef:       corev1.LocalObjectReference{Name: "agl-agent"},
 			EnvironmentRef: &corev1.LocalObjectReference{Name: "agl-env"},
@@ -589,7 +589,7 @@ func TestEventSessionCancel(t *testing.T) {
 	cleanupAgent(t, "cx-agent", "default")
 	cleanupSession(t, "cx-sess", "default")
 	s := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "cx-sess", Namespace: "default"},
+		Name: "cx-sess", Namespace: "default",
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef:       corev1.LocalObjectReference{Name: "cx-agent"},
 			EnvironmentRef: &corev1.LocalObjectReference{Name: "cx-env"},

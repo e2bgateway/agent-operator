@@ -43,7 +43,7 @@ func TestAgentRuntimeReadyGate(t *testing.T) {
 	a.Spec.RuntimeRef = &corev1.LocalObjectReference{Name: "gate-rt"}
 	require.NoError(t, k8sClient.Create(ctx, a))
 	nn := types.NamespacedName{Name: "rt-gate", Namespace: "default"}
-	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "rt-gate", Namespace: "default"}}
+	sts := &appsv1.StatefulSet{Name: "rt-gate", Namespace: "default"}
 
 	// 1. Missing runtime: RuntimeReady=False and phase stays Pending even
 	// after the StatefulSet reports ready replicas.
@@ -67,7 +67,7 @@ func TestAgentRuntimeReadyGate(t *testing.T) {
 	// opens without any manual status poke.
 	newRuntime := func() *agentv1alpha1.AgentRuntime {
 		return &agentv1alpha1.AgentRuntime{
-			ObjectMeta: metav1.ObjectMeta{Name: "gate-rt", Namespace: "default"},
+			Name: "gate-rt", Namespace: "default",
 			Spec: agentv1alpha1.AgentRuntimeSpec{
 				Protocol: agentv1alpha1.RuntimeProtocolA2A,
 				Port:     new(int32(9000)),
@@ -120,7 +120,7 @@ func TestAgentNoRuntimeRefLegacy(t *testing.T) {
 	a.Spec.Tools = nil
 	require.NoError(t, k8sClient.Create(ctx, a))
 	nn := types.NamespacedName{Name: "legacy-pin", Namespace: "default"}
-	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "legacy-pin", Namespace: "default"}}
+	sts := &appsv1.StatefulSet{Name: "legacy-pin", Namespace: "default"}
 	eventually(t, 15*time.Second, func() bool {
 		return k8sClient.Get(ctx, nn, sts) == nil
 	})
@@ -148,7 +148,7 @@ func TestAgentNoRuntimeRefLegacy(t *testing.T) {
 func TestAgentExternalRuntimeReady(t *testing.T) {
 	skipWithoutEnvtest(t)
 	rt := &agentv1alpha1.AgentRuntime{
-		ObjectMeta: metav1.ObjectMeta{Name: "ext-rt", Namespace: "default"},
+		Name: "ext-rt", Namespace: "default",
 		Spec: agentv1alpha1.AgentRuntimeSpec{
 			Endpoint: new("http://external.example:9000"),
 		},
@@ -182,12 +182,12 @@ func TestAgentExternalRuntimeReady(t *testing.T) {
 func TestMapRuntimeToAgents(t *testing.T) {
 	s := runtime.NewScheme()
 	require.NoError(t, agentv1alpha1.AddToScheme(s))
-	rt := &agentv1alpha1.AgentRuntime{ObjectMeta: metav1.ObjectMeta{Name: "rt", Namespace: "default"}}
+	rt := &agentv1alpha1.AgentRuntime{Name: "rt", Namespace: "default"}
 	ref := &corev1.LocalObjectReference{Name: "rt"}
 	agent := func(name, ns string, runtimeRef *corev1.LocalObjectReference) *agentv1alpha1.ManagedAgent {
 		return &agentv1alpha1.ManagedAgent{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
-			Spec:       agentv1alpha1.ManagedAgentSpec{RuntimeRef: runtimeRef},
+			Name: name, Namespace: ns,
+			Spec: agentv1alpha1.ManagedAgentSpec{RuntimeRef: runtimeRef},
 		}
 	}
 	referencing := agent("a-ref", "default", ref)
@@ -199,5 +199,5 @@ func TestMapRuntimeToAgents(t *testing.T) {
 	r := &ManagedAgentReconciler{Client: c, Scheme: s}
 
 	reqs := r.mapRuntimeToAgents(context.Background(), rt)
-	require.Equal(t, []reconcile.Request{{NamespacedName: types.NamespacedName{Name: "a-ref", Namespace: "default"}}}, reqs)
+	require.Equal(t, []reconcile.Request{{Name: "a-ref", Namespace: "default"}}, reqs)
 }

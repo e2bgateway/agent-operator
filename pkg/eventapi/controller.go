@@ -208,28 +208,26 @@ func desiredDeployment(opts Options) *appsv1.Deployment {
 		"--objects-dir=" + objectsDir,
 	}
 	volumes := []corev1.Volume{{
-		Name:         "objects",
-		VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+		Name:     "objects",
+		EmptyDir: &corev1.EmptyDirVolumeSource{},
 	}}
 	mounts := []corev1.VolumeMount{{Name: "objects", MountPath: objectsDir}}
 	if opts.DSNSecretName != "" {
 		args = append(args, "--store-dsn-file="+dsnDir+"/"+dsnFileName)
 		volumes = append(volumes, corev1.Volume{
 			Name: "dsn",
-			VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
+			Secret: &corev1.SecretVolumeSource{
 				SecretName: opts.DSNSecretName,
 				Items:      []corev1.KeyToPath{{Key: dsnSecretKey, Path: dsnFileName}},
-			}},
+			},
 		})
 		mounts = append(mounts, corev1.VolumeMount{Name: "dsn", MountPath: dsnDir, ReadOnly: true})
 	}
 	probe := &corev1.Probe{
-		ProbeHandler: corev1.ProbeHandler{
-			HTTPGet: &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromString("http")},
-		},
+		HTTPGet: &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromString("http")},
 	}
 	return &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Name: Name, Namespace: opts.Namespace, Labels: labels},
+		Name: Name, Namespace: opts.Namespace, Labels: labels,
 		Spec: appsv1.DeploymentSpec{
 			Replicas: &replicas,
 			Selector: &metav1.LabelSelector{MatchLabels: labels},
@@ -292,7 +290,7 @@ func desiredIngressNetworkPolicy(opts Options) *networkingv1.NetworkPolicy {
 	labels := map[string]string{"app.kubernetes.io/name": Name}
 	tcp := corev1.ProtocolTCP
 	return &networkingv1.NetworkPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: Name + "-ingress", Namespace: opts.Namespace, Labels: labels},
+		Name: Name + "-ingress", Namespace: opts.Namespace, Labels: labels,
 		Spec: networkingv1.NetworkPolicySpec{
 			PodSelector: metav1.LabelSelector{MatchLabels: labels},
 			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
@@ -320,7 +318,7 @@ func desiredIngressNetworkPolicy(opts Options) *networkingv1.NetworkPolicy {
 func desiredService(opts Options) *corev1.Service {
 	labels := map[string]string{"app.kubernetes.io/name": Name}
 	return &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{Name: Name, Namespace: opts.Namespace, Labels: labels},
+		Name: Name, Namespace: opts.Namespace, Labels: labels,
 		Spec: corev1.ServiceSpec{
 			Selector: labels,
 			Ports: []corev1.ServicePort{{

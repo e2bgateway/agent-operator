@@ -91,7 +91,7 @@ Memory is carried by the **A2A `contextId`**, end to end:
 ## Prerequisites
 
 - docker, kind, helm, kubectl installed locally
-- Go 1.26+ (the SDK query CLI runs via `go run` from the repo root)
+- Go 1.27+ (the SDK query CLI runs via `go run` from the repo root)
 - the shared examples cluster up (once per machine):
 
   ```bash

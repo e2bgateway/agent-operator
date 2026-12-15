@@ -29,7 +29,7 @@ import (
 func createSessionAgent(t *testing.T, name string) {
 	t.Helper()
 	a := &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: name + "-agent", Namespace: "default"},
+		Name: name + "-agent", Namespace: "default",
 		Spec: agentv1alpha1.ManagedAgentSpec{
 			Image: "mock-runtime:dev",
 			Model: agentv1alpha1.ModelSpec{Endpoint: "http://llm:8000/v1", Name: "m"},
@@ -42,8 +42,8 @@ func TestSessionActiveWithContextPath(t *testing.T) {
 	skipWithoutEnvtest(t)
 	createSessionAgent(t, "sess1")
 	s := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "sess1", Namespace: "default"},
-		Spec:       agentv1alpha1.AgentSessionSpec{AgentRef: corev1.LocalObjectReference{Name: "sess1-agent"}},
+		Name: "sess1", Namespace: "default",
+		Spec: agentv1alpha1.AgentSessionSpec{AgentRef: corev1.LocalObjectReference{Name: "sess1-agent"}},
 	}
 	require.NoError(t, k8sClient.Create(ctx, s))
 	eventually(t, 15*time.Second, func() bool {
@@ -61,7 +61,7 @@ func TestSessionIdleTimeout(t *testing.T) {
 	createSessionAgent(t, "sess2")
 	idle := int64(1)
 	s := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "sess2", Namespace: "default"},
+		Name: "sess2", Namespace: "default",
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef:           corev1.LocalObjectReference{Name: "sess2-agent"},
 			IdleTimeoutSeconds: &idle,
@@ -73,7 +73,7 @@ func TestSessionIdleTimeout(t *testing.T) {
 		var got agentv1alpha1.AgentSession
 		return k8sClient.Get(ctx, nn, &got) == nil && got.Status.Phase == agentv1alpha1.SessionPhaseActive
 	})
-	got := &agentv1alpha1.AgentSession{ObjectMeta: metav1.ObjectMeta{Name: "sess2", Namespace: "default"}}
+	got := &agentv1alpha1.AgentSession{Name: "sess2", Namespace: "default"}
 	pokeStatus(t, got, func(s *agentv1alpha1.AgentSession) {
 		past := metav1.NewTime(time.Now().Add(-10 * time.Second))
 		s.Status.LastActiveTime = &past
@@ -87,8 +87,8 @@ func TestSessionIdleTimeout(t *testing.T) {
 func TestSessionMissingAgent(t *testing.T) {
 	skipWithoutEnvtest(t)
 	s := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "sess3", Namespace: "default"},
-		Spec:       agentv1alpha1.AgentSessionSpec{AgentRef: corev1.LocalObjectReference{Name: "no-such-agent"}},
+		Name: "sess3", Namespace: "default",
+		Spec: agentv1alpha1.AgentSessionSpec{AgentRef: corev1.LocalObjectReference{Name: "no-such-agent"}},
 	}
 	require.NoError(t, k8sClient.Create(ctx, s))
 	eventually(t, 15*time.Second, func() bool {

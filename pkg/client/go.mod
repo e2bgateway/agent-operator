@@ -1,11 +1,11 @@
 module github.com/e2bgateway/agent-operator/pkg/client
 
-go 1.26.0
+go 1.27.0
 
 require (
 	github.com/e2bgateway/agent-operator/pkg/apis v0.0.0-00010101000000-000000000000
-	k8s.io/api v0.37.3
-	k8s.io/apimachinery v0.37.3
+	k8s.io/api v0.37.4
+	k8s.io/apimachinery v0.37.4
 	k8s.io/client-go v0.37.3
 	sigs.k8s.io/structured-merge-diff/v6 v6.4.2
 )

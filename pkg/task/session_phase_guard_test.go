@@ -61,7 +61,7 @@ func pollRebindFixture(t *testing.T, prefix string, sess *agentv1alpha1.AgentSes
 // legacyGuardSession is a non-event-mode session in the given phase.
 func legacyGuardSession(name, phase string) *agentv1alpha1.AgentSession {
 	return &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+		Name: name, Namespace: "default",
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef: corev1.LocalObjectReference{Name: name + "-agent"},
 		},

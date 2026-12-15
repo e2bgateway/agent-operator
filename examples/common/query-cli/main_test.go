@@ -42,12 +42,12 @@ func succeedAfterFirstGet(kc *fake.Clientset, output string) {
 		name := action.(k8stesting.GetAction).GetName()
 		if gets < 2 {
 			return true, &agentv1alpha1.AgentTask{
-				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
-				Status:     agentv1alpha1.AgentTaskStatus{Phase: agentv1alpha1.TaskPhaseRunning},
+				Name: name, Namespace: "default",
+				Status: agentv1alpha1.AgentTaskStatus{Phase: agentv1alpha1.TaskPhaseRunning},
 			}, nil
 		}
 		return true, &agentv1alpha1.AgentTask{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Name: name, Namespace: "default",
 			Status: agentv1alpha1.AgentTaskStatus{
 				Phase:  agentv1alpha1.TaskPhaseSucceeded,
 				Output: runtime.RawExtension{Raw: []byte(output)},
@@ -58,7 +58,7 @@ func succeedAfterFirstGet(kc *fake.Clientset, output string) {
 
 func TestRunExistingSession(t *testing.T) {
 	kc := fake.NewSimpleClientset(&agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "sess1", Namespace: "default"},
+		Name: "sess1", Namespace: "default",
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef: corev1.LocalObjectReference{Name: "agent1"},
 		},
@@ -115,7 +115,7 @@ func TestRunFailedTask(t *testing.T) {
 	kc.PrependReactor("get", "agenttasks", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		name := action.(k8stesting.GetAction).GetName()
 		return true, &agentv1alpha1.AgentTask{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Name: name, Namespace: "default",
 			Status: agentv1alpha1.AgentTaskStatus{
 				Phase: agentv1alpha1.TaskPhaseFailed,
 				Conditions: []metav1.Condition{{

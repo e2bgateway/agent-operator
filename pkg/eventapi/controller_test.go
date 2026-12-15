@@ -30,7 +30,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -40,7 +39,7 @@ import (
 // newTestNamespace creates a fresh namespace so each test owns its singleton.
 func newTestNamespace(t *testing.T) string {
 	t.Helper()
-	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("eventapi-%d", time.Now().UnixNano())}}
+	ns := &corev1.Namespace{Name: fmt.Sprintf("eventapi-%d", time.Now().UnixNano())}
 	require.NoError(t, k8sClient.Create(ctx, ns))
 	t.Cleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, ns)) })
 	return ns.Name

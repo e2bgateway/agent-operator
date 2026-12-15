@@ -123,7 +123,7 @@ func (f *fakeRuntime) receivedDelete(id string) bool {
 func createReadyAgent(t *testing.T, name string) {
 	t.Helper()
 	a := &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+		Name: name, Namespace: "default",
 		Spec: agentv1alpha1.ManagedAgentSpec{
 			Image: "mock-runtime:dev",
 			Model: agentv1alpha1.ModelSpec{Endpoint: "http://llm:8000/v1", Name: "m"},
@@ -135,7 +135,7 @@ func createReadyAgent(t *testing.T, name string) {
 		var sts appsv1.StatefulSet
 		return k8sClient.Get(ctx, nn, &sts) == nil
 	})
-	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"}}
+	sts := &appsv1.StatefulSet{Name: name, Namespace: "default"}
 	pokeStatus(t, sts, func(s *appsv1.StatefulSet) {
 		s.Status.Replicas = 1
 		s.Status.ReadyReplicas = 1
@@ -149,12 +149,10 @@ func createReadyAgent(t *testing.T, name string) {
 func createReadyPod(t *testing.T, name, agentName string) *corev1.Pod {
 	t.Helper()
 	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: name, Namespace: "default",
-			Labels: map[string]string{
-				"app.kubernetes.io/name": "managed-agent",
-				"agent.managed.io/agent": agentName,
-			},
+		Name: name, Namespace: "default",
+		Labels: map[string]string{
+			"app.kubernetes.io/name": "managed-agent",
+			"agent.managed.io/agent": agentName,
 		},
 		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "agent", Image: "mock-runtime:dev"}}},
 	}
@@ -174,7 +172,7 @@ func createReadyPod(t *testing.T, name, agentName string) *corev1.Pod {
 
 func newTask(name, agentName string) *agentv1alpha1.AgentTask {
 	return &agentv1alpha1.AgentTask{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+		Name: name, Namespace: "default",
 		Spec: agentv1alpha1.AgentTaskSpec{
 			AgentRef: corev1.LocalObjectReference{Name: agentName},
 			Input:    runtime.RawExtension{Raw: []byte(`{"msg":"hi"}`)},
@@ -278,8 +276,8 @@ func TestTaskSessionBinding(t *testing.T) {
 	createReadyAgent(t, "tb")
 	createReadyPod(t, "tb-0", "tb")
 	s := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "sess-bind", Namespace: "default"},
-		Spec:       agentv1alpha1.AgentSessionSpec{AgentRef: corev1.LocalObjectReference{Name: "tb"}},
+		Name: "sess-bind", Namespace: "default",
+		Spec: agentv1alpha1.AgentSessionSpec{AgentRef: corev1.LocalObjectReference{Name: "tb"}},
 	}
 	require.NoError(t, k8sClient.Create(ctx, s))
 	task := newTask("task-sess", "tb")
@@ -382,8 +380,8 @@ func TestSessionBindingRecoveredInPoll(t *testing.T) {
 	createReadyAgent(t, "tg")
 	createReadyPod(t, "tg-0", "tg")
 	s := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "sess-recover", Namespace: "default"},
-		Spec:       agentv1alpha1.AgentSessionSpec{AgentRef: corev1.LocalObjectReference{Name: "tg"}},
+		Name: "sess-recover", Namespace: "default",
+		Spec: agentv1alpha1.AgentSessionSpec{AgentRef: corev1.LocalObjectReference{Name: "tg"}},
 	}
 	require.NoError(t, k8sClient.Create(ctx, s))
 	task := newTask("task-rebind", "tg")
@@ -397,7 +395,7 @@ func TestSessionBindingRecoveredInPoll(t *testing.T) {
 		var got agentv1alpha1.AgentSession
 		return k8sClient.Get(ctx, nn, &got) == nil && got.Status.BoundPod == "tg-0"
 	})
-	sess := &agentv1alpha1.AgentSession{ObjectMeta: metav1.ObjectMeta{Name: "sess-recover", Namespace: "default"}}
+	sess := &agentv1alpha1.AgentSession{Name: "sess-recover", Namespace: "default"}
 	pokeStatus(t, sess, func(s *agentv1alpha1.AgentSession) { s.Status.BoundPod = "" })
 	eventually(t, 30*time.Second, func() bool {
 		var got agentv1alpha1.AgentSession
@@ -414,13 +412,13 @@ func TestTimeoutRetryGetsFreshWindow(t *testing.T) {
 	// collide on the fixed names. Wait for the task's cleanup finalizer to
 	// drain before the next run re-creates it; agent/pod have no finalizers.
 	t.Cleanup(func() {
-		_ = k8sClient.Delete(ctx, &agentv1alpha1.AgentTask{ObjectMeta: metav1.ObjectMeta{Name: "task-fresh", Namespace: "default"}})
+		_ = k8sClient.Delete(ctx, &agentv1alpha1.AgentTask{Name: "task-fresh", Namespace: "default"})
 		eventually(t, 15*time.Second, func() bool {
 			var cur agentv1alpha1.AgentTask
 			return apierrors.IsNotFound(k8sClient.Get(ctx, nn, &cur))
 		})
-		_ = k8sClient.Delete(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "tf-0", Namespace: "default"}})
-		_ = k8sClient.Delete(ctx, &agentv1alpha1.ManagedAgent{ObjectMeta: metav1.ObjectMeta{Name: "tf", Namespace: "default"}})
+		_ = k8sClient.Delete(ctx, &corev1.Pod{Name: "tf-0", Namespace: "default"})
+		_ = k8sClient.Delete(ctx, &agentv1alpha1.ManagedAgent{Name: "tf", Namespace: "default"})
 	})
 	f := newFakeRuntime(t)
 	d := &Dispatcher{Runtime: pkgruntime.NewClient(2 * time.Second), URLFor: func(*corev1.Pod) string { return f.server.URL }}
@@ -507,17 +505,17 @@ func TestTaskQuotaExceeded(t *testing.T) {
 	f := newFakeRuntime(t)
 	d := &Dispatcher{Runtime: pkgruntime.NewClient(2 * time.Second), URLFor: func(*corev1.Pod) string { return f.server.URL }}
 	require.NoError(t, (&AgentTaskReconciler{Client: k8sClient, Scheme: scheme.Scheme, RESTMapper: mgrRef.GetRESTMapper(), Dispatcher: d}).SetupWithManager(mgrRef))
-	require.NoError(t, k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "task-tight"}}))
+	require.NoError(t, k8sClient.Create(ctx, &corev1.Namespace{Name: "task-tight"}))
 	// Hard.ConcurrentTasks: 0 would mean unlimited, so exercise denial via
 	// the tokens dimension: a completed task with usage fills the 1-token
 	// rolling budget before the new task is admitted.
 	q := &agentv1alpha1.AgentQuota{
-		ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: "task-tight"},
-		Spec:       agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{TokensPerDay: 1}},
+		Name: "default", Namespace: "task-tight",
+		Spec: agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{TokensPerDay: 1}},
 	}
 	require.NoError(t, k8sClient.Create(ctx, q))
 	a := &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: "tq-agent", Namespace: "task-tight"},
+		Name: "tq-agent", Namespace: "task-tight",
 		Spec: agentv1alpha1.ManagedAgentSpec{
 			Image: "mock-runtime:dev",
 			Model: agentv1alpha1.ModelSpec{Endpoint: "http://llm:8000/v1", Name: "m"},
@@ -529,7 +527,7 @@ func TestTaskQuotaExceeded(t *testing.T) {
 		var sts appsv1.StatefulSet
 		return k8sClient.Get(ctx, nn, &sts) == nil
 	})
-	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "tq-agent", Namespace: "task-tight"}}
+	sts := &appsv1.StatefulSet{Name: "tq-agent", Namespace: "task-tight"}
 	pokeStatus(t, sts, func(s *appsv1.StatefulSet) {
 		s.Status.Replicas = 1
 		s.Status.ReadyReplicas = 1
@@ -540,7 +538,7 @@ func TestTaskQuotaExceeded(t *testing.T) {
 	})
 	// A succeeded task with usage consumes the whole tokensPerDay budget.
 	done := &agentv1alpha1.AgentTask{
-		ObjectMeta: metav1.ObjectMeta{Name: "tq-done", Namespace: "task-tight"},
+		Name: "tq-done", Namespace: "task-tight",
 		Spec: agentv1alpha1.AgentTaskSpec{
 			AgentRef: corev1.LocalObjectReference{Name: "tq-agent"},
 			Input:    runtime.RawExtension{Raw: []byte(`{}`)},
@@ -561,7 +559,7 @@ func TestTaskQuotaExceeded(t *testing.T) {
 		return k8sClient.Status().Update(ctx, &cur) == nil
 	})
 	task := &agentv1alpha1.AgentTask{
-		ObjectMeta: metav1.ObjectMeta{Name: "tq-task", Namespace: "task-tight"},
+		Name: "tq-task", Namespace: "task-tight",
 		Spec: agentv1alpha1.AgentTaskSpec{
 			AgentRef: corev1.LocalObjectReference{Name: "tq-agent"},
 			Input:    runtime.RawExtension{Raw: []byte(`{}`)},

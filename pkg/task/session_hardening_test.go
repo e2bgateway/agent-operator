@@ -65,10 +65,8 @@ func hardeningSandbox(name string, ready bool) *unstructured.Unstructured {
 // references named <name>-agent / <name>-env.
 func hardeningSession(name, phase string) *agentv1alpha1.AgentSession {
 	return &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: name, Namespace: "default", UID: types.UID("uid-" + name),
-			Generation: 1, CreationTimestamp: metav1.Now(),
-		},
+		Name: name, Namespace: "default", UID: types.UID("uid-" + name),
+		Generation: 1, CreationTimestamp: metav1.Now(),
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef:       corev1.LocalObjectReference{Name: name + "-agent"},
 			EnvironmentRef: &corev1.LocalObjectReference{Name: name + "-env"},
@@ -80,14 +78,14 @@ func hardeningSession(name, phase string) *agentv1alpha1.AgentSession {
 
 func hardeningAgent(name string) *agentv1alpha1.ManagedAgent {
 	return &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
-		Status:     agentv1alpha1.ManagedAgentStatus{Phase: agentv1alpha1.PhaseReady},
+		Name: name, Namespace: "default",
+		Status: agentv1alpha1.ManagedAgentStatus{Phase: agentv1alpha1.PhaseReady},
 	}
 }
 
 func hardeningReadyEnv(name string) *agentv1alpha1.AgentEnvironment {
 	return &agentv1alpha1.AgentEnvironment{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+		Name: name, Namespace: "default",
 		Spec: agentv1alpha1.AgentEnvironmentSpec{
 			Sandbox: &agentv1alpha1.EnvironmentSandbox{TemplateRef: corev1.LocalObjectReference{Name: name + "-tmpl"}},
 		},
@@ -97,12 +95,10 @@ func hardeningReadyEnv(name string) *agentv1alpha1.AgentEnvironment {
 
 func hardeningReadyPod(name, agentName string) *corev1.Pod {
 	return &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: name, Namespace: "default",
-			Labels: map[string]string{
-				"app.kubernetes.io/name": "managed-agent",
-				"agent.managed.io/agent": agentName,
-			},
+		Name: name, Namespace: "default",
+		Labels: map[string]string{
+			"app.kubernetes.io/name": "managed-agent",
+			"agent.managed.io/agent": agentName,
 		},
 		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "agent", Image: "mock-runtime:dev"}}},
 		Status: corev1.PodStatus{
@@ -125,7 +121,7 @@ func sessionCondition(s *agentv1alpha1.AgentSession, condType string) (string, b
 func reconcileTask(t *testing.T, r *AgentTaskReconciler, name string) (ctrl.Result, error) {
 	t.Helper()
 	return r.Reconcile(context.Background(), ctrl.Request{
-		NamespacedName: types.NamespacedName{Name: name, Namespace: "default"},
+		Name: name, Namespace: "default",
 	})
 }
 

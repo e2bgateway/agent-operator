@@ -20,7 +20,6 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/yaml"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
@@ -108,7 +107,7 @@ func BuildConfigMap(a *agentv1alpha1.ManagedAgent, tools []*agentv1alpha1.AgentT
 		return nil, err
 	}
 	return &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: ConfigMapName(a), Namespace: a.Namespace, Labels: Labels(a)},
-		Data:       map[string]string{"config.yaml": string(data)},
+		Name: ConfigMapName(a), Namespace: a.Namespace, Labels: Labels(a),
+		Data: map[string]string{"config.yaml": string(data)},
 	}, nil
 }

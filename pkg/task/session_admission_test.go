@@ -22,7 +22,6 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -40,18 +39,18 @@ func TestEventSessionStartingKeepsAdmission(t *testing.T) {
 	require.NoError(t, agentv1alpha1.AddToScheme(s))
 	const ns = "adq-ns"
 	q := &agentv1alpha1.AgentQuota{
-		ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: ns},
-		Spec:       agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{ConcurrentSessions: 1}},
+		Name: "default", Namespace: ns,
+		Spec: agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{ConcurrentSessions: 1}},
 	}
 	a := &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: "adq-agent", Namespace: ns},
+		Name: "adq-agent", Namespace: ns,
 	}
 	env := &agentv1alpha1.AgentEnvironment{
-		ObjectMeta: metav1.ObjectMeta{Name: "adq-env", Namespace: ns},
-		Status:     agentv1alpha1.AgentEnvironmentStatus{Phase: agentv1alpha1.PhaseReady},
+		Name: "adq-env", Namespace: ns,
+		Status: agentv1alpha1.AgentEnvironmentStatus{Phase: agentv1alpha1.PhaseReady},
 	}
 	running := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "adq-running", Namespace: ns},
+		Name: "adq-running", Namespace: ns,
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef:       corev1.LocalObjectReference{Name: "adq-agent"},
 			EnvironmentRef: &corev1.LocalObjectReference{Name: "adq-env"},
@@ -59,7 +58,7 @@ func TestEventSessionStartingKeepsAdmission(t *testing.T) {
 		Status: agentv1alpha1.AgentSessionStatus{Phase: agentv1alpha1.SessionPhaseRunning},
 	}
 	starting := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "adq-starting", Namespace: ns},
+		Name: "adq-starting", Namespace: ns,
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef:       corev1.LocalObjectReference{Name: "adq-agent"},
 			EnvironmentRef: &corev1.LocalObjectReference{Name: "adq-env"},
@@ -70,7 +69,7 @@ func TestEventSessionStartingKeepsAdmission(t *testing.T) {
 		WithStatusSubresource(q, a, env, running, starting).Build()
 	r := &AgentSessionReconciler{Client: c, Scheme: s}
 	_, err := r.Reconcile(context.Background(), ctrl.Request{
-		NamespacedName: types.NamespacedName{Name: "adq-starting", Namespace: ns},
+		Name: "adq-starting", Namespace: ns,
 	})
 	require.NoError(t, err)
 	var live agentv1alpha1.AgentSession
@@ -89,19 +88,19 @@ func TestEventSessionStartingKeepsAdmission(t *testing.T) {
 func TestEventSessionConcurrentQuotaDeniesNewSession(t *testing.T) {
 	skipWithoutEnvtest(t)
 	const ns = "ccq-ns"
-	require.NoError(t, k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}))
-	cleanupObject(t, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}})
+	require.NoError(t, k8sClient.Create(ctx, &corev1.Namespace{Name: ns}))
+	cleanupObject(t, &corev1.Namespace{Name: ns})
 	require.NoError(t, k8sClient.Create(ctx, &agentv1alpha1.AgentQuota{
-		ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: ns},
-		Spec:       agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{ConcurrentSessions: 1}},
+		Name: "default", Namespace: ns,
+		Spec: agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{ConcurrentSessions: 1}},
 	}))
-	cleanupObject(t, &agentv1alpha1.AgentQuota{ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: ns}})
+	cleanupObject(t, &agentv1alpha1.AgentQuota{Name: "default", Namespace: ns})
 	createSandboxTemplate(t, "ccq-tmpl", ns)
 	cleanupTemplate(t, "ccq-tmpl", ns)
 	cleanupEnv(t, "ccq-env", ns)
 	cleanupAgent(t, "ccq-agent", ns)
 	env := &agentv1alpha1.AgentEnvironment{
-		ObjectMeta: metav1.ObjectMeta{Name: "ccq-env", Namespace: ns},
+		Name: "ccq-env", Namespace: ns,
 		Spec: agentv1alpha1.AgentEnvironmentSpec{
 			Sandbox: &agentv1alpha1.EnvironmentSandbox{TemplateRef: corev1.LocalObjectReference{Name: "ccq-tmpl"}},
 		},
@@ -113,7 +112,7 @@ func TestEventSessionConcurrentQuotaDeniesNewSession(t *testing.T) {
 			live.Status.Phase == agentv1alpha1.PhaseReady
 	})
 	require.NoError(t, k8sClient.Create(ctx, &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: "ccq-agent", Namespace: ns},
+		Name: "ccq-agent", Namespace: ns,
 		Spec: agentv1alpha1.ManagedAgentSpec{
 			Image: "mock-runtime:dev",
 			Model: agentv1alpha1.ModelSpec{Endpoint: "http://llm:8000/v1", Name: "m"},

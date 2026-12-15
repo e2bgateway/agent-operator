@@ -158,7 +158,7 @@ func (f *Framework) WaitForTaskPhase(ctx context.Context, name, phase string, ti
 
 func (f *Framework) CreateTask(ctx context.Context, name, agentName string, input []byte, sessionRef string) error {
 	t := &agentv1alpha1.AgentTask{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: f.Namespace},
+		Name: name, Namespace: f.Namespace,
 		Spec: agentv1alpha1.AgentTaskSpec{
 			AgentRef: corev1.LocalObjectReference{Name: agentName},
 			Input:    runtime.RawExtension{Raw: input},
@@ -176,8 +176,8 @@ func (f *Framework) CreateTask(ctx context.Context, name, agentName string, inpu
 
 func (f *Framework) CreateSession(ctx context.Context, name, agentName string) error {
 	s := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: f.Namespace},
-		Spec:       agentv1alpha1.AgentSessionSpec{AgentRef: corev1.LocalObjectReference{Name: agentName}},
+		Name: name, Namespace: f.Namespace,
+		Spec: agentv1alpha1.AgentSessionSpec{AgentRef: corev1.LocalObjectReference{Name: agentName}},
 	}
 	err := f.Client.Create(ctx, s)
 	if apierrors.IsAlreadyExists(err) {
@@ -187,13 +187,13 @@ func (f *Framework) CreateSession(ctx context.Context, name, agentName string) e
 }
 
 func (f *Framework) DeletePod(ctx context.Context, name string) error {
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: f.Namespace}}
+	pod := &corev1.Pod{Name: name, Namespace: f.Namespace}
 	return client.IgnoreNotFound(f.Client.Delete(ctx, pod))
 }
 
 func (f *Framework) CreateAgent(ctx context.Context, name string, toolNames []string) error {
 	a := &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: f.Namespace},
+		Name: name, Namespace: f.Namespace,
 		Spec: agentv1alpha1.ManagedAgentSpec{
 			Image:    "mock-runtime:dev",
 			Replicas: ptrInt32(1),
@@ -246,8 +246,8 @@ func (f *Framework) WaitForRevision(ctx context.Context, agentName string, n int
 // CreateQuota creates (or re-hardens) the enforced AgentQuota named "default".
 func (f *Framework) CreateQuota(ctx context.Context, ns string, hard agentv1alpha1.QuotaList) error {
 	q := &agentv1alpha1.AgentQuota{
-		ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: ns},
-		Spec:       agentv1alpha1.AgentQuotaSpec{Hard: hard},
+		Name: "default", Namespace: ns,
+		Spec: agentv1alpha1.AgentQuotaSpec{Hard: hard},
 	}
 	err := f.Client.Create(ctx, q)
 	if apierrors.IsAlreadyExists(err) {
@@ -262,7 +262,7 @@ func (f *Framework) CreateQuota(ctx context.Context, ns string, hard agentv1alph
 }
 
 func (f *Framework) DeleteQuota(ctx context.Context, ns string) error {
-	q := &agentv1alpha1.AgentQuota{ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: ns}}
+	q := &agentv1alpha1.AgentQuota{Name: "default", Namespace: ns}
 	return client.IgnoreNotFound(f.Client.Delete(ctx, q))
 }
 
@@ -327,7 +327,7 @@ func (f *Framework) CreateSandboxTemplate(ctx context.Context, name string) erro
 
 func (f *Framework) CreateAgentWithSandbox(ctx context.Context, name, templateName string) error {
 	a := &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: f.Namespace},
+		Name: name, Namespace: f.Namespace,
 		Spec: agentv1alpha1.ManagedAgentSpec{
 			Image:    "mock-runtime:dev",
 			Replicas: ptrInt32(1),
@@ -377,7 +377,7 @@ func (f *Framework) SandboxExists(ctx context.Context, name, taskName string) er
 // is rendered — the kind-level Pod-label/NP assertion needs the NP to exist.
 func (f *Framework) CreateEnvironment(ctx context.Context, name, templateName string) error {
 	env := &agentv1alpha1.AgentEnvironment{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: f.Namespace},
+		Name: name, Namespace: f.Namespace,
 		Spec: agentv1alpha1.AgentEnvironmentSpec{
 			Sandbox: &agentv1alpha1.EnvironmentSandbox{
 				TemplateRef: corev1.LocalObjectReference{Name: templateName},
@@ -397,7 +397,7 @@ func (f *Framework) CreateEnvironment(ctx context.Context, name, templateName st
 // CreateSession).
 func (f *Framework) CreateEventSession(ctx context.Context, name, agentName, envName string) error {
 	s := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: f.Namespace},
+		Name: name, Namespace: f.Namespace,
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef:       corev1.LocalObjectReference{Name: agentName},
 			EnvironmentRef: &corev1.LocalObjectReference{Name: envName},
@@ -460,7 +460,7 @@ func (f *Framework) SetSessionDesiredState(ctx context.Context, name, state stri
 // once its user.message event is durably stored in the session's stream.
 func (f *Framework) CreateAppendTask(ctx context.Context, name, agentName, sessionRef string, input []byte) error {
 	t := &agentv1alpha1.AgentTask{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: f.Namespace},
+		Name: name, Namespace: f.Namespace,
 		Spec: agentv1alpha1.AgentTaskSpec{
 			AgentRef:   corev1.LocalObjectReference{Name: agentName},
 			SessionRef: &corev1.LocalObjectReference{Name: sessionRef},
@@ -884,8 +884,8 @@ func (s *EventStream) Close() {
 // endpoint selects external mode. Exactly one may be set (CRD CEL rule).
 func (f *Framework) CreateRuntime(ctx context.Context, name, protocol string, port int32, endpoint string) error {
 	rt := &agentv1alpha1.AgentRuntime{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: f.Namespace},
-		Spec:       agentv1alpha1.AgentRuntimeSpec{Protocol: protocol},
+		Name: name, Namespace: f.Namespace,
+		Spec: agentv1alpha1.AgentRuntimeSpec{Protocol: protocol},
 	}
 	if port > 0 {
 		rt.Spec.Port = ptrInt32(port)
@@ -909,7 +909,7 @@ func (f *Framework) CreateRuntime(ctx context.Context, name, protocol string, po
 // runtime endpoint.
 func (f *Framework) CreateAgentWithRuntime(ctx context.Context, name, runtimeName string, replicas int32) error {
 	a := &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: f.Namespace},
+		Name: name, Namespace: f.Namespace,
 		Spec: agentv1alpha1.ManagedAgentSpec{
 			Image:      "mock-runtime:dev",
 			Replicas:   ptrInt32(replicas),
@@ -930,7 +930,7 @@ func (f *Framework) CreateAgentWithRuntime(ctx context.Context, name, runtimeNam
 func (f *Framework) CreateMockProtocolDeployment(ctx context.Context, name, protocol string) (string, error) {
 	sel := map[string]string{"app": name}
 	deploy := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: f.Namespace},
+		Name: name, Namespace: f.Namespace,
 		Spec: appsv1.DeploymentSpec{
 			Replicas: ptrInt32(1),
 			Selector: &metav1.LabelSelector{MatchLabels: sel},
@@ -945,9 +945,7 @@ func (f *Framework) CreateMockProtocolDeployment(ctx context.Context, name, prot
 						Ports:           []corev1.ContainerPort{{ContainerPort: 8080}},
 						// TCP probe: a2a/agentscope mocks do not serve /healthz.
 						ReadinessProbe: &corev1.Probe{
-							ProbeHandler: corev1.ProbeHandler{
-								TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(8080)},
-							},
+							TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(8080)},
 						},
 					}},
 				},
@@ -958,7 +956,7 @@ func (f *Framework) CreateMockProtocolDeployment(ctx context.Context, name, prot
 		return "", err
 	}
 	svc := &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: f.Namespace},
+		Name: name, Namespace: f.Namespace,
 		Spec: corev1.ServiceSpec{
 			Selector: sel,
 			Ports:    []corev1.ServicePort{{Port: 8080, TargetPort: intstr.FromInt32(8080)}},

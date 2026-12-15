@@ -21,7 +21,6 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -43,7 +42,7 @@ func TestDispatchBlockedByPausedSession(t *testing.T) {
 	cleanupSession(t, "gate-sess", "default")
 	cleanupTask(t, "gate-task", "default")
 	s := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "gate-sess", Namespace: "default"},
+		Name: "gate-sess", Namespace: "default",
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef:       corev1.LocalObjectReference{Name: "gate-agent"},
 			EnvironmentRef: &corev1.LocalObjectReference{Name: "gate-env"},
@@ -93,7 +92,7 @@ func TestSessionSandboxReusedByTask(t *testing.T) {
 	cleanupPod(t, "reuse-0", "default")
 	cleanupTask(t, "reuse-task", "default")
 	s := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: "reuse-sess", Namespace: "default"},
+		Name: "reuse-sess", Namespace: "default",
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef:       corev1.LocalObjectReference{Name: "reuse-agent"},
 			EnvironmentRef: &corev1.LocalObjectReference{Name: "reuse-env"},
@@ -189,7 +188,7 @@ func TestDispatchEnvironmentRefNotReadyBlocks(t *testing.T) {
 	skipWithoutEnvtest(t)
 	// Env referencing a missing template: Degraded, never Ready.
 	env := &agentv1alpha1.AgentEnvironment{
-		ObjectMeta: metav1.ObjectMeta{Name: "envnr-env", Namespace: "default"},
+		Name: "envnr-env", Namespace: "default",
 		Spec: agentv1alpha1.AgentEnvironmentSpec{
 			Sandbox: &agentv1alpha1.EnvironmentSandbox{TemplateRef: corev1.LocalObjectReference{Name: "envnr-missing-tmpl"}},
 		},

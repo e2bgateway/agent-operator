@@ -22,7 +22,6 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
@@ -52,7 +51,7 @@ func newTaskSessionFixture(t *testing.T, prefix, ip string) {
 	cleanupAgent(t, prefix+"-agent", "default")
 	cleanupSession(t, prefix+"-sess", "default")
 	s := &agentv1alpha1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: prefix + "-sess", Namespace: "default"},
+		Name: prefix + "-sess", Namespace: "default",
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef:       corev1.LocalObjectReference{Name: prefix + "-agent"},
 			EnvironmentRef: &corev1.LocalObjectReference{Name: prefix + "-env"},
@@ -159,7 +158,7 @@ func TestTaskAppendToSessionIdempotent(t *testing.T) {
 
 	// Direct re-reconciles of the terminal task.
 	for range 3 {
-		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "tmi-task", Namespace: "default"}})
+		_, err := r.Reconcile(ctx, ctrl.Request{Name: "tmi-task", Namespace: "default"})
 		require.NoError(t, err)
 	}
 	// Spec touches force fresh manager passes too.

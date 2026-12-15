@@ -19,7 +19,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 )
@@ -38,7 +37,7 @@ func TestAgentEnvironmentSchema(t *testing.T) {
 			Scenario: "self-hosted environment accepted with six defaults",
 			Build: func() *agentv1alpha1.AgentEnvironment {
 				return &agentv1alpha1.AgentEnvironment{
-					ObjectMeta: metav1.ObjectMeta{Name: "coding-env", Namespace: "default"},
+					Name: "coding-env", Namespace: "default",
 					Spec: agentv1alpha1.AgentEnvironmentSpec{
 						Mode: "self-hosted",
 						Sandbox: &agentv1alpha1.EnvironmentSandbox{
@@ -88,7 +87,7 @@ func TestAgentEnvironmentSchema(t *testing.T) {
 			Scenario: "empty spec mode defaults to platform",
 			Build: func() *agentv1alpha1.AgentEnvironment {
 				return &agentv1alpha1.AgentEnvironment{
-					ObjectMeta: metav1.ObjectMeta{Name: "mode-default-env", Namespace: "default"},
+					Name: "mode-default-env", Namespace: "default",
 				}
 			},
 			Check: func(t *testing.T, env *agentv1alpha1.AgentEnvironment) {
@@ -101,7 +100,7 @@ func TestAgentEnvironmentSchema(t *testing.T) {
 			Scenario: "out-of-enum lifecycle.cleanupPolicy rejected",
 			Build: func() *agentv1alpha1.AgentEnvironment {
 				return &agentv1alpha1.AgentEnvironment{
-					ObjectMeta: metav1.ObjectMeta{Name: "cleanup-bad", Namespace: "default"},
+					Name: "cleanup-bad", Namespace: "default",
 					Spec: agentv1alpha1.AgentEnvironmentSpec{
 						Lifecycle: &agentv1alpha1.EnvironmentLifecycle{CleanupPolicy: "bogus"},
 					},

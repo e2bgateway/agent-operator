@@ -21,7 +21,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
@@ -33,7 +32,7 @@ import (
 func TestRevisionSnapshotCoversExtensions(t *testing.T) {
 	skipWithoutEnvtest(t)
 	a := &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: "snap-agent", Namespace: "default"},
+		Name: "snap-agent", Namespace: "default",
 		Spec: agentv1alpha1.ManagedAgentSpec{
 			Image:           "runtime:1",
 			Model:           agentv1alpha1.ModelSpec{Endpoint: "http://m:8000/v1", Name: "test", Provider: "anthropic"},
@@ -45,7 +44,7 @@ func TestRevisionSnapshotCoversExtensions(t *testing.T) {
 	}
 	require.NoError(t, k8sClient.Create(ctx, a))
 	t.Cleanup(func() {
-		_ = k8sClient.Delete(ctx, &agentv1alpha1.AgentRevision{ObjectMeta: metav1.ObjectMeta{Name: "snap-agent-rev-1", Namespace: "default"}})
+		_ = k8sClient.Delete(ctx, &agentv1alpha1.AgentRevision{Name: "snap-agent-rev-1", Namespace: "default"})
 		_ = k8sClient.Delete(ctx, a)
 	})
 	var rev agentv1alpha1.AgentRevision
@@ -73,12 +72,12 @@ func TestRevisionSnapshotCoversExtensions(t *testing.T) {
 func TestRevisionSnapshotLegacyCompat(t *testing.T) {
 	skipWithoutEnvtest(t)
 	a := &agentv1alpha1.ManagedAgent{
-		ObjectMeta: metav1.ObjectMeta{Name: "snap-legacy", Namespace: "default"},
-		Spec:       legacySpec(),
+		Name: "snap-legacy", Namespace: "default",
+		Spec: legacySpec(),
 	}
 	require.NoError(t, k8sClient.Create(ctx, a))
 	t.Cleanup(func() {
-		_ = k8sClient.Delete(ctx, &agentv1alpha1.AgentRevision{ObjectMeta: metav1.ObjectMeta{Name: "snap-legacy-rev-1", Namespace: "default"}})
+		_ = k8sClient.Delete(ctx, &agentv1alpha1.AgentRevision{Name: "snap-legacy-rev-1", Namespace: "default"})
 		_ = k8sClient.Delete(ctx, a)
 	})
 	var rev agentv1alpha1.AgentRevision
