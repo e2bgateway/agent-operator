@@ -30,6 +30,8 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 )
@@ -178,9 +180,9 @@ func (r *AgentEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	if err := r.Client.Status().Update(ctx, &env); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	// No watches on SandboxTemplates or referenced NetworkPolicies: revalidate
-	// the gates periodically so Ready does not go stale after a template or
-	// policyRef deletion (matches the quota controller's 30s cadence).
+	// No watch on SandboxTemplates: revalidate the gates periodically so
+	// Ready does not go stale after a template deletion (matches the quota
+	// controller's 30s cadence).
 	return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 }
 
@@ -188,5 +190,23 @@ func (r *AgentEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&agentv1alpha1.AgentEnvironment{}).
 		Owns(&networkingv1.NetworkPolicy{}).
+		Watches(&networkingv1.NetworkPolicy{}, handler.EnqueueRequestsFromMapFunc(r.mapPolicyToEnvironments)).
 		Complete(r)
+}
+
+// mapPolicyToEnvironments enqueues environments whose policyRef names the
+// changed NetworkPolicy, so referenced-policy changes reconcile immediately.
+func (r *AgentEnvironmentReconciler) mapPolicyToEnvironments(ctx context.Context, obj client.Object) []reconcile.Request {
+	var envs agentv1alpha1.AgentEnvironmentList
+	if err := r.Client.List(ctx, &envs, client.InNamespace(obj.GetNamespace())); err != nil {
+		return nil
+	}
+	var reqs []reconcile.Request
+	for i := range envs.Items {
+		e := &envs.Items[i]
+		if e.Spec.Network != nil && e.Spec.Network.PolicyRef != nil && e.Spec.Network.PolicyRef.Name == obj.GetName() {
+			reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(e)})
+		}
+	}
+	return reqs
 }

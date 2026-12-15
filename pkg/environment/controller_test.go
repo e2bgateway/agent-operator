@@ -173,7 +173,8 @@ func TestEnvironmentMissingTemplateDegraded(t *testing.T) {
 }
 
 // Missing policyRef -> Degraded with NetworkReady=False and Ready=False;
-// creating the referenced NetworkPolicy recovers to Ready=True/NetworkReady=True.
+// creating the referenced NetworkPolicy recovers to Ready=True/NetworkReady=True
+// via the NP watch, without a poke and well before the 30s periodic requeue.
 func TestEnvironmentMissingPolicyRefDegradedAndRecovers(t *testing.T) {
 	skipWithoutEnvtest(t)
 	env := &agentv1alpha1.AgentEnvironment{
@@ -199,7 +200,9 @@ func TestEnvironmentMissingPolicyRefDegradedAndRecovers(t *testing.T) {
 	requireCondition(t, live, agentv1alpha1.ConditionNetworkReady, metav1.ConditionFalse)
 	requireCondition(t, live, "Ready", metav1.ConditionFalse)
 
-	// Recovery: the referenced NP appears; poke to reconcile immediately.
+	// Recovery: the referenced NP appears. No poke — the NP watch must
+	// trigger the reconcile; 10s is far below the 30s periodic requeue,
+	// so a missing watch fails here deterministically.
 	np := &networkingv1.NetworkPolicy{
 		Name: "late-np", Namespace: "default",
 		Spec: networkingv1.NetworkPolicySpec{
@@ -211,8 +214,7 @@ func TestEnvironmentMissingPolicyRefDegradedAndRecovers(t *testing.T) {
 		t.Fatal(err)
 	}
 	cleanupObject(t, np)
-	pokeEnvironment(t, "npref-env")
-	eventually(t, 30*time.Second, func() bool {
+	eventually(t, 10*time.Second, func() bool {
 		var live agentv1alpha1.AgentEnvironment
 		if err := k8sClient.Get(ctx, types.NamespacedName{Name: "npref-env", Namespace: "default"}, &live); err != nil {
 			return false
