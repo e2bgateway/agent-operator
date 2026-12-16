@@ -56,14 +56,20 @@ type AppendResult struct {
 	Sequence int64
 }
 
-// ReadOption customizes ReadEvents (see WithVisibility).
+// EventPage is one read page plus the raw-page cursor for resuming.
+type EventPage struct {
+	Events            []Event
+	NextAfterSequence int64 // 0 when the server omits it (end of stream)
+}
+
+// ReadOption customizes ReadEvents/ReadPage (see WithVisibility).
 type ReadOption func(*readOptions)
 
 type readOptions struct {
 	visibility string
 }
 
-// WithVisibility sets the ReadEvents visibility filter (user|internal|all).
+// WithVisibility sets the ReadEvents/ReadPage visibility filter (user|internal|all).
 // Omitted: no param is sent and the server default (user) applies.
 func WithVisibility(v string) ReadOption {
 	return func(o *readOptions) { o.visibility = v }

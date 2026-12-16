@@ -169,6 +169,57 @@ func TestReadEventsVisibility(t *testing.T) {
 	<-queries
 }
 
+// TestReadPageCursor pins ReadPage's raw-page cursor: a fully-filtered page
+// keeps nextAfterSequence for resuming, an empty raw page yields 0, events
+// decode alongside the cursor, and ReadOptions pass through unchanged.
+func TestReadPageCursor(t *testing.T) {
+	queries := make(chan url.Values, 4)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/sessions/{session}/events", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		queries <- q
+		switch q.Get("afterSequence") {
+		case "0":
+			// Fully-filtered raw page: no visible events, cursor advances.
+			writeTestJSON(w, http.StatusOK, map[string]any{"events": []Event{}, "nextAfterSequence": 7})
+		case "7":
+			writeTestJSON(w, http.StatusOK, map[string]any{"events": []Event{testEvent}, "nextAfterSequence": 9})
+		default:
+			// End of stream: empty raw page, server omits the cursor.
+			writeTestJSON(w, http.StatusOK, map[string]any{"events": []Event{}})
+		}
+	})
+	srv := newFakeEventAPI(t, mux)
+	c := NewClientFromInterfaces(fake.NewSimpleClientset(), srv.URL)
+
+	page, err := c.ReadPage(context.Background(), "default", "s1", 0, 100, WithVisibility("all"))
+	require.NoError(t, err)
+	require.Empty(t, page.Events)
+	require.Equal(t, int64(7), page.NextAfterSequence, "a fully-filtered page must keep the raw cursor")
+	q := <-queries
+	require.Equal(t, "default", q.Get("namespace"))
+	require.Equal(t, "0", q.Get("afterSequence"))
+	require.Equal(t, "100", q.Get("limit"))
+	require.Equal(t, "all", q.Get("visibility"))
+
+	page, err = c.ReadPage(context.Background(), "default", "s1", page.NextAfterSequence, 100)
+	require.NoError(t, err)
+	require.Len(t, page.Events, 1)
+	require.Equal(t, "evt_1", page.Events[0].EventID)
+	require.Equal(t, int64(9), page.NextAfterSequence)
+	q = <-queries
+	require.Equal(t, "7", q.Get("afterSequence"))
+	_, ok := q["visibility"]
+	require.False(t, ok, "default ReadPage must omit the visibility param")
+
+	page, err = c.ReadPage(context.Background(), "default", "s1", page.NextAfterSequence, 100)
+	require.NoError(t, err)
+	require.Empty(t, page.Events)
+	require.Zero(t, page.NextAfterSequence, "an omitted cursor must decode as 0 (end of stream)")
+	q = <-queries
+	require.Equal(t, "9", q.Get("afterSequence"))
+}
+
 // TestStreamEventsVisibilityOption: the default stream omits the visibility
 // param (server default user); WithStreamVisibility sets it on the request.
 func TestStreamEventsVisibilityOption(t *testing.T) {

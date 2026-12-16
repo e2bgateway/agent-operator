@@ -91,6 +91,13 @@ func (c *Client) AppendEvent(ctx context.Context, ns, session string, ev Event) 
 // default of 100, capped at 1000). Negative parameters are clamped to 0.
 // Visibility defaults to the server's user-only filter; see WithVisibility.
 func (c *Client) ReadEvents(ctx context.Context, ns, session string, afterSequence int64, limit int, opts ...ReadOption) ([]Event, error) {
+	page, err := c.ReadPage(ctx, ns, session, afterSequence, limit, opts...)
+	return page.Events, err
+}
+
+// ReadPage reads one page and exposes nextAfterSequence for pagination
+// past fully-filtered pages. ReadEvents stays unchanged.
+func (c *Client) ReadPage(ctx context.Context, ns, session string, afterSequence int64, limit int, opts ...ReadOption) (EventPage, error) {
 	var o readOptions
 	for _, opt := range opts {
 		opt(&o)
@@ -103,18 +110,19 @@ func (c *Client) ReadEvents(ctx context.Context, ns, session string, afterSequen
 	}
 	code, data, err := c.do(ctx, http.MethodGet, c.sessionURL(ns, session, "events", q), nil)
 	if err != nil {
-		return nil, fmt.Errorf("read session %q events: %w", session, err)
+		return EventPage{}, fmt.Errorf("read session %q events: %w", session, err)
 	}
 	if code != http.StatusOK {
-		return nil, fmt.Errorf("read session %q events: status %d: %s", session, code, apiErrorMessage(data))
+		return EventPage{}, fmt.Errorf("read session %q events: status %d: %s", session, code, apiErrorMessage(data))
 	}
 	var out struct {
-		Events []Event `json:"events"`
+		Events            []Event `json:"events"`
+		NextAfterSequence int64   `json:"nextAfterSequence"`
 	}
 	if err := json.Unmarshal(data, &out); err != nil {
-		return nil, fmt.Errorf("decode session %q events: %w", session, err)
+		return EventPage{}, fmt.Errorf("decode session %q events: %w", session, err)
 	}
-	return out.Events, nil
+	return EventPage{Events: out.Events, NextAfterSequence: out.NextAfterSequence}, nil
 }
 
 // GetEvent fetches one event by ID; a missing event yields ErrEventNotFound.
