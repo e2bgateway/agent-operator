@@ -227,8 +227,11 @@ Binding rules (each pinned by envtest):
 - **Idle wake**: idle auto-pause resolves session spec > agent
   sessionDefaults > env lifecycle and applies on every Running path. An
   idle-paused session (Paused, desiredState still Running) wakes on task
-  dispatch (the task controller refreshes lastActiveTime); leaving Paused —
-  wake or explicit resume — resets lastActiveTime so a stale timestamp
+  dispatch (the task controller refreshes lastActiveTime); the transition
+  INTO Paused records status.lastPauseTime — only activity strictly after
+  it counts as fresh (pre-pause activity never wakes a held session);
+  leaving Paused — wake or explicit resume — resets lastActiveTime so a
+  stale timestamp
   cannot immediately re-pause. Resuming is persisted but emits no event; the
   following Running publish emits `session.resumed`.
 - **Execution gates** (nil Execution/field defaults true):
@@ -236,8 +239,8 @@ Binding rules (each pinned by envtest):
   Running while lastActiveTime is nil — the first task activity wakes the
   session; `resumable=false` holds Paused until task activity in ALL
   configurations (explicit-resume wake disabled; pre-pause lastActiveTime
-  is cleared on pause and on a spec-change pass while Paused, so it cannot
-  count as fresh) — wake-on-task still resumes;
+  stays before lastPauseTime, so it cannot count as fresh; post-pause
+  activity survives re-publishes and wakes) — wake-on-task still resumes;
   `interruptible=false` fails interrupt tasks terminally (TaskFailed
   "session is not interruptible", §7).
 - **Expiry snapshot**: `status.expiryTime` = creationTimestamp +
@@ -261,12 +264,18 @@ Binding rules (each pinned by envtest):
   Status pointers only advance. `input.initialMessage` is enqueued as
   `user.message` (key `initial:<UID>`) before the first Running publish;
   store failure retries via controller backoff without demoting the phase.
+  Enqueue is once per session: `status.initialMessageEnqueuedTime` marks
+  completion and survives retention (a later pause/resume never
+  re-enqueues).
 - **Terminal callback** (`session_callback.go`): a true terminal transition
   (Cancelled/Completed/Expired — Failed is recoverable, excluded) POSTs
   `{sessionName, sessionId, phase, eventType, eventSequence, lastEventId}`
   to `spec.callback.url` AFTER the status write. `events` empty delivers all
   three terminal types; non-empty is a membership filter; empty `url` is a
-  no-op. Bearer token from `secretRef`; 10s timeout. Failure sets
+  no-op. Bearer token from `secretRef` (https required; downgrade redirects
+  refused); 10s timeout. The terminal commit carries CallbackFailed=True
+  reason CallbackPending (crash-window marker; success persists the clear).
+  Failure sets
   CallbackFailed=True (best-effort, never changes the phase); the terminal
   short-circuit re-POSTs on a 30s cadence while failing and clears the
   condition on success. At-least-once: receivers dedupe by

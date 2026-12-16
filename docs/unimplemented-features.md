@@ -200,17 +200,16 @@ Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
   (Phase 3 harness streaming).
 - **Idempotency-key dedup evidence is subject to retention**: dedup relies on
   the stored event's key — a keyed append retried after its event aged out of
-  the retention window appends fresh. This applies to ALL keyed appends
-  (lifecycle, task, interrupt, initialMessage), not only the initialMessage
-  boundary.
+  the retention window appends fresh (lifecycle, task, interrupt keys).
+  initialMessage is exempt: its `status.initialMessageEnqueuedTime` marker
+  survives retention.
 - **Session callback is at-least-once**: `spec.callback` POSTs once per true
   terminal transition (Cancelled/Completed/Expired) after the status write;
-  a failed POST sets CallbackFailed=True and the terminal short-circuit
-  re-POSTs on a 30s cadence until it lands. A receiver that times out after
-  processing, or a retry racing a slow success, can deliver duplicates —
-  receivers dedupe by sessionId+eventType. The failure condition write is
-  best-effort (same boundary as the task callback): a lost condition update
-  drops the retry marker.
+  the terminal commit carries CallbackFailed=True reason CallbackPending, so
+  an interrupted pass still retries (30s cadence). Receivers dedupe by
+  sessionId+eventType — a retry racing a slow success can deliver duplicates.
+  Post-commit condition writes are best-effort: a lost clear re-POSTs (dedupe
+  covers it). secretRef requires https; downgrade redirects are refused.
 - **Lifecycle checkpoints are event-stream anchors, not conversation state**:
   the session controller writes a checkpoint on transitions into
   Paused/Cancelled/Completed/Expired and retries a missing or failed one
@@ -221,12 +220,12 @@ Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
   Sequence the current `eventSequence`. A failed write is best-effort (30s
   requeue) and never demotes the phase. Harness conversation-state checkpoints
   (`checkpointEveryTurns`) arrive with PR2.
-- **A non-resumable flip-pass can clear a racing activity touch**: a task
-  touch landing between the flip-pass's Get and its status write is cleared
-  by the generation-bump activity clear (the conflicted pass re-runs and
-  clears again). A conflict-retried usage touch re-lands after the hold
-  publish and wakes the session on a later pass; a lost best-effort touch
-  leaves it Paused until the next task — self-healing, never a stuck state.
+- **A lost best-effort activity touch delays wake-on-task**: wake-on-task
+  compares lastActiveTime against the pause boundary (lastPauseTime), so
+  pre-pause activity never wakes a held non-resumable session and post-pause
+  touches survive re-publishes. A touch lost to a conflict leaves the
+  session Paused until the next task re-touches — self-healing, never a
+  stuck state.
 - **Event visibility is a read filter, not access control**: reads and streams
   take `?visibility=user|internal|all` (default `user` hides internal events;
   unknown values → 400). Filtering lives in the API handlers — list pages may

@@ -18,7 +18,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"net/url"
 	"slices"
 	"time"
 
@@ -65,6 +67,13 @@ func (r *AgentSessionReconciler) doSessionCallback(ctx context.Context, s *agent
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if s.Spec.Callback.SecretRef != nil {
+		// The bearer token must never ride plaintext: refuse non-https URLs
+		// before reading the secret or sending anything.
+		u, perr := url.Parse(s.Spec.Callback.URL)
+		if perr != nil || u.Scheme != "https" {
+			r.sessionCallbackFailed(ctx, s, "callback URL must use HTTPS when secretRef is set")
+			return
+		}
 		var sec corev1.Secret
 		err := r.Client.Get(ctx, types.NamespacedName{
 			Name: s.Spec.Callback.SecretRef.Name, Namespace: s.Namespace,
@@ -75,7 +84,17 @@ func (r *AgentSessionReconciler) doSessionCallback(ctx context.Context, s *agent
 		}
 		req.Header.Set("Authorization", "Bearer "+string(sec.Data[s.Spec.Callback.SecretRef.Key]))
 	}
-	hc := &http.Client{Timeout: 10 * time.Second}
+	hc := &http.Client{
+		Timeout: 10 * time.Second,
+		// Refuse https→http downgrade redirects: the bearer must never ride
+		// plaintext, even via a redirect from the configured https URL.
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) > 0 && via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+				return errors.New("refusing callback redirect from https to http")
+			}
+			return nil
+		},
+	}
 	resp, err := hc.Do(req)
 	if err != nil {
 		r.sessionCallbackFailed(ctx, s, err.Error())
@@ -87,6 +106,9 @@ func (r *AgentSessionReconciler) doSessionCallback(ctx context.Context, s *agent
 		return
 	}
 	meta.RemoveStatusCondition(&s.Status.Conditions, agentv1alpha1.ConditionCallbackFailed)
+	// Persist the clear so a first-pass success removes the CallbackPending
+	// crash-window marker (best-effort; the retry pass re-clears on failure).
+	_ = r.Client.Status().Update(ctx, s)
 }
 
 func (r *AgentSessionReconciler) sessionCallbackFailed(ctx context.Context, s *agentv1alpha1.AgentSession, msg string) {

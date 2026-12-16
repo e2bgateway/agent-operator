@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -127,10 +128,11 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 		s.Status.ObservedGeneration = s.Generation
 		s.Status.ContextPath = SessionDirRoot + "/" + s.Name
 		ensureSessionID(s)
-		// Pausing an already non-resumable session clears its activity; the
-		// flip-together case is cleared on the generation-bump pass below.
-		if phase == agentv1alpha1.SessionPhasePaused && !executionResumable(s) {
-			s.Status.LastActiveTime = nil
+		// Pause boundary: only activity after this instant counts as fresh for
+		// wake-on-task; pre-pause activity never wakes a held session.
+		if oldPhase != agentv1alpha1.SessionPhasePaused && phase == agentv1alpha1.SessionPhasePaused {
+			now := metav1.Now()
+			s.Status.LastPauseTime = &now
 		}
 		if r.Events != nil && oldPhase != phase {
 			var appendErr error
@@ -171,6 +173,19 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 				after = 30 * time.Second
 			case appended:
 				setEventStoreCond(metav1.ConditionTrue, "EventStoreReady", "lifecycle events appended")
+			}
+		}
+		// Crash-window marker: persist CallbackPending WITH the terminal
+		// phase so an interrupted pass (status committed, POST never sent)
+		// is recovered by the terminal short-circuit's callback retry.
+		if oldPhase != phase && sessionCallbackDelivers(s.Spec.Callback, phaseToEventType(oldPhase, phase)) {
+			switch phase {
+			case agentv1alpha1.SessionPhaseCancelled, agentv1alpha1.SessionPhaseCompleted, agentv1alpha1.SessionPhaseExpired:
+				meta.SetStatusCondition(&s.Status.Conditions, metav1.Condition{
+					Type: agentv1alpha1.ConditionCallbackFailed, Status: metav1.ConditionTrue,
+					Reason: "CallbackPending", Message: "terminal callback pending delivery",
+					ObservedGeneration: s.Generation, LastTransitionTime: metav1.Now(),
+				})
 			}
 		}
 		if err := r.Client.Status().Update(ctx, s); err != nil {
@@ -318,13 +333,12 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 	// it); otherwise the pause's own status write would wake it instantly.
 	waking := false
 	if s.Status.Phase == agentv1alpha1.SessionPhasePaused {
-		// A generation bump that leaves the session non-resumable clears
-		// pre-pause activity (paused while resumable, then flipped together
-		// with desiredState=Running). Status-only task touches keep activity.
-		if !executionResumable(s) && s.Generation > s.Status.ObservedGeneration {
-			s.Status.LastActiveTime = nil
-		}
-		freshActivity := s.Status.LastActiveTime != nil && !idleExpired(s, &a, &env)
+		// Fresh activity is strictly post-pause: pre-pause activity (incl.
+		// the flip-together case) stays before LastPauseTime and never wakes
+		// a held session. Pre-upgrade sessions (nil boundary) behave as before.
+		freshActivity := s.Status.LastActiveTime != nil &&
+			(s.Status.LastPauseTime == nil || s.Status.LastActiveTime.After(s.Status.LastPauseTime.Time)) &&
+			!idleExpired(s, &a, &env)
 		explicitResume := s.Generation > s.Status.ObservedGeneration && executionResumable(s)
 		if freshActivity || explicitResume {
 			now := metav1.Now()
@@ -520,7 +534,10 @@ func (r *AgentSessionReconciler) sweepRetention(ctx context.Context, s *agentv1a
 	if r.Events == nil || s.Spec.Retention == nil || s.Spec.Retention.EventRetentionSeconds == nil || s.Status.SessionID == "" {
 		return 0, nil
 	}
-	retention := time.Duration(*s.Spec.Retention.EventRetentionSeconds) * time.Second
+	// Clamp BEFORE the Duration conversion: absurd values overflow negative
+	// and would delete everything; clamped they keep events ~forever.
+	seconds := min(*s.Spec.Retention.EventRetentionSeconds, math.MaxInt64/int64(time.Second))
+	retention := time.Duration(seconds) * time.Second
 	if _, err := r.Events.DeleteOlderThan(ctx, sessionStreamKey(s), time.Now().Add(-retention)); err != nil {
 		return 30 * time.Second, err
 	}
@@ -661,10 +678,12 @@ func (r *AgentSessionReconciler) appendSessionEvent(ctx context.Context, s *agen
 }
 
 // enqueueInitialMessage stores spec.input.initialMessage once per session as
-// user.message (idempotency key initial:<UID>); resume re-attempts dedupe.
+// user.message (key initial:<UID>); the status marker is the durable
+// once-guard — it survives retention, so pause/resume never re-enqueues.
 func (r *AgentSessionReconciler) enqueueInitialMessage(ctx context.Context, s *agentv1alpha1.AgentSession) error {
 	if r.Events == nil || s.Spec.Input == nil || s.Spec.Input.InitialMessage == "" ||
-		s.Status.Phase == agentv1alpha1.SessionPhaseRunning {
+		s.Status.Phase == agentv1alpha1.SessionPhaseRunning ||
+		s.Status.InitialMessageEnqueuedTime != nil {
 		return nil
 	}
 	// SessionID keys the stream; bootstrap it exactly as publish does so a
@@ -674,11 +693,17 @@ func (r *AgentSessionReconciler) enqueueInitialMessage(ctx context.Context, s *a
 	if err != nil {
 		return err
 	}
-	return r.appendSessionEvent(ctx, s, "initial:"+string(s.UID), events.Event{
+	if err := r.appendSessionEvent(ctx, s, "initial:"+string(s.UID), events.Event{
 		Type:     events.TypeUserMessage,
 		Producer: "agent-operator",
 		Payload:  payload,
-	})
+	}); err != nil {
+		return err
+	}
+	// Persisted by the following publish status write.
+	now := metav1.Now()
+	s.Status.InitialMessageEnqueuedTime = &now
+	return nil
 }
 
 // mergeRequeue combines two requeue delays: the smallest positive wins

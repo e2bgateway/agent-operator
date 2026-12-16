@@ -289,6 +289,12 @@ spec:
                   referenced AgentEnvironment is deleted.
                 format: date-time
                 type: string
+              initialMessageEnqueuedTime:
+                description: |-
+                  initialMessageEnqueuedTime is when input.initialMessage was enqueued;
+                  non-nil means done (the marker survives event retention).
+                format: date-time
+                type: string
               lastActiveTime:
                 description: lastActiveTime is the last observed task activity in
                   this session.
@@ -302,6 +308,12 @@ spec:
               lastEventID:
                 description: lastEventID points at the most recent event in the event
                   store.
+                type: string
+              lastPauseTime:
+                description: |-
+                  lastPauseTime is when the session entered Paused; only activity after
+                  this instant counts as fresh for wake-on-task.
+                format: date-time
                 type: string
               observedGeneration:
                 description: observedGeneration is the spec generation last reconciled.

@@ -186,6 +186,14 @@ type AgentSessionStatus struct {
 	// lastActiveTime is the last observed task activity in this session.
 	// +optional
 	LastActiveTime *metav1.Time `json:"lastActiveTime,omitempty"`
+	// lastPauseTime is when the session entered Paused; only activity after
+	// this instant counts as fresh for wake-on-task.
+	// +optional
+	LastPauseTime *metav1.Time `json:"lastPauseTime,omitempty"`
+	// initialMessageEnqueuedTime is when input.initialMessage was enqueued;
+	// non-nil means done (the marker survives event retention).
+	// +optional
+	InitialMessageEnqueuedTime *metav1.Time `json:"initialMessageEnqueuedTime,omitempty"`
 	// observedGeneration is the spec generation last reconciled.
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`

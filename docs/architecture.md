@@ -178,7 +178,7 @@ controller behavior yet — the full list is in
 | AgentRuntime | reusable runtime description: protocol (legacy-http/a2a/agentscope/custom), pod port or external endpoint (exactly one), per-protocol options, timeoutSeconds | conditions (Ready), observedGeneration |
 | AgentTool | tool registry entry: http / mcp / shell / builtin; enabled, approvalPolicy; version/capability/execution/audit recorded (capability/execution/audit not yet enforced) | ready, InvalidSpec condition; builtin policies rendered to toolserver config |
 | AgentTask | one-shot task: input (opaque RawExtension), retry, timeout, callback, environmentRef, execution (legacy / append-to-session / create-session, interrupt) | phase (Pending/Running/Succeeded/Failed/Timeout), attempts, output, usage, event pointers as output for session modes, conditions (QuotaExceeded/SessionNotRunning/EnvironmentNotReady/…) |
-| AgentSession | dual-track: legacy PVC continuity (Active/Idle) + event-mode state machine opted into via environmentRef/execution, driven by desiredState (Running/Paused/Cancelled/Completed); runtimeRef overrides the agent's runtime for bound tasks | phase (Pending/Starting/Running/Paused/Resuming, recoverable Failed, terminal Cancelled/Completed/Expired), sandbox (name/phase/endpoint), event pointers (sessionID/eventSequence/lastEventID/lastCheckpointID), usage, expiryTime snapshot, conditions (incl. EventStoreReady) |
+| AgentSession | dual-track: legacy PVC continuity (Active/Idle) + event-mode state machine opted into via environmentRef/execution, driven by desiredState (Running/Paused/Cancelled/Completed); runtimeRef overrides the agent's runtime for bound tasks | phase (Pending/Starting/Running/Paused/Resuming, recoverable Failed, terminal Cancelled/Completed/Expired), sandbox (name/phase/endpoint), event pointers (sessionID/eventSequence/lastEventID/lastCheckpointID), usage, expiryTime snapshot, lastPauseTime/initialMessageEnqueuedTime markers, conditions (incl. EventStoreReady) |
 | AgentEnvironment | reusable execution environment: mode, sandbox templateRef, network boundary (allowedCIDRs enforced, allowedDomains recorded), lifecycle (idleTimeout/maxLifetime/cleanupPolicy); credentials/filesystem/resources recorded | phase (Ready/Degraded), sandboxTemplateReady, networkPolicyReady, conditions |
 | AgentRevision | immutable spec snapshot `<agent>-rev-<n>` (full ManagedAgentSpec JSON — new spec fields are covered automatically) | hash-deduplicated, pruned to revisionHistoryLimit |
 | AgentPolicy | selector + allowedTools whitelist + deniedTools + CIDR egress rules; allowedEgressDomains/session/harness/credentials/approvals recorded | appliedAgents; NetworkPolicies rendered |
@@ -429,10 +429,12 @@ Reconcile order and semantics (all verified in `session_lifecycle.go`):
   maxLifetime is honored); the persisted snapshot is the fallback after env
   deletion. Expired wins over pause and reference loss.
 - **Pause** keeps the sandbox and is reachable regardless of env readiness
-  or quota. Leaving Paused (wake-on-task via refreshed LastActiveTime, or
-  explicit resume via generation bump) resets LastActiveTime so a stale
-  timestamp cannot immediately re-pause; a stale idle pause without a wake
-  stays Paused (no Paused↔Resuming flapping).
+  or quota. The transition INTO Paused records `status.lastPauseTime`; only
+  activity strictly after that instant counts as fresh for wake-on-task.
+  Leaving Paused (wake-on-task via refreshed LastActiveTime, or explicit
+  resume via generation bump) resets LastActiveTime so a stale timestamp
+  cannot immediately re-pause; a stale idle pause without a wake stays
+  Paused (no Paused↔Resuming flapping).
 - **Env not Ready**: an admitted session keeps its phase
   (EnvironmentNotReady + 10s requeue), aligning with the NotFound stance.
 - **Quota gate-once**: `CheckSessionAdmission` gates only phases ""/Pending.
@@ -455,12 +457,11 @@ Reconcile order and semantics (all verified in `session_lifecycle.go`):
   activity wakes the session; `execution.resumable=false` holds Paused
   until task activity in ALL configurations: the explicit-resume
   (generation-bump) wake is disabled, and pre-pause `status.lastActiveTime`
-  is cleared (on a pause publish, and on a spec-change pass while Paused)
-  so it cannot count as fresh — wake-on-task still resumes. A task activity
-  touch racing a non-resumable flip-pass can be cleared by the
-  generation-bump activity clear; a conflict-retried touch re-lands after
-  the hold publish (the session wakes on a later pass), while a lost
-  best-effort touch leaves it Paused until the next task.
+  stays before `status.lastPauseTime` so it cannot count as fresh —
+  wake-on-task still resumes. Post-pause activity survives re-publishes
+  (env-not-Ready holds, spec-change passes): a touch landing after the
+  pause boundary wakes the session on the next pass; a lost best-effort
+  touch leaves it Paused until the next task.
   `execution.interruptible=false` gates interrupt tasks (§11).
 - **Resuming** is persisted as an intermediate phase but emits no event; the
   subsequent Running publish emits `session.resumed`. An intermediate
@@ -468,8 +469,10 @@ Reconcile order and semantics (all verified in `session_lifecycle.go`):
   wins).
 - **Terminal callback** (`session_callback.go`): a true terminal transition
   (Cancelled/Completed/Expired) POSTs the lifecycle event to `spec.callback`
-  after the status write — events filter, bearer secretRef, 10s timeout;
-  failure carries `CallbackFailed=True` with a 30s retry (§11).
+  after the status write — events filter, bearer secretRef (https-only),
+  10s timeout; the terminal status commit carries `CallbackFailed=True`
+  reason CallbackPending (crash-window marker), failure carries
+  `CallbackFailed=True` with a 30s retry (§11).
 
 **Cleanup finalizer** (`session_cleanup.go`): on deletion, applies the
 environment's `lifecycle.cleanupPolicy` — `delete` (default) removes the
@@ -979,10 +982,9 @@ an error for controller backoff retry without demoting the phase (it is
 not a lifecycle event); AppendIfAbsent dedupes resume re-attempts. On a
 first-pass no-sandbox session the enqueue runs before the first publish, so
 the initial `user.message` can be stored ahead of `session.created`; the
-store contract imposes no cross-type ordering. The once-per-session
-guarantee holds within the retention window: after the sweep deletes the
-`initial:<UID>` event its idempotency key is freed, so a
-later pause/resume re-enqueues the message. With `execution.autoStart=false`
+store contract imposes no cross-type ordering. The enqueue is once per
+session: `status.initialMessageEnqueuedTime` survives retention, so a later
+pause/resume never re-enqueues. With `execution.autoStart=false`
 the post-sandbox publish is Paused (emitting `session.paused`) until first
 task activity; the pause is a real pause, not a suppressed start.
 
@@ -993,7 +995,10 @@ Expired — Failed is recoverable and excluded), the controller POSTs
 `callback.url` (10s timeout, optional bearer token from `secretRef`).
 `callback.events` empty delivers all three terminal types; non-empty is a
 membership filter; an empty URL is a no-op. Steady-state re-publishes never
-re-POST (the hook guards on a phase change). Failure sets
+re-POST (the hook guards on a phase change). The terminal status commit
+carries `CallbackFailed=True` reason CallbackPending (crash-window marker,
+cleared persistently on success). `secretRef` requires https; downgrade
+redirects are refused. Failure sets
 `CallbackFailed=True` on the session (best-effort, never changes the phase);
 the terminal short-circuit re-POSTs on a 30s cadence while the condition is
 True and clears it on success. Delivery is at-least-once — receivers dedupe
@@ -1020,7 +1025,9 @@ Retention (`sweepRetention` in `session_lifecycle.go`): with
 the terminal short-circuit, so terminal sessions keep their window — deletes
 events strictly older than now−retention via `DeleteOlderThan` and requeues at
 clamp(retention/4, 10s, 5min), merged smallest-positive-wins with the pass's
-other requeues. The sweep is idempotent and runs on every pass (no last-sweep
+other requeues. The window is clamped to the max int64 nanosecond duration
+before conversion, so absurd values keep events ~forever instead of
+overflowing negative and deleting everything. The sweep is idempotent and runs on every pass (no last-sweep
 state); the production LimitingStore delete pages the whole stream to
 collect offload refs (O(total)) — the cadence clamp bounds requeue-driven
 passes, while watch-driven passes sweep at watch frequency. Failure logs

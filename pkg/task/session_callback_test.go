@@ -110,7 +110,9 @@ func TestSessionCallbackPostsTerminalEvent(t *testing.T) {
 	var code atomic.Int32
 	code.Store(http.StatusOK)
 	posts := make(chan callbackPost, 8)
-	srv := newCallbackServer(t, &code, posts)
+	// secretRef requires https: deliver over TLS with a trusted test cert.
+	srv := newCallbackTLSServer(t, &code, posts)
+	trustServerCert(t, srv)
 
 	secret := &corev1.Secret{
 		Name: "scb1-auth", Namespace: "default",
@@ -149,8 +151,23 @@ func TestSessionCallbackPostsTerminalEvent(t *testing.T) {
 	}, post.body)
 	require.Positive(t, live.Status.EventSequence)
 	require.NotEmpty(t, live.Status.LastEventID)
-	require.Nil(t, callbackFailedCond(live), "successful callback must not set CallbackFailed")
+	// The CallbackPending marker is committed with the phase and cleared
+	// after the POST lands — wait for the persisted clear.
+	eventually(t, 30*time.Second, func() bool {
+		return callbackFailedCond(getSession(t, "scb1-sess")) == nil
+	})
 
+	// A retry pass racing the persisted clear (stale informer cache) may
+	// re-POST once — at-least-once recovery. Drain it before asserting
+	// steady-state silence.
+drain:
+	for {
+		select {
+		case <-posts:
+		default:
+			break drain
+		}
+	}
 	// Steady-state re-publishes (metadata wakes) must not re-POST.
 	for range 3 {
 		wakeObject(t, &agentv1alpha1.AgentSession{Name: "scb1-sess", Namespace: "default"})
@@ -279,7 +296,9 @@ func TestSessionCallbackPostsCancelled(t *testing.T) {
 		"eventSequence": float64(live.Status.EventSequence),
 		"lastEventId":   live.Status.LastEventID,
 	}, post.body)
-	require.Nil(t, callbackFailedCond(live), "successful callback must not set CallbackFailed")
+	eventually(t, 30*time.Second, func() bool {
+		return callbackFailedCond(getSession(t, "scb4-sess")) == nil
+	})
 }
 
 // Terminal breadth: env lifecycle.maxLifetimeSeconds=1 expires the session
@@ -344,7 +363,9 @@ func TestSessionCallbackPostsExpired(t *testing.T) {
 		"eventSequence": float64(live.Status.EventSequence),
 		"lastEventId":   live.Status.LastEventID,
 	}, post.body)
-	require.Nil(t, callbackFailedCond(live), "successful callback must not set CallbackFailed")
+	eventually(t, 30*time.Second, func() bool {
+		return callbackFailedCond(getSession(t, "scb5-sess")) == nil
+	})
 }
 
 // Events filter: a callback subscribed only to session.cancelled receives
