@@ -319,7 +319,8 @@ Source: `pkg/events` (model `event.go`, contract `store.go`, adapters
   exercises every adapter.
 - **Backends**: memory (in-process, O(1) indexed, dev/e2e, volatile) and
   postgres (lib/pq; advisory-locked sequence assignment, ON CONFLICT
-  idempotency, unique event_id index, 40001 retry ≤3; LISTEN/NOTIFY wake +
+  idempotency with a once-retried retention-race lookup miss, unique event_id
+  index, 40001 retry ≤3; LISTEN/NOTIFY wake +
   500ms fallback poll + drain-until-short-page; 1ms batch delivery grace then
   skip-on-full; pool 10/5/5m; server-side statement_timeout 30s unless
   caller-set; TIMESTAMPTZ microsecond precision). Factory: `NewStore(backend,

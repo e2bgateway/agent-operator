@@ -788,8 +788,9 @@ against the same semantics.
   sequence assignment: seq = GREATEST(MAX(sequence), high-water)+1, and the
   high-water advances only on committed inserts — retention deletes never
   cause sequence reuse, and idempotency hits never skip a number. Idempotent
-  appends use ON CONFLICT DO NOTHING + existing-ID lookup; SQLSTATE 40001
-  retried ≤ 3. Subscribe delivers via
+  appends use ON CONFLICT DO NOTHING + existing-ID lookup — a lookup miss
+  caused by a concurrent retention delete retries the insert+lookup once
+  under the freed key; SQLSTATE 40001 retried ≤ 3. Subscribe delivers via
   LISTEN/NOTIFY (AFTER INSERT trigger `pg_notify('agent_events', session_id)`)
   with a 500ms fallback poll (listener outage / lost notification) and
   drain-until-short-page replay (backlogs > 1000 events arrive in one wake).
