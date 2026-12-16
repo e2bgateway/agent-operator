@@ -16,10 +16,13 @@ package events
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -36,11 +39,13 @@ type payloadRef struct {
 // LimitingStore wraps an EventStore: before Append/AppendIfAbsent it redacts
 // the payload (setting Redaction.Applied when anything changed) and offloads
 // payloads larger than maxPayloadBytes to an ObjectStore under the key
-// "<url.PathEscape(sessionID)>/<url.PathEscape(eventID)>", replacing the
-// stored payload with {"$ref":"<key>","size":<n>}. Each segment is escaped so
-// composed namespace/sessionID keys and IDs containing "/" cannot alias
-// another session/event's object. CreateCheckpoint applies the same path to
-// checkpoint State in a distinct path namespace (key
+// "<url.PathEscape(sessionID)>/<url.PathEscape(eventID)>/<nonce>" (nonce =
+// hex(8 random bytes), fresh per offload), replacing the stored payload with
+// {"$ref":"<key>","size":<n>}. Each segment is escaped so composed
+// namespace/sessionID keys and IDs containing "/" cannot alias another
+// session/event's object; the nonce keeps retention cleanup of a freed
+// caller-set EventID away from a reused ID's live object. CreateCheckpoint
+// applies the same path to checkpoint State in a distinct path namespace (key
 // "<escaped sessionID>/chk/<escaped checkpointID>") so a caller-set EventID
 // like "chk_X" can never alias checkpoint "X"; GetCheckpoint returns the
 // stored form as-is. DeleteOlderThan removes offloaded objects with their
@@ -97,14 +102,9 @@ func (s *LimitingStore) AppendIfAbsent(ctx context.Context, sessionID, idempoten
 	return id, nil
 }
 
-// deleteOrphanedOffload drops a freshly written object when the append turned
-// out to be an idempotency hit on a different event (e.g. a size-boundary
-// retry whose oversized payload offloads before the hit is known). The offload
-// key is a pure function of (sessionID, EventID), so a returned ID different
-// from the processed one means the stored event references a different key or
-// is inline, and this pass's object is an orphan. The original referenced
-// object is never touched. Best-effort: a failed Delete leaves an orphan, not
-// a broken reference.
+// deleteOrphanedOffload drops this pass's offloaded object on an idempotency
+// hit on a different event (nonce keys are per-pass unique). Best-effort: a
+// failed Delete leaves an orphan, not a broken reference.
 func (s *LimitingStore) deleteOrphanedOffload(ctx context.Context, storedID, processedID, offloadKey string) {
 	if offloadKey != "" && storedID != processedID {
 		_ = s.objects.Delete(ctx, offloadKey)
@@ -129,13 +129,12 @@ func (s *LimitingStore) DeleteOlderThan(ctx context.Context, sessionID string, c
 			if !ev.Timestamp.Before(cutoff) {
 				continue
 			}
-			// Only genuine offload stubs qualify: a stub's ref equals its own
-			// event's offload key (the ID is generated before offload). An
-			// inline $ref/size lookalike ($ref is a JSON-Schema keyword) must
-			// never hand a live object's key to Delete.
+			// Only genuine offload stubs qualify: the ref falls under the event's
+			// own key prefix (ID unique per row — a doomed prefix never holds a
+			// live object), so inline $ref lookalikes never delete live objects.
 			var ref payloadRef
 			if err := json.Unmarshal(ev.Payload, &ref); err == nil &&
-				ref.Ref == keyPrefix+url.PathEscape(ev.EventID) {
+				strings.HasPrefix(ref.Ref, keyPrefix+url.PathEscape(ev.EventID)+"/") {
 				refs = append(refs, ref.Ref)
 			}
 		}
@@ -255,9 +254,13 @@ func (s *LimitingStore) process(ctx context.Context, sessionID string, event Eve
 			return Event{}, "", fmt.Errorf("pre-check event %q for offload: %w", event.EventID, err)
 		}
 	}
-	// Escape each segment so "/" inside a composed namespace/sessionID or a
-	// caller-set EventID cannot alias another session/event's object path.
-	key := url.PathEscape(sessionID) + "/" + url.PathEscape(event.EventID)
+	// Escape each segment (no aliasing); the per-offload nonce keeps a reused
+	// caller-set EventID's fresh object disjoint from a doomed generation's key.
+	var nonceBuf [8]byte
+	if _, err := rand.Read(nonceBuf[:]); err != nil {
+		return Event{}, "", fmt.Errorf("generate offload nonce for session %q: %w", sessionID, err)
+	}
+	key := url.PathEscape(sessionID) + "/" + url.PathEscape(event.EventID) + "/" + hex.EncodeToString(nonceBuf[:])
 	size := len(event.Payload)
 	if err := s.objects.Put(ctx, key, event.Payload); err != nil {
 		return Event{}, "", fmt.Errorf("offload payload for session %q: %w", sessionID, err)

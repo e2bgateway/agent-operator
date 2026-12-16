@@ -174,6 +174,9 @@ func (s *HTTPStore) Read(ctx context.Context, sessionID string, afterSequence in
 	q := url.Values{}
 	q.Set("afterSequence", strconv.FormatInt(max(afterSequence, 0), 10))
 	q.Set("limit", strconv.Itoa(max(limit, 0)))
+	// The operator is a trusted internal client: preserve the unfiltered
+	// EventStore contract instead of the API's user-only default.
+	q.Set("visibility", visibilityAll)
 	code, data, err := s.do(ctx, http.MethodGet, s.sessionURL(sessionID, "events", q), nil)
 	if err != nil {
 		return nil, fmt.Errorf("read session %q events: %w", sessionID, err)
@@ -316,6 +319,8 @@ func (s *HTTPStore) streamOnce(ctx context.Context, sessionID string, after int6
 	gotFrame := false
 	q := url.Values{}
 	q.Set("afterSequence", strconv.FormatInt(after, 10))
+	// Unfiltered operator stream (same stance as Read).
+	q.Set("visibility", visibilityAll)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.sessionURL(sessionID, "stream", q), nil)
 	if err != nil {
 		return last, gotFrame

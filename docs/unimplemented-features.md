@@ -198,6 +198,11 @@ Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
   content frames and the terminal response are aggregated into the task
   output; intermediate SSE deltas are not streamed into the event store
   (Phase 3 harness streaming).
+- **Idempotency-key dedup evidence is subject to retention**: dedup relies on
+  the stored event's key — a keyed append retried after its event aged out of
+  the retention window appends fresh. This applies to ALL keyed appends
+  (lifecycle, task, interrupt, initialMessage), not only the initialMessage
+  boundary.
 - **Session callback is at-least-once**: `spec.callback` POSTs once per true
   terminal transition (Cancelled/Completed/Expired) after the status write;
   a failed POST sets CallbackFailed=True and the terminal short-circuit
@@ -230,6 +235,10 @@ Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
   intentionally unfiltered (direct reference). No producer emits internal
   events yet (harness, PR2), so the default changes no observable behavior
   today. Authentication/authorization remains Phase 4.
+- **The DELETE events route is a destructive surface under the NP-only
+  boundary**: `DELETE /v1/sessions/{session}/events?before=` deletes stored
+  events with no authentication until Phase 4 capability tokens; the ingress
+  NetworkPolicy is the only gate.
 
 ## 4. Open review minors
 

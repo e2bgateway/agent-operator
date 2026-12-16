@@ -166,6 +166,15 @@ func OpenPostgres(dsn string) (*PostgresStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate postgres schema: %w", err)
 	}
+	// Upgrade backfill (idempotent): pre-table streams have no high-water mark;
+	// without it, tail retention before the first insert would reuse sequences.
+	if _, err := db.ExecContext(ctx, `INSERT INTO agent_event_sequences (session_id, last_sequence)
+		SELECT session_id, MAX(sequence) FROM agent_events
+		WHERE session_id NOT IN (SELECT session_id FROM agent_event_sequences)
+		GROUP BY session_id ON CONFLICT (session_id) DO NOTHING`); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("backfill sequence high-water marks: %w", err)
+	}
 	return &PostgresStore{db: db, dsn: effectiveDSN}, nil
 }
 

@@ -674,3 +674,29 @@ func TestAPIDeleteEvents(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, got)
 }
+
+// TestHTTPStoreUnfilteredOperatorReads: the operator is a trusted internal
+// client — Read and Subscribe must preserve the unfiltered EventStore
+// contract (visibility=all), not inherit the API's user-only default.
+func TestHTTPStoreUnfilteredOperatorReads(t *testing.T) {
+	store, _ := newHTTPTestStore(t)
+	ctx := t.Context()
+	id, err := store.Append(ctx, "ns1/s1", Event{
+		Type: TypeUserMessage, Visibility: VisibilityInternal,
+		Payload: json.RawMessage(`{"text":"internal"}`),
+	})
+	require.NoError(t, err)
+
+	got, err := store.Read(ctx, "ns1/s1", 0, 0)
+	require.NoError(t, err)
+	require.Len(t, got, 1, "operator Read must see internal events")
+	assert.Equal(t, id, got[0].EventID)
+	assert.Equal(t, VisibilityInternal, got[0].Visibility)
+
+	subCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	ch, err := store.Subscribe(subCtx, "ns1/s1", 0)
+	require.NoError(t, err)
+	ev := recvEvent(t, ch)
+	assert.Equal(t, id, ev.EventID, "operator Subscribe must deliver internal events")
+}

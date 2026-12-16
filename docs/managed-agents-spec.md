@@ -320,26 +320,34 @@ Source: `pkg/events` (model `event.go`, contract `store.go`, adapters
 - **Backends**: memory (in-process, O(1) indexed, dev/e2e, volatile) and
   postgres (lib/pq; advisory-locked sequence assignment, ON CONFLICT
   idempotency with a once-retried retention-race lookup miss, unique event_id
-  index, 40001 retry ≤3; LISTEN/NOTIFY wake +
+  index, 40001 retry ≤3; OpenPostgres idempotently backfills missing
+  sequence high-water marks from MAX(sequence) so upgraded streams survive
+  tail retention without sequence reuse; LISTEN/NOTIFY wake +
   500ms fallback poll + drain-until-short-page; 1ms batch delivery grace then
   skip-on-full; pool 10/5/5m; server-side statement_timeout 30s unless
   caller-set; TIMESTAMPTZ microsecond precision). Factory: `NewStore(backend,
   dsn)`, unknown backend rejected, postgres requires a DSN.
 - **Idempotency keys in use**: session lifecycle `<UID>:<phase>:<seq>`;
   append-to-session `task:<UID>`; initialMessage `initial:<UID>`; interrupt
-  `interrupt:<UID>`. Retried reconciles dedupe in the store.
+  `interrupt:<UID>`. Retried reconciles dedupe in the store. Dedup evidence
+  is subject to retention: a keyed append retried after its event aged out
+  appends fresh.
 - **Redaction + offload** (LimitingStore, wraps either backend): sensitive
   keys (api_key/token/secret/password/authorization, case-insensitive),
   Bearer tokens and `sk-` style keys → `[REDACTED]` before storage; payloads
   over 32 KiB (default) offloaded to an ObjectStore under
-  `<escaped session>/<escaped eventID>` (checkpoints: `<session>/chk/<id>`)
+  `<escaped session>/<escaped eventID>/<nonce>` (fresh hex(8-byte) nonce per
+  offload — retention cleanup never deletes a reused EventID's live object;
+  checkpoints: `<session>/chk/<id>`)
   and stored as `{"$ref","size"}` stubs; idempotency-hit orphans cleaned;
   filesystem adapter writes atomically (temp+rename) and validates keys
   against traversal. Checkpoint State takes the same path.
 - **Stream keys**: `<k8s-namespace>/<sessionID>` where sessionID is
   `sess_<UID>` (assigned on first publish). Controllers compose the
   namespace (`sessionStreamKey`); HTTPStore splits on the first `/` into
-  `?namespace=` so streams never collapse across namespaces.
+  `?namespace=` so streams never collapse across namespaces. HTTPStore reads
+  and streams with `visibility=all` (trusted internal client, unfiltered
+  contract; the public API/SDK default stays `user`).
 - **SSE resume**: backlog drained via paged Read, then live Subscribe;
   server-side gap self-heal backfills skipped sequences; frames carry
   `id: <sequence>`; 15s `: ping` heartbeats; clients resume with
@@ -384,6 +392,8 @@ GET  /healthz
 - Stateless: no Kubernetes API access, no session-existence checks — unknown
   sessions create streams on demand.
 - No authentication until Phase 4; the ingress NetworkPolicy is the boundary.
+  The DELETE events route is a destructive surface under that same NP-only
+  boundary until Phase 4 capability tokens.
 
 The broader platform REST API of the original Managed Agents spec (/v1/sessions CRUD as a
 Kubernetes-fronting platform API) is NOT implemented; the Kubernetes API

@@ -787,7 +787,10 @@ against the same semantics.
   runs in a transaction with a per-session advisory lock serializing
   sequence assignment: seq = GREATEST(MAX(sequence), high-water)+1, and the
   high-water advances only on committed inserts — retention deletes never
-  cause sequence reuse, and idempotency hits never skip a number. Idempotent
+  cause sequence reuse, and idempotency hits never skip a number.
+  `OpenPostgres` idempotently backfills missing marks from `MAX(sequence)`
+  so upgraded streams survive tail retention without sequence reuse.
+  Idempotent
   appends use ON CONFLICT DO NOTHING + existing-ID lookup — a lookup miss
   caused by a concurrent retention delete retries the insert+lookup once
   under the freed key; SQLSTATE 40001 retried ≤ 3. Subscribe delivers via
@@ -811,7 +814,9 @@ nested objects/arrays walked; numeric literals preserved (UseNumber);
 re-marshal without HTML escaping; `redaction.applied=true` only when
 something changed. Payloads over the inline limit (default 32 KiB) are
 offloaded to an ObjectStore under
-`<PathEscape(sessionID)>/<PathEscape(eventID)>` and stored as a
+`<PathEscape(sessionID)>/<PathEscape(eventID)>/<nonce>` (nonce = hex(8 random
+bytes), fresh per offload — retention cleanup of a freed caller-set EventID
+never deletes a reused ID's live object) and stored as a
 `{"$ref","size"}` stub; checkpoint State takes the same path under a distinct
 `<session>/chk/<checkpointID>` namespace (a caller-set EventID can never
 alias a checkpoint object). Idempotency hits clean up freshly offloaded
@@ -819,9 +824,10 @@ orphans; caller-set IDs are pre-checked so a rejected duplicate never
 overwrites the stored object. Checkpoints are latest-wins: superseded
 offloaded objects are left to store-level cleanup. `DeleteOlderThan` collects
 the `$ref` keys of doomed events via paged Read before delegating the delete
-(stubs validated against the offload invariant: the ref must equal the
-event's own offload key, so an inline `$ref`-lookalike payload can never
-delete a live object), then removes the objects best-effort — artifacts
+(stubs validated against the offload invariant: the ref must fall under the
+event's own offload key prefix — the ID is unique per row, so a doomed row's
+prefix can never hold a live object, and an inline `$ref`-lookalike payload
+can never delete a live object), then removes the objects best-effort — artifacts
 are deleted WITH their events; a failed object Delete leaves an orphan,
 never a failed retention pass (same stance as orphan cleanup). Checkpoint
 objects are not enumerated by retention (`artifactRetentionSeconds` remains
@@ -891,10 +897,14 @@ gaps. Deletion is visibility-agnostic and idempotent; checkpoints and live
 Subscribe channels are unaffected. Offloaded payload objects are deleted
 with their events (best-effort, LimitingStore);
 `retention.artifactRetentionSeconds` remains a reserved independent window —
-no artifact enumeration exists yet.
+no artifact enumeration exists yet. Idempotency-key dedup evidence is subject
+to retention: a keyed append retried after its event aged out appends fresh
+(all keyed appends, not only initialMessage).
 
 No authentication until Phase 4 (capability tokens); the rendered
-`agent-event-api-ingress` NetworkPolicy is the boundary until then — only
+`agent-event-api-ingress` NetworkPolicy is the boundary until then — the
+DELETE events route is a destructive surface under that same NP-only
+boundary. Only
 pods carrying the configured operator label
 (`--event-api-peer-label`, default `app.kubernetes.io/name=agent-operator`)
 in the configured peer namespace (the operator's own POD_NAMESPACE, which
@@ -917,7 +927,9 @@ The stream key is `<k8s-namespace>/<sessionID>`: controllers compose the
 session's Kubernetes namespace into every store call (`sessionStreamKey`),
 which HTTPStore splits on the FIRST `/` into the data-plane `?namespace=`
 parameter so streams stay isolated per namespace rather than collapsing into
-`default`. HTTPStore reuses the server's `appendRequest` type (one wire
+`default`. Read and stream request `visibility=all`: the operator is a
+trusted internal client preserving the unfiltered EventStore contract (the
+public API/SDK default stays `user`). HTTPStore reuses the server's `appendRequest` type (one wire
 schema), maps 404→ErrEventNotFound / 409→ErrDuplicateEventID / checkpoint
 404→(nil,nil), and clamps negative Read/Subscribe parameters to the contract
 defaults. Unary calls carry a bounded deadline (default 15s,

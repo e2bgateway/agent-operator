@@ -413,3 +413,43 @@ func TestWithStatementTimeout(t *testing.T) {
 		})
 	}
 }
+
+// TestPostgresUpgradeSequenceBackfill: an upgraded store has events but an
+// empty agent_event_sequences table; OpenPostgres must backfill the missing
+// high-water marks so retention deleting the tail before any new insert
+// cannot reuse delivered sequences.
+func TestPostgresUpgradeSequenceBackfill(t *testing.T) {
+	store := openPostgresForTest(t)
+	ctx := t.Context()
+	session, err := randomID("backfill_")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = store.db.ExecContext(ctx, `DELETE FROM agent_events WHERE session_id=$1`, session)
+		_, _ = store.db.ExecContext(ctx, `DELETE FROM agent_event_sequences WHERE session_id=$1`, session)
+	})
+
+	// Raw-insert pre-upgrade rows: no agent_event_sequences mark exists.
+	old := time.Now().UTC().Add(-time.Hour)
+	_, err = store.db.ExecContext(ctx, `INSERT INTO agent_events
+		(session_id, sequence, event_id, type, ts, payload, visibility, redacted)
+		VALUES ($1,1,$2,'user.message',$3,'{}','user',FALSE),
+		       ($1,2,$4,'user.message',$3,'{}','user',FALSE)`,
+		session, session+"-1", old, session+"-2")
+	require.NoError(t, err)
+
+	// Re-open: the idempotent migrate must backfill the missing mark.
+	upgraded, err := OpenPostgres(os.Getenv("EVENTS_POSTGRES_DSN"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, upgraded.Close()) })
+
+	// Retention deletes the whole tail before any new insert.
+	n, err := upgraded.DeleteOlderThan(ctx, session, time.Now())
+	require.NoError(t, err)
+	require.Equal(t, int64(2), n)
+
+	id, err := upgraded.Append(ctx, session, Event{Type: TypeUserMessage})
+	require.NoError(t, err)
+	ev, err := upgraded.Get(ctx, session, id)
+	require.NoError(t, err)
+	assert.Greater(t, ev.Sequence, int64(2), "sequences must not be reused after upgrade + tail retention")
+}
