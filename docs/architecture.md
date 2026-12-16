@@ -446,6 +446,15 @@ Reconcile order and semantics (all verified in `session_lifecycle.go`):
 - **Idle auto-pause** resolves session spec > agent sessionDefaults > env
   lifecycle and applies on every Running path (with or without a sandbox);
   the requeue is scheduled at the idle deadline.
+- **Execution gates** (nil Execution/field defaults true):
+  `execution.autoStart=false` publishes Paused instead of Running on both
+  Running paths while `status.lastActiveTime` is nil — the first task
+  activity wakes the session; `execution.resumable=false` holds Paused
+  until task activity in ALL configurations: the explicit-resume
+  (generation-bump) wake is disabled, and pre-pause `status.lastActiveTime`
+  is cleared (on a pause publish, and on a spec-change pass while Paused)
+  so it cannot count as fresh — wake-on-task still resumes.
+  `execution.interruptible=false` gates interrupt tasks (§11).
 - **Resuming** is persisted as an intermediate phase but emits no event; the
   subsequent Running publish emits `session.resumed`. An intermediate
   publish's requeue merges into the pass's final result (smallest positive
@@ -900,7 +909,10 @@ env deletion.
 `initial:<UID>`, payload `{"message": ...}`) BEFORE the first Running
 publish, on both the sandbox and no-sandbox paths. A store failure returns
 an error for controller backoff retry without demoting the phase (it is
-not a lifecycle event); AppendIfAbsent dedupes resume re-attempts.
+not a lifecycle event); AppendIfAbsent dedupes resume re-attempts. With
+`execution.autoStart=false` the post-sandbox publish is Paused (emitting
+`session.paused`) until first task activity; the pause is a real pause, not
+a suppressed start.
 
 ### Task session modes
 
@@ -921,7 +933,9 @@ not a lifecycle event); AppendIfAbsent dedupes resume re-attempts.
 - `interrupt` appends `session.interrupted` (key `interrupt:<UID>`) and sets
   desiredState=Paused (conflict-retried). Gate: Running or Paused
   (interrupting an already-paused session is a no-op success); a legacy
-  session is refused with "session is not event-mode".
+  session is refused with "session is not event-mode". A session with
+  `execution.interruptible=false` fails the interrupt task terminally
+  (TaskFailed "session is not interruptible"): no event, no pause.
 
 These tasks never dispatch to a runtime: they succeed once the event is
 durably stored, with `{eventId, sequence, sessionRef}` as output

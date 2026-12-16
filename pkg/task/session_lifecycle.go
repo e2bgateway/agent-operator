@@ -92,9 +92,11 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 		s.Status.Phase = phase
 		s.Status.ObservedGeneration = s.Generation
 		s.Status.ContextPath = SessionDirRoot + "/" + s.Name
-		// SessionID must be assigned before any append: it keys the stream.
-		if s.Status.SessionID == "" {
-			s.Status.SessionID = "sess_" + string(s.UID)
+		ensureSessionID(s)
+		// Pausing an already non-resumable session clears its activity; the
+		// flip-together case is cleared on the generation-bump pass below.
+		if phase == agentv1alpha1.SessionPhasePaused && !executionResumable(s) {
+			s.Status.LastActiveTime = nil
 		}
 		if r.Events != nil && oldPhase != phase {
 			var appendErr error
@@ -257,13 +259,24 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 	// it); otherwise the pause's own status write would wake it instantly.
 	waking := false
 	if s.Status.Phase == agentv1alpha1.SessionPhasePaused {
+		// A generation bump that leaves the session non-resumable clears
+		// pre-pause activity (paused while resumable, then flipped together
+		// with desiredState=Running). Status-only task touches keep activity.
+		if !executionResumable(s) && s.Generation > s.Status.ObservedGeneration {
+			s.Status.LastActiveTime = nil
+		}
 		freshActivity := s.Status.LastActiveTime != nil && !idleExpired(s, &a, &env)
-		explicitResume := s.Generation > s.Status.ObservedGeneration
+		explicitResume := s.Generation > s.Status.ObservedGeneration && executionResumable(s)
 		if freshActivity || explicitResume {
 			now := metav1.Now()
 			s.Status.LastActiveTime = &now
 			waking = true
 		}
+	}
+	// A non-resumable session holds Paused until task activity: neither the
+	// generation-bump wake nor the Running fall-through may resume it.
+	if s.Status.Phase == agentv1alpha1.SessionPhasePaused && !waking && !executionResumable(s) {
+		return publish(agentv1alpha1.SessionPhasePaused, 0)
 	}
 	if env.Status.Phase != agentv1alpha1.PhaseReady {
 		setCond(agentv1alpha1.ConditionEnvironmentNotReady, "EnvironmentNotReady", "environment phase is "+env.Status.Phase)
@@ -305,6 +318,9 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 		// (initialMessage is not a lifecycle event).
 		if err := r.enqueueInitialMessage(ctx, s); err != nil {
 			return ctrl.Result{}, err
+		}
+		if !executionAutoStart(s) && s.Status.LastActiveTime == nil {
+			return publish(agentv1alpha1.SessionPhasePaused, 0)
 		}
 		return publish(agentv1alpha1.SessionPhaseRunning, idleRequeue(s, &a, &env))
 	}
@@ -356,7 +372,33 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 	if err := r.enqueueInitialMessage(ctx, s); err != nil {
 		return ctrl.Result{}, err
 	}
+	if !executionAutoStart(s) && s.Status.LastActiveTime == nil {
+		return publish(agentv1alpha1.SessionPhasePaused, 0)
+	}
 	return publish(agentv1alpha1.SessionPhaseRunning, idleRequeue(s, &a, &env))
+}
+
+// executionAutoStart reports spec.execution.autoStart (default true).
+func executionAutoStart(s *agentv1alpha1.AgentSession) bool {
+	return s.Spec.Execution == nil || s.Spec.Execution.AutoStart == nil || *s.Spec.Execution.AutoStart
+}
+
+// executionResumable reports spec.execution.resumable (default true).
+func executionResumable(s *agentv1alpha1.AgentSession) bool {
+	return s.Spec.Execution == nil || s.Spec.Execution.Resumable == nil || *s.Spec.Execution.Resumable
+}
+
+// executionInterruptible reports spec.execution.interruptible (default true).
+func executionInterruptible(s *agentv1alpha1.AgentSession) bool {
+	return s.Spec.Execution == nil || s.Spec.Execution.Interruptible == nil || *s.Spec.Execution.Interruptible
+}
+
+// ensureSessionID assigns status.sessionID before any append: it keys the
+// stream. Shared by publish and enqueueInitialMessage.
+func ensureSessionID(s *agentv1alpha1.AgentSession) {
+	if s.Status.SessionID == "" {
+		s.Status.SessionID = "sess_" + string(s.UID)
+	}
 }
 
 // retryTerminalAppend gives a terminal session whose lifecycle append failed
@@ -547,9 +589,7 @@ func (r *AgentSessionReconciler) enqueueInitialMessage(ctx context.Context, s *a
 	}
 	// SessionID keys the stream; bootstrap it exactly as publish does so a
 	// first-pass no-sandbox Running publish enqueues under the right key.
-	if s.Status.SessionID == "" {
-		s.Status.SessionID = "sess_" + string(s.UID)
-	}
+	ensureSessionID(s)
 	payload, err := json.Marshal(map[string]string{"message": s.Spec.Input.InitialMessage})
 	if err != nil {
 		return err

@@ -73,11 +73,12 @@ Running/Paused/Cancelled/Completed, environmentRef, execution (presence opts int
 event-mode), runtimeRef (overrides the agent's runtime for tasks bound to
 this session, §3), sandbox status, event pointers, token usage aggregation,
 expiryTime snapshot, EventStoreReady condition, cleanup finalizer,
-input.initialMessage (enqueued as user.message at first Running).
+input.initialMessage (enqueued as user.message at first Running),
+execution.autoStart/interruptible/resumable gates (§4).
 
-Reserved: execution sub-fields (mode sync/asynchronous, streamProtocol,
-interruptible, resumable, autoStart), retention, callback,
-status.lastCheckpointID, phase Pausing (counted by quota, never published).
+Reserved: execution.mode (sync/asynchronous) and streamProtocol (PR2),
+retention, callback, status.lastCheckpointID, phase Pausing (counted by
+quota, never published).
 
 Legacy contract (unchanged): sessions without environmentRef/execution keep
 Active/Idle + ContextPath/BoundPod/LastActiveTime PVC continuity.
@@ -225,6 +226,15 @@ Binding rules (each pinned by envtest):
   wake or explicit resume — resets lastActiveTime so a stale timestamp
   cannot immediately re-pause. Resuming is persisted but emits no event; the
   following Running publish emits `session.resumed`.
+- **Execution gates** (nil Execution/field defaults true):
+  `autoStart=false` publishes Paused (emitting `session.paused`) instead of
+  Running while lastActiveTime is nil — the first task activity wakes the
+  session; `resumable=false` holds Paused until task activity in ALL
+  configurations (explicit-resume wake disabled; pre-pause lastActiveTime
+  is cleared on pause and on a spec-change pass while Paused, so it cannot
+  count as fresh) — wake-on-task still resumes;
+  `interruptible=false` fails interrupt tasks terminally (TaskFailed
+  "session is not interruptible", §7).
 - **Expiry snapshot**: `status.expiryTime` = creationTimestamp +
   env lifecycle.maxLifetimeSeconds, refreshed from a live env BEFORE the
   Expired check (extensions honored); the snapshot survives env deletion.
@@ -349,7 +359,7 @@ Source: `pkg/task/session_mode.go`, `controller.go`; CEL on AgentTaskSpec.
 | `legacy` (default) | runtime dispatch: gates → sandbox → submit → poll → callback/finalizer; POST /tasks without runtimeRef, protocol adapter with it (§3) | — |
 | `append-to-session` | append `user.message` (payload = opaque input, correlationId = task name) to the session stream; Succeeded once durably stored; output {eventId, sequence, sessionRef} | requires sessionRef |
 | `create-session` | provision `<task>-sess` (no ownerRef; task label + agentRef validated on reuse; >63-char names truncated + fnv hash; env from task > agent default; initialMessage from input.message), then append as above; the session controller also enqueues initialMessage at first Running (`initial:<UID>`) — both user.message events exist, consumers dedupe semantically (harness, Phase 3); output adds sessionName | must NOT set sessionRef |
-| `interrupt: true` | append `session.interrupted` + set desiredState=Paused (conflict-retried); output {interrupted: true}; Running/Paused gate (Paused → no-op success); legacy session refused ("session is not event-mode") | requires sessionRef and non-legacy mode |
+| `interrupt: true` | append `session.interrupted` + set desiredState=Paused (conflict-retried); output {interrupted: true}; Running/Paused gate (Paused → no-op success); legacy session refused ("session is not event-mode"); session `execution.interruptible=false` → terminal TaskFailed ("session is not interruptible"), no event/pause | requires sessionRef and non-legacy mode |
 
 Session-mode activation requires a configured event store AND a non-legacy
 mode; with `--event-api-disabled` the task falls back to legacy dispatch.

@@ -45,6 +45,14 @@ func WithInitialMessage(text string) SessionOption {
 	}
 }
 
+// WithExecution sets the session's execution behavior block (autoStart /
+// interruptible / resumable gates; presence opts into event-mode).
+func WithExecution(exec *agentv1alpha1.SessionExecution) SessionOption {
+	return func(s *agentv1alpha1.AgentSession) {
+		s.Spec.Execution = exec
+	}
+}
+
 // CreateSession creates an event-mode AgentSession (Execution presence opts
 // into the event lifecycle) named "<agentName>-<random>" for the given agent.
 func (c *Client) CreateSession(ctx context.Context, ns, agentName string, opts ...SessionOption) (*agentv1alpha1.AgentSession, error) {

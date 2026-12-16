@@ -47,6 +47,23 @@ func TestCreateSession(t *testing.T) {
 	require.Equal(t, sess.Name, got.Name)
 }
 
+func TestWithExecution(t *testing.T) {
+	kc := fake.NewSimpleClientset()
+	c := NewClientFromInterfaces(kc, "")
+	exec := &agentv1alpha1.SessionExecution{AutoStart: new(false), Interruptible: new(false), Resumable: new(false)}
+	sess, err := c.CreateSession(context.Background(), "default", "agent1", WithExecution(exec))
+	require.NoError(t, err)
+	require.True(t, sess.IsEventMode())
+	require.Equal(t, exec, sess.Spec.Execution)
+
+	got, err := c.GetSession(context.Background(), "default", sess.Name)
+	require.NoError(t, err)
+	require.NotNil(t, got.Spec.Execution)
+	require.False(t, *got.Spec.Execution.AutoStart)
+	require.False(t, *got.Spec.Execution.Interruptible)
+	require.False(t, *got.Spec.Execution.Resumable)
+}
+
 func TestAppendMessageCreatesTask(t *testing.T) {
 	kc := fake.NewSimpleClientset()
 	c := NewClientFromInterfaces(kc, "")

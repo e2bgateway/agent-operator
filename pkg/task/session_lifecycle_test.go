@@ -628,6 +628,327 @@ func TestEventSessionCancel(t *testing.T) {
 	})
 }
 
+// Unit: the execution gate helpers default to true for nil Execution/field
+// (CRD defaults) and honor an explicit false per field independently.
+func TestExecutionGateHelpers(t *testing.T) {
+	cases := []struct {
+		name                            string
+		exec                            *agentv1alpha1.SessionExecution
+		autoStart, resumable, interrupt bool
+	}{
+		{"nil execution", nil, true, true, true},
+		{"nil fields", &agentv1alpha1.SessionExecution{}, true, true, true},
+		{"autoStart false", &agentv1alpha1.SessionExecution{AutoStart: new(false)}, false, true, true},
+		{"resumable false", &agentv1alpha1.SessionExecution{Resumable: new(false)}, true, false, true},
+		{"interruptible false", &agentv1alpha1.SessionExecution{Interruptible: new(false)}, true, true, false},
+		{"all true", &agentv1alpha1.SessionExecution{AutoStart: new(true), Resumable: new(true), Interruptible: new(true)}, true, true, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s := &agentv1alpha1.AgentSession{Spec: agentv1alpha1.AgentSessionSpec{Execution: c.exec}}
+			require.Equal(t, c.autoStart, executionAutoStart(s), "autoStart")
+			require.Equal(t, c.resumable, executionResumable(s), "resumable")
+			require.Equal(t, c.interrupt, executionInterruptible(s), "interruptible")
+		})
+	}
+}
+
+// execution.autoStart=false: after sandbox Ready the session publishes
+// Paused (emitting session.paused) while no task activity exists; the first
+// append-to-session task wakes it Running.
+func TestEventSessionAutoStartFalseWaitsForTask(t *testing.T) {
+	skipWithoutEnvtest(t)
+	createEnvWithTemplate(t, "nas-env", "nas-tmpl")
+	createReadyAgent(t, "nas-agent")
+	cleanupAgent(t, "nas-agent", "default")
+	cleanupSession(t, "nas-sess", "default")
+	s := &agentv1alpha1.AgentSession{
+		Name: "nas-sess", Namespace: "default",
+		Spec: agentv1alpha1.AgentSessionSpec{
+			AgentRef:       corev1.LocalObjectReference{Name: "nas-agent"},
+			EnvironmentRef: &corev1.LocalObjectReference{Name: "nas-env"},
+			Execution:      &agentv1alpha1.SessionExecution{AutoStart: new(false)},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, s))
+	driveSandboxReady(t, "nas-sess-sbx", "default", "10.1.10.1")
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, "nas-sess").Status.Phase == agentv1alpha1.SessionPhasePaused
+	})
+	// No task activity yet: the pause must be stable, not a flap.
+	time.Sleep(2 * time.Second)
+	live := getSession(t, "nas-sess")
+	require.Equal(t, agentv1alpha1.SessionPhasePaused, live.Status.Phase)
+	require.Nil(t, live.Status.LastActiveTime)
+	// The autoStart pause IS a pause: it emits session.paused.
+	require.Equal(t, 1, countType(eventTypes(t, live), events.TypeSessionPaused))
+
+	_, _ = newModeRuntime(t)
+	cleanupTask(t, "nas-task", "default")
+	task := newTask("nas-task", "nas-agent")
+	task.Spec.SessionRef = &corev1.LocalObjectReference{Name: "nas-sess"}
+	task.Spec.Execution = &agentv1alpha1.TaskExecution{Mode: "append-to-session"}
+	require.NoError(t, k8sClient.Create(ctx, task))
+	eventually(t, 30*time.Second, func() bool { return taskPhase(t, "nas-task") == agentv1alpha1.TaskPhaseSucceeded })
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, "nas-sess").Status.Phase == agentv1alpha1.SessionPhaseRunning
+	})
+
+	// No-sandbox path: an env without spec.sandbox applies the same
+	// autoStart gate — Paused until task activity, no sandbox involved.
+	env := &agentv1alpha1.AgentEnvironment{Name: "nsas-env", Namespace: "default"}
+	require.NoError(t, k8sClient.Create(ctx, env))
+	cleanupEnv(t, "nsas-env", "default")
+	eventually(t, 30*time.Second, func() bool {
+		var live agentv1alpha1.AgentEnvironment
+		return k8sClient.Get(ctx, types.NamespacedName{Name: "nsas-env", Namespace: "default"}, &live) == nil &&
+			live.Status.Phase == agentv1alpha1.PhaseReady
+	})
+	cleanupSession(t, "nsas-sess", "default")
+	nsas := &agentv1alpha1.AgentSession{
+		Name: "nsas-sess", Namespace: "default",
+		Spec: agentv1alpha1.AgentSessionSpec{
+			AgentRef:       corev1.LocalObjectReference{Name: "nas-agent"},
+			EnvironmentRef: &corev1.LocalObjectReference{Name: "nsas-env"},
+			Execution:      &agentv1alpha1.SessionExecution{AutoStart: new(false)},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, nsas))
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, "nsas-sess").Status.Phase == agentv1alpha1.SessionPhasePaused
+	})
+	time.Sleep(2 * time.Second)
+	live = getSession(t, "nsas-sess")
+	require.Equal(t, agentv1alpha1.SessionPhasePaused, live.Status.Phase)
+	require.Nil(t, live.Status.LastActiveTime)
+	cleanupTask(t, "nsas-task", "default")
+	task2 := newTask("nsas-task", "nas-agent")
+	task2.Spec.SessionRef = &corev1.LocalObjectReference{Name: "nsas-sess"}
+	task2.Spec.Execution = &agentv1alpha1.TaskExecution{Mode: "append-to-session"}
+	require.NoError(t, k8sClient.Create(ctx, task2))
+	eventually(t, 30*time.Second, func() bool { return taskPhase(t, "nsas-task") == agentv1alpha1.TaskPhaseSucceeded })
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, "nsas-sess").Status.Phase == agentv1alpha1.SessionPhaseRunning
+	})
+}
+
+// execution.resumable=false disables only the explicit-resume
+// (generation-bump) wake: a Paused session flipped back to desiredState=
+// Running stays Paused until task activity wakes it.
+func TestEventSessionNotResumable(t *testing.T) {
+	skipWithoutEnvtest(t)
+	createEnvWithTemplate(t, "nre-env", "nre-tmpl")
+	createReadyAgent(t, "nre-agent")
+	cleanupAgent(t, "nre-agent", "default")
+	cleanupSession(t, "nre-sess", "default")
+	idle := int64(3600)
+	s := &agentv1alpha1.AgentSession{
+		Name: "nre-sess", Namespace: "default",
+		Spec: agentv1alpha1.AgentSessionSpec{
+			AgentRef:           corev1.LocalObjectReference{Name: "nre-agent"},
+			EnvironmentRef:     &corev1.LocalObjectReference{Name: "nre-env"},
+			IdleTimeoutSeconds: &idle,
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, s))
+	driveSandboxReady(t, "nre-sess-sbx", "default", "10.1.10.3")
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, "nre-sess").Status.Phase == agentv1alpha1.SessionPhaseRunning
+	})
+	// Stale activity + explicit pause; after the flip the generation-bump
+	// clear + Paused hold keep it Paused until task activity.
+	staleActivity(t, "nre-sess")
+	setDesiredState(t, "nre-sess", agentv1alpha1.DesiredStatePaused)
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, "nre-sess").Status.Phase == agentv1alpha1.SessionPhasePaused
+	})
+	// One update: resumable=false AND desiredState=Running (generation bump).
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		cur := getSession(t, "nre-sess")
+		cur.Spec.Execution = &agentv1alpha1.SessionExecution{Resumable: new(false)}
+		cur.Spec.DesiredState = agentv1alpha1.DesiredStateRunning
+		return k8sClient.Update(ctx, cur)
+	}))
+	eventually(t, 30*time.Second, func() bool {
+		cur := getSession(t, "nre-sess")
+		return cur.Status.ObservedGeneration == cur.Generation
+	})
+	time.Sleep(2 * time.Second)
+	require.Equal(t, agentv1alpha1.SessionPhasePaused, getSession(t, "nre-sess").Status.Phase,
+		"resumable=false must disable the explicit-resume wake")
+
+	// Wake-on-task still resumes a non-resumable session.
+	_, _ = newModeRuntime(t)
+	cleanupTask(t, "nre-task", "default")
+	task := newTask("nre-task", "nre-agent")
+	task.Spec.SessionRef = &corev1.LocalObjectReference{Name: "nre-sess"}
+	task.Spec.Execution = &agentv1alpha1.TaskExecution{Mode: "append-to-session"}
+	require.NoError(t, k8sClient.Create(ctx, task))
+	eventually(t, 30*time.Second, func() bool { return taskPhase(t, "nre-task") == agentv1alpha1.TaskPhaseSucceeded })
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, "nre-sess").Status.Phase == agentv1alpha1.SessionPhaseRunning
+	})
+}
+
+// execution.resumable=false holds Paused until task activity with NO idle
+// deadline anywhere: neither fresh pre-pause activity (leg 1) nor the
+// Running fall-through with nil activity (leg 2) may resume the session.
+func TestEventSessionNotResumableNoIdle(t *testing.T) {
+	skipWithoutEnvtest(t)
+	createEnvWithTemplate(t, "nrf-env", "nrf-tmpl")
+	createReadyAgent(t, "nrf-agent")
+	cleanupAgent(t, "nrf-agent", "default")
+	cleanupSession(t, "nrf-sess", "default")
+	s := &agentv1alpha1.AgentSession{
+		Name: "nrf-sess", Namespace: "default",
+		Spec: agentv1alpha1.AgentSessionSpec{
+			AgentRef:       corev1.LocalObjectReference{Name: "nrf-agent"},
+			EnvironmentRef: &corev1.LocalObjectReference{Name: "nrf-env"},
+			Execution:      &agentv1alpha1.SessionExecution{Resumable: new(false)},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, s))
+	driveSandboxReady(t, "nrf-sess-sbx", "default", "10.1.10.4")
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, "nrf-sess").Status.Phase == agentv1alpha1.SessionPhaseRunning
+	})
+	_, _ = newModeRuntime(t)
+	// Fresh pre-pause activity (as touchSession leaves it): without the
+	// clear-on-pause it would count as freshActivity and resume the session.
+	pokeStatus(t, getSession(t, "nrf-sess"), func(cur *agentv1alpha1.AgentSession) {
+		now := metav1.Now()
+		cur.Status.LastActiveTime = &now
+	})
+	setDesiredState(t, "nrf-sess", agentv1alpha1.DesiredStatePaused)
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, "nrf-sess").Status.Phase == agentv1alpha1.SessionPhasePaused
+	})
+	setDesiredState(t, "nrf-sess", agentv1alpha1.DesiredStateRunning)
+	eventually(t, 30*time.Second, func() bool {
+		cur := getSession(t, "nrf-sess")
+		return cur.Status.ObservedGeneration == cur.Generation
+	})
+	time.Sleep(2 * time.Second)
+	require.Equal(t, agentv1alpha1.SessionPhasePaused, getSession(t, "nrf-sess").Status.Phase,
+		"resumable=false must hold Paused despite fresh pre-pause activity")
+	// Wake-on-task still resumes a held non-resumable session.
+	cleanupTask(t, "nrf-task", "default")
+	task := newTask("nrf-task", "nrf-agent")
+	task.Spec.SessionRef = &corev1.LocalObjectReference{Name: "nrf-sess"}
+	task.Spec.Execution = &agentv1alpha1.TaskExecution{Mode: "append-to-session"}
+	require.NoError(t, k8sClient.Create(ctx, task))
+	eventually(t, 30*time.Second, func() bool { return taskPhase(t, "nrf-task") == agentv1alpha1.TaskPhaseSucceeded })
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, "nrf-sess").Status.Phase == agentv1alpha1.SessionPhaseRunning
+	})
+
+	// Leg 2: nil activity — explicit pause before any task touched the
+	// session; the Running fall-through must not resume it either.
+	cleanupSession(t, "nrn-sess", "default")
+	s2 := &agentv1alpha1.AgentSession{
+		Name: "nrn-sess", Namespace: "default",
+		Spec: agentv1alpha1.AgentSessionSpec{
+			AgentRef:       corev1.LocalObjectReference{Name: "nrf-agent"},
+			EnvironmentRef: &corev1.LocalObjectReference{Name: "nrf-env"},
+			Execution:      &agentv1alpha1.SessionExecution{Resumable: new(false)},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, s2))
+	driveSandboxReady(t, "nrn-sess-sbx", "default", "10.1.10.5")
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, "nrn-sess").Status.Phase == agentv1alpha1.SessionPhaseRunning
+	})
+	require.Nil(t, getSession(t, "nrn-sess").Status.LastActiveTime)
+	setDesiredState(t, "nrn-sess", agentv1alpha1.DesiredStatePaused)
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, "nrn-sess").Status.Phase == agentv1alpha1.SessionPhasePaused
+	})
+	setDesiredState(t, "nrn-sess", agentv1alpha1.DesiredStateRunning)
+	eventually(t, 30*time.Second, func() bool {
+		cur := getSession(t, "nrn-sess")
+		return cur.Status.ObservedGeneration == cur.Generation
+	})
+	time.Sleep(2 * time.Second)
+	require.Equal(t, agentv1alpha1.SessionPhasePaused, getSession(t, "nrn-sess").Status.Phase,
+		"resumable=false must hold Paused with nil activity (no Running fall-through)")
+	cleanupTask(t, "nrn-task", "default")
+	task2 := newTask("nrn-task", "nrf-agent")
+	task2.Spec.SessionRef = &corev1.LocalObjectReference{Name: "nrn-sess"}
+	task2.Spec.Execution = &agentv1alpha1.TaskExecution{Mode: "append-to-session"}
+	require.NoError(t, k8sClient.Create(ctx, task2))
+	eventually(t, 30*time.Second, func() bool { return taskPhase(t, "nrn-task") == agentv1alpha1.TaskPhaseSucceeded })
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, "nrn-sess").Status.Phase == agentv1alpha1.SessionPhaseRunning
+	})
+}
+
+// execution.resumable=false flip-together: paused while resumable (default)
+// with fresh task activity and NO idle deadline, then ONE update sets
+// Resumable=false AND desiredState=Running — the retained activity must not
+// wake the session; only a new task may.
+func TestEventSessionNotResumableFlipTogether(t *testing.T) {
+	skipWithoutEnvtest(t)
+	createEnvWithTemplate(t, "nft-env", "nft-tmpl")
+	createReadyAgent(t, "nft-agent")
+	cleanupAgent(t, "nft-agent", "default")
+	cleanupSession(t, "nft-sess", "default")
+	s := &agentv1alpha1.AgentSession{
+		Name: "nft-sess", Namespace: "default",
+		Spec: agentv1alpha1.AgentSessionSpec{
+			AgentRef:       corev1.LocalObjectReference{Name: "nft-agent"},
+			EnvironmentRef: &corev1.LocalObjectReference{Name: "nft-env"},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, s))
+	driveSandboxReady(t, "nft-sess-sbx", "default", "10.1.10.7")
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, "nft-sess").Status.Phase == agentv1alpha1.SessionPhaseRunning
+	})
+	_, _ = newModeRuntime(t)
+	// Fresh activity from a real task touch (touchSession on success).
+	cleanupTask(t, "nft-warm", "default")
+	warm := newTask("nft-warm", "nft-agent")
+	warm.Spec.SessionRef = &corev1.LocalObjectReference{Name: "nft-sess"}
+	warm.Spec.Execution = &agentv1alpha1.TaskExecution{Mode: "append-to-session"}
+	require.NoError(t, k8sClient.Create(ctx, warm))
+	eventually(t, 30*time.Second, func() bool { return taskPhase(t, "nft-warm") == agentv1alpha1.TaskPhaseSucceeded })
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, "nft-sess").Status.LastActiveTime != nil
+	})
+	// Pause while still resumable: the scoped clear-on-pause skips, so the
+	// fresh activity is retained across the pause.
+	setDesiredState(t, "nft-sess", agentv1alpha1.DesiredStatePaused)
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, "nft-sess").Status.Phase == agentv1alpha1.SessionPhasePaused
+	})
+	require.NotNil(t, getSession(t, "nft-sess").Status.LastActiveTime,
+		"pause while resumable must keep activity (clear is scoped to non-resumable)")
+	// ONE update: Resumable=false AND desiredState=Running (generation bump).
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		cur := getSession(t, "nft-sess")
+		cur.Spec.Execution = &agentv1alpha1.SessionExecution{Resumable: new(false)}
+		cur.Spec.DesiredState = agentv1alpha1.DesiredStateRunning
+		return k8sClient.Update(ctx, cur)
+	}))
+	eventually(t, 30*time.Second, func() bool {
+		cur := getSession(t, "nft-sess")
+		return cur.Status.ObservedGeneration == cur.Generation
+	})
+	time.Sleep(2 * time.Second)
+	require.Equal(t, agentv1alpha1.SessionPhasePaused, getSession(t, "nft-sess").Status.Phase,
+		"flip-together resumable=false must hold Paused despite fresh task activity")
+	// Wake-on-task still resumes a held non-resumable session.
+	cleanupTask(t, "nft-wake", "default")
+	wake := newTask("nft-wake", "nft-agent")
+	wake.Spec.SessionRef = &corev1.LocalObjectReference{Name: "nft-sess"}
+	wake.Spec.Execution = &agentv1alpha1.TaskExecution{Mode: "append-to-session"}
+	require.NoError(t, k8sClient.Create(ctx, wake))
+	eventually(t, 30*time.Second, func() bool { return taskPhase(t, "nft-wake") == agentv1alpha1.TaskPhaseSucceeded })
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, "nft-sess").Status.Phase == agentv1alpha1.SessionPhaseRunning
+	})
+}
+
 // complete: desiredState=Completed drives the terminal Completed phase with
 // a session.completed event; a later desiredState=Running must not reopen it.
 func TestEventSessionDesiredStateCompleted(t *testing.T) {

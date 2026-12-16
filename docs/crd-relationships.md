@@ -173,16 +173,18 @@ machine driven by `desiredState`.
 
 - Key spec fields: `agentRef` (required), `idleTimeoutSeconds`,
   `environmentRef`, `runtimeRef`, `desiredState`
-  (Running/Paused/Cancelled), `input.initialMessage` (enqueued as
-  `user.message` at first Running). Reserved: `execution`
-  sub-fields (presence alone opts into event-mode), `retention`, `callback`.
+  (Running/Paused/Cancelled/Completed — Completed is terminal,
+  client/harness-driven), `input.initialMessage` (enqueued as
+  `user.message` at first Running), `execution.autoStart`/`interruptible`/
+  `resumable` gates. Reserved: `execution.mode`/`streamProtocol` (presence
+  of `execution` alone opts into event-mode), `retention`, `callback`.
 - References out: `agentRef` → ManagedAgent; `environmentRef` →
   AgentEnvironment; `runtimeRef` → AgentRuntime.
 - Referenced by: `AgentTask.spec.sessionRef`.
 - Controller: `pkg/task` (`AgentSessionReconciler`).
 - Status: `phase` (legacy Active/Idle; event-mode Pending/Starting/Running/
-  Paused/Resuming, recoverable Failed, terminal Cancelled/Expired; Completed
-  reserved), `boundPod`/`contextPath`/`lastActiveTime`, event pointers
+  Paused/Resuming, recoverable Failed, terminal Cancelled/Completed/
+  Expired), `boundPod`/`contextPath`/`lastActiveTime`, event pointers
   (`sessionID`/`eventSequence`/`lastEventID`), `sandbox`
   (name/phase/endpoint), token `usage`, `expiryTime` snapshot; conditions
   include `EventStoreReady`, `AgentNotReady`, `EnvironmentNotReady`,

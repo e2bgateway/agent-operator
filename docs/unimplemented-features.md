@@ -37,12 +37,12 @@ boundary.
   agent state, `status.lastCheckpointID` is never set, and
   `harness.recovery` (restart-from-checkpoint) is inert.
 - **Session retention/callback behavior**: `input.initialMessage` is now
-  enqueued as `user.message` at first Running (key `initial:<UID>`);
-  `retention.eventRetentionSeconds`/`artifactRetentionSeconds` and
-  `callback` (terminal-event POST) are reserved; `execution` sub-fields
-  (mode sync vs asynchronous, streamProtocol, interruptible, resumable,
-  autoStart) do not change behavior — only the presence of `execution` opts
-  a session into event-mode.
+  enqueued as `user.message` at first Running (key `initial:<UID>`), and
+  `execution.autoStart`/`interruptible`/`resumable` are honored (table
+  below); `retention.eventRetentionSeconds`/`artifactRetentionSeconds` and
+  `callback` (terminal-event POST) are reserved; `execution.mode` (sync vs
+  asynchronous) and `streamProtocol` remain inert (PR2) — the presence of
+  `execution` opts a session into event-mode.
 
 ### Phase 4 — security enforcement
 
@@ -98,12 +98,12 @@ additive.
 | Conditions `HarnessReady` / `EnvironmentReady` / `ToolsReady` / `PolicyAccepted` | constants declared, never set |
 | `ManagedAgent.spec.model.provider` / `.parameters` | recorded + snapshotted; runtime config carries only the model name |
 | `ManagedAgent.spec.storage.retainOnDelete` | inert: the session PVC always carries a controller ownerReference and is garbage-collected with the agent |
-| `AgentSession.spec.execution` sub-fields | presence opts into event-mode; mode/streamProtocol/interruptible/resumable/autoStart do not change behavior |
+| `AgentSession.spec.execution.mode` / `.streamProtocol` | inert (PR2): presence of `execution` opts into event-mode, but mode (sync/asynchronous) and streamProtocol do not change behavior. The other sub-fields are honored: autoStart=false publishes Paused (session.paused) until first task activity; interruptible=false fails interrupt tasks terminally ("session is not interruptible"); resumable=false holds Paused until task activity in all configurations (explicit-resume wake disabled; pause or spec-change clears pre-pause activity) — wake-on-task still resumes |
 | `AgentSession.spec.retention`, `.callback` | reserved (Phase 3) |
 | `AgentSession.status.lastCheckpointID` | never set (no checkpoint producer) |
 | `AgentSession` phase `Pausing` | counted by quota aggregation but the state machine pauses directly (no intermediate publish) |
 | `AgentTask.spec.priority` | recorded, not used for ordering (Phase 5) |
-| `AgentTask.spec.execution.interrupt` | implemented with limits: appends `session.interrupted` + sets desiredState=Paused; there is no harness mid-run cancellation to perform (Phase 3); interrupting a Paused session is a no-op success; legacy sessions are refused |
+| `AgentTask.spec.execution.interrupt` | implemented with limits: appends `session.interrupted` + sets desiredState=Paused; there is no harness mid-run cancellation to perform (Phase 3); interrupting a Paused session is a no-op success; legacy sessions are refused; `execution.interruptible=false` sessions fail the interrupt task terminally |
 | `AgentTool.spec.version` | recorded/snapshotted only |
 | `AgentTool.spec.capability` (scopes/network/credentials) | recorded, not enforced (Phase 4) |
 | `AgentTool.spec.execution` | defaults validate; toolserver does not consume it (Phase 4) |

@@ -153,9 +153,8 @@ func (r *AgentTaskReconciler) reconcileSessionMode(ctx context.Context, t *agent
 }
 
 // interruptSession appends session.interrupted and pauses the session.
-// Gate: the session must be Running or Paused — interrupting an already
-// paused session is a no-op success (the pause is re-asserted). Any other
-// phase (Starting/terminal/legacy) requeues SessionNotRunning.
+// Gate: Running or Paused (already-paused → no-op success); other phases
+// requeue SessionNotRunning. interruptible=false fails the task terminally.
 func (r *AgentTaskReconciler) interruptSession(ctx context.Context, t *agentv1alpha1.AgentTask, sess *agentv1alpha1.AgentSession) (ctrl.Result, error) {
 	if sess == nil {
 		return r.conditionRequeue(ctx, t, agentv1alpha1.ConditionSessionNotFound, "session not found", missingRequeue)
@@ -165,6 +164,12 @@ func (r *AgentTaskReconciler) interruptSession(ctx context.Context, t *agentv1al
 		// interrupt — this is not a phase-based refusal.
 		return r.conditionRequeue(ctx, t, agentv1alpha1.ConditionSessionNotRunning,
 			"session is not event-mode", notReadyRequeue)
+	}
+	if !executionInterruptible(sess) {
+		// Terminal refusal (reuse-mismatch pattern): no event, no pause.
+		t.Status.Attempts++
+		meta.RemoveStatusCondition(&t.Status.Conditions, agentv1alpha1.ConditionSessionNotRunning)
+		return r.finishOrRetry(ctx, t, nil, agentv1alpha1.TaskPhaseFailed, agentv1alpha1.ConditionTaskFailed, "session is not interruptible")
 	}
 	if sess.Status.SessionID == "" ||
 		(sess.Status.Phase != agentv1alpha1.SessionPhaseRunning && sess.Status.Phase != agentv1alpha1.SessionPhasePaused) {

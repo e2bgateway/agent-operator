@@ -208,11 +208,14 @@ func TestEventMode(t *testing.T) {
 		imEvs, err := f.GetEvents(ctx, base, imSid, 0, 100)
 		require.NoError(t, err)
 		var found *events.Event
+		count := 0
 		for i := range imEvs {
 			if imEvs[i].Type == events.TypeUserMessage {
+				count++
 				found = &imEvs[i]
 			}
 		}
+		require.Equal(t, 1, count, "exactly one user.message expected")
 		require.NotNil(t, found, "initialMessage must be enqueued as user.message")
 		require.JSONEq(t, `{"message":"hello from initialMessage"}`, string(found.Payload))
 		require.Equal(t, "initial:"+string(imSess.UID), found.IdempotencyKey)
