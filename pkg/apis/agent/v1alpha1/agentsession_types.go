@@ -199,7 +199,8 @@ type AgentSessionStatus struct {
 	// lastEventID points at the most recent event in the event store.
 	// +optional
 	LastEventID string `json:"lastEventID,omitempty"`
-	// lastCheckpointID points at the most recent harness checkpoint.
+	// lastCheckpointID points at the most recent session lifecycle checkpoint
+	// (Paused/terminal transitions); harness checkpoints arrive with PR2.
 	// +optional
 	LastCheckpointID string `json:"lastCheckpointID,omitempty"`
 	// sandbox reports the session-owned sandbox state.

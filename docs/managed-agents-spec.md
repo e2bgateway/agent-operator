@@ -75,11 +75,14 @@ this session, §3), sandbox status, event pointers, token usage aggregation,
 expiryTime snapshot, EventStoreReady condition, cleanup finalizer,
 input.initialMessage (enqueued as user.message at first Running),
 execution.autoStart/interruptible/resumable gates (§4), callback
-(terminal-event POST, §4), lifecycle checkpoints (status.lastCheckpointID, §4).
+(terminal-event POST, §4), lifecycle checkpoints (status.lastCheckpointID, §4),
+retention.eventRetentionSeconds (per-pass DeleteOlderThan sweep,
+architecture §11).
 
 Reserved: execution.mode (sync/asynchronous) and streamProtocol (PR2),
-retention, phase Pausing (counted by quota, never published). Harness
-conversation-state checkpoints (checkpointEveryTurns) remain PR2.
+retention.artifactRetentionSeconds (no artifact enumeration), phase Pausing
+(counted by quota, never published). Harness conversation-state checkpoints
+(checkpointEveryTurns) remain PR2.
 
 Legacy contract (unchanged): sessions without environmentRef/execution keep
 Active/Idle + ContextPath/BoundPod/LastActiveTime PVC continuity.
@@ -301,14 +304,18 @@ Source: `pkg/events` (model `event.go`, contract `store.go`, adapters
   produced on runtimeRef task success when the runtime still resolves
   (§3, best-effort post-success); assistant.thinking/tool/harness
   production is Phase 3.
-- **Contract**: seven methods — Append, AppendIfAbsent, Read, Get,
-  CreateCheckpoint, GetCheckpoint, Subscribe. Sequences monotonic per session
-  from 1; a non-empty idempotencyKey makes Append idempotent too (hit →
-  existing EventID); caller-set EventID reuse → ErrDuplicateEventID; Read
-  defaults 100 / caps 1000; Get → ErrEventNotFound; checkpoints latest-wins,
-  absent → (nil,nil); Subscribe buffered 64, replay-then-live, skip-on-full
-  (backfill via Read/afterSequence), closed on ctx.Done. One shared contract
-  suite exercises every adapter.
+- **Contract**: eight methods — Append, AppendIfAbsent, Read, Get,
+  CreateCheckpoint, GetCheckpoint, Subscribe, DeleteOlderThan. Sequences
+  monotonic per session from 1; a non-empty idempotencyKey makes Append
+  idempotent too (hit → existing EventID); caller-set EventID reuse →
+  ErrDuplicateEventID; Read defaults 100 / caps 1000; Get → ErrEventNotFound;
+  checkpoints latest-wins, absent → (nil,nil); Subscribe buffered 64,
+  replay-then-live, skip-on-full (backfill via Read/afterSequence), closed on
+  ctx.Done. DeleteOlderThan(cutoff) deletes events with Timestamp strictly
+  older than cutoff (visibility-agnostic) and returns the count; sequences
+  are never reused or renumbered, checkpoints and live subscribers are
+  untouched, and a repeat call returns 0. One shared contract suite
+  exercises every adapter.
 - **Backends**: memory (in-process, O(1) indexed, dev/e2e, volatile) and
   postgres (lib/pq; advisory-locked sequence assignment, ON CONFLICT
   idempotency, unique event_id index, 40001 retry ≤3; LISTEN/NOTIFY wake +
@@ -347,6 +354,7 @@ Served by `cmd/event-api` (flags: --bind-address :8082, --store-backend,
 ```
 POST /v1/sessions/{session}/events            → 201 {eventId, sequence}
 GET  /v1/sessions/{session}/events            ?afterSequence=&limit=&visibility= → {events}
+DELETE /v1/sessions/{session}/events          ?before=RFC3339 (required) → 200 {deleted}
 GET  /v1/sessions/{session}/events/{eventId}  → Event | 404 (unfiltered)
 GET  /v1/sessions/{session}/stream            ?afterSequence=&visibility= → SSE
 POST /v1/sessions/{session}/checkpoint        → 201 stored checkpoint
@@ -361,7 +369,8 @@ GET  /healthz
 - Append body: {type, payload?, idempotencyKey?, producer?, correlationId?,
   visibility?, eventId?}; server assigns sequence/timestamp; idempotent retry
   returns the original event; eventId reuse → 409; bodies capped 8 MiB (413);
-  negative query values → 400; types extensible (non-empty, no whitespace).
+  negative query values → 400; missing/invalid `before` on DELETE → 400;
+  types extensible (non-empty, no whitespace).
 - Reads/streams filter by `?visibility=user|internal|all` (default `user`;
   unknown → 400) at the API boundary — the store contract stays unfiltered.
   List pages filter after Read (may be shorter than limit; the additive

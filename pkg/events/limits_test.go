@@ -948,6 +948,29 @@ func TestLimitingStoreDeleteOlderThan(t *testing.T) {
 		require.NoError(t, err, "the other session's object must survive")
 	})
 
+	t.Run("same-session large-size lookalike never deletes a live object", func(t *testing.T) {
+		objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
+		s := NewLimitingStore(NewMemoryStore(), objects, 64)
+		ctx := context.Background()
+
+		liveID, err := s.Append(ctx, "s1", Event{Type: TypeToolCallResult, Payload: largePayload(), Timestamp: base.Add(2 * time.Second)})
+		require.NoError(t, err)
+		// Crafted INLINE lookalike: same-session key AND a size above the
+		// inline limit, so size/prefix guards alone would admit it. Only
+		// own-key equality rejects it: the ref is not THIS event's key.
+		lookalike := json.RawMessage(`{"$ref":"s1/` + liveID + `","size":99999}`)
+		require.LessOrEqual(t, len(lookalike), 64, "lookalike must stay inline")
+		_, err = s.Append(ctx, "s1", Event{Type: TypeUserMessage, Payload: lookalike, Timestamp: base})
+		require.NoError(t, err)
+
+		deleted, err := s.DeleteOlderThan(ctx, "s1", cutoff)
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), deleted)
+		assert.Empty(t, objects.deletes, "a lookalike pointing at another event's key is not an offload stub")
+		_, err = objects.Get(ctx, "s1/"+liveID)
+		require.NoError(t, err, "the surviving event's object must not be deleted")
+	})
+
 	t.Run("refs collected across Read pages", func(t *testing.T) {
 		objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
 		s := NewLimitingStore(NewMemoryStore(), objects, 16)

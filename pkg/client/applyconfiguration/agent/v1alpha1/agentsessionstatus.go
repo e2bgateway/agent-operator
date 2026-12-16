@@ -44,7 +44,8 @@ type AgentSessionStatusApplyConfiguration struct {
 	EventSequence *int64 `json:"eventSequence,omitempty"`
 	// lastEventID points at the most recent event in the event store.
 	LastEventID *string `json:"lastEventID,omitempty"`
-	// lastCheckpointID points at the most recent harness checkpoint.
+	// lastCheckpointID points at the most recent session lifecycle checkpoint
+	// (Paused/terminal transitions); harness checkpoints arrive with PR2.
 	LastCheckpointID *string `json:"lastCheckpointID,omitempty"`
 	// sandbox reports the session-owned sandbox state.
 	Sandbox *SessionSandboxStatusApplyConfiguration `json:"sandbox,omitempty"`

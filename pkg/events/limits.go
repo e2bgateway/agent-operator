@@ -20,7 +20,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"strings"
 	"time"
 )
 
@@ -130,13 +129,13 @@ func (s *LimitingStore) DeleteOlderThan(ctx context.Context, sessionID string, c
 			if !ev.Timestamp.Before(cutoff) {
 				continue
 			}
-			// Only genuine offload stubs qualify: offload fires strictly above
-			// the inline limit under this session's key prefix. An inline
-			// payload merely containing $ref/size ($ref is a JSON-Schema
-			// keyword) must never hand a live object's key to Delete.
+			// Only genuine offload stubs qualify: a stub's ref equals its own
+			// event's offload key (the ID is generated before offload). An
+			// inline $ref/size lookalike ($ref is a JSON-Schema keyword) must
+			// never hand a live object's key to Delete.
 			var ref payloadRef
 			if err := json.Unmarshal(ev.Payload, &ref); err == nil &&
-				ref.Size > s.maxPayloadBytes && strings.HasPrefix(ref.Ref, keyPrefix) {
+				ref.Ref == keyPrefix+url.PathEscape(ev.EventID) {
 				refs = append(refs, ref.Ref)
 			}
 		}

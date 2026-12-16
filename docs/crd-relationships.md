@@ -176,8 +176,10 @@ machine driven by `desiredState`.
   (Running/Paused/Cancelled/Completed — Completed is terminal,
   client/harness-driven), `input.initialMessage` (enqueued as
   `user.message` at first Running), `execution.autoStart`/`interruptible`/
-  `resumable` gates. Reserved: `execution.mode`/`streamProtocol` (presence
-  of `execution` alone opts into event-mode), `retention`, `callback`.
+  `resumable` gates, `retention.eventRetentionSeconds` (per-pass event
+  sweep), `callback` (terminal-event POST). Reserved:
+  `execution.mode`/`streamProtocol` (presence of `execution` alone opts
+  into event-mode), `retention.artifactRetentionSeconds`.
 - References out: `agentRef` → ManagedAgent; `environmentRef` →
   AgentEnvironment; `runtimeRef` → AgentRuntime.
 - Referenced by: `AgentTask.spec.sessionRef`.
@@ -185,11 +187,12 @@ machine driven by `desiredState`.
 - Status: `phase` (legacy Active/Idle; event-mode Pending/Starting/Running/
   Paused/Resuming, recoverable Failed, terminal Cancelled/Completed/
   Expired), `boundPod`/`contextPath`/`lastActiveTime`, event pointers
-  (`sessionID`/`eventSequence`/`lastEventID`), `sandbox`
-  (name/phase/endpoint), token `usage`, `expiryTime` snapshot; conditions
-  include `EventStoreReady`, `AgentNotReady`, `EnvironmentNotReady`,
-  `SandboxFailed`, `QuotaExceeded`. A cleanup finalizer applies the
-  environment's `cleanupPolicy` (delete/retain) to the session sandbox.
+  (`sessionID`/`eventSequence`/`lastEventID`), `lastCheckpointID`
+  (lifecycle checkpoint), `sandbox` (name/phase/endpoint), token `usage`,
+  `expiryTime` snapshot; conditions include `EventStoreReady`,
+  `AgentNotReady`, `EnvironmentNotReady`, `SandboxFailed`, `QuotaExceeded`,
+  `CallbackFailed`. A cleanup finalizer applies the environment's
+  `cleanupPolicy` (delete/retain) to the session sandbox.
 
 ### AgentTask
 
@@ -255,8 +258,9 @@ expiry snapshot, cleanup policy) and by task sandbox provisioning.
 - Controller: `pkg/environment` (`AgentEnvironmentReconciler`).
 - Status: `phase` (Ready/Degraded), `sandboxTemplateReady`,
   `networkPolicyReady`; conditions `SandboxCRDNotInstalled`,
-  `TemplateNotFound`, `NetworkReady`, `Ready`. No watches on templates or
-  referenced NetworkPolicies — a 30s requeue revalidates the gates.
+  `TemplateNotFound`, `NetworkReady`, `Ready`. Templates are not watched
+  (a 30s requeue revalidates the gates); referenced NetworkPolicies are
+  watched for event-driven recovery.
 
 ### AgentRevision
 

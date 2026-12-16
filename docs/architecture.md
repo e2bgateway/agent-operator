@@ -371,9 +371,10 @@ Two gates before Ready (`controller.go`):
 
 Any failed gate sets phase Degraded (Ready=False kept coherent) with a 30s
 requeue; recovery clears the conditions and flips Ready=True. The Ready path
-also requeues every 30s: templates and referenced NetworkPolicies are not
-watched, so periodic revalidation keeps Ready from going stale after they are
-deleted. `network.allowedDomains` is recorded but not enforced (egress
+also requeues every 30s: templates are not watched, so periodic revalidation
+keeps Ready from going stale after they are deleted; referenced
+NetworkPolicies are watched, so policyRef changes reconcile immediately.
+`network.allowedDomains` is recorded but not enforced (egress
 gateway, later phase); `filesystem.workspace`, `credentials`, `resources`
 and the sandbox `provisioner/perSession/reuseWithinSession` knobs are
 recorded only.
@@ -813,9 +814,9 @@ orphans; caller-set IDs are pre-checked so a rejected duplicate never
 overwrites the stored object. Checkpoints are latest-wins: superseded
 offloaded objects are left to store-level cleanup. `DeleteOlderThan` collects
 the `$ref` keys of doomed events via paged Read before delegating the delete
-(stubs validated against the offload invariant: size above the inline limit
-and this session's key prefix, so an inline `$ref`-lookalike payload can
-never delete a live object), then removes the objects best-effort — artifacts
+(stubs validated against the offload invariant: the ref must equal the
+event's own offload key, so an inline `$ref`-lookalike payload can never
+delete a live object), then removes the objects best-effort — artifacts
 are deleted WITH their events; a failed object Delete leaves an orphan,
 never a failed retention pass (same stance as orphan cleanup). Checkpoint
 objects are not enumerated by retention (`artifactRetentionSeconds` remains
@@ -958,10 +959,12 @@ persisted snapshot remains the fallback after env deletion.
 `initial:<UID>`, payload `{"message": ...}`) BEFORE the first Running
 publish, on both the sandbox and no-sandbox paths. A store failure returns
 an error for controller backoff retry without demoting the phase (it is
-not a lifecycle event); AppendIfAbsent dedupes resume re-attempts. With
-`execution.autoStart=false` the post-sandbox publish is Paused (emitting
-`session.paused`) until first task activity; the pause is a real pause, not
-a suppressed start.
+not a lifecycle event); AppendIfAbsent dedupes resume re-attempts. The
+once-per-session guarantee holds within the retention window: after the
+sweep deletes the `initial:<UID>` event its idempotency key is freed, so a
+later pause/resume re-enqueues the message. With `execution.autoStart=false`
+the post-sandbox publish is Paused (emitting `session.paused`) until first
+task activity; the pause is a real pause, not a suppressed start.
 
 `spec.callback` posts terminal lifecycle events (`session_callback.go`):
 after the status write of a true terminal transition (Cancelled/Completed/

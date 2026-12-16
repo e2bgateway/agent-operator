@@ -23,6 +23,7 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 )
@@ -84,10 +85,16 @@ func TestPolicyDeletesStaleNetworkPolicy(t *testing.T) {
 		return k8sClient.Get(ctx, npNN, &np) == nil
 	})
 	// Narrow the selector so the agent no longer matches; its NP must go away.
-	var cur agentv1alpha1.AgentPolicy
-	require.NoError(t, k8sClient.Get(ctx, types.NamespacedName{Name: "stale-pol", Namespace: "default"}, &cur))
-	cur.Spec.Selector = metav1.LabelSelector{MatchLabels: map[string]string{"tier": "none"}}
-	require.NoError(t, k8sClient.Update(ctx, &cur))
+	// Conflict-retried with a re-Get: the policy reconciler writes status
+	// concurrently.
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var cur agentv1alpha1.AgentPolicy
+		if err := k8sClient.Get(ctx, types.NamespacedName{Name: "stale-pol", Namespace: "default"}, &cur); err != nil {
+			return err
+		}
+		cur.Spec.Selector = metav1.LabelSelector{MatchLabels: map[string]string{"tier": "none"}}
+		return k8sClient.Update(ctx, &cur)
+	}))
 	eventually(t, 15*time.Second, func() bool {
 		var np networkingv1.NetworkPolicy
 		return k8sClient.Get(ctx, npNN, &np) != nil
