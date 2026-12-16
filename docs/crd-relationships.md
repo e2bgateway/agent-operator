@@ -173,7 +173,8 @@ machine driven by `desiredState`.
 
 - Key spec fields: `agentRef` (required), `idleTimeoutSeconds`,
   `environmentRef`, `runtimeRef`, `desiredState`
-  (Running/Paused/Cancelled). Reserved: `input.initialMessage`, `execution`
+  (Running/Paused/Cancelled), `input.initialMessage` (enqueued as
+  `user.message` at first Running). Reserved: `execution`
   sub-fields (presence alone opts into event-mode), `retention`, `callback`.
 - References out: `agentRef` → ManagedAgent; `environmentRef` →
   AgentEnvironment; `runtimeRef` → AgentRuntime.

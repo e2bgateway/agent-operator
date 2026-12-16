@@ -72,12 +72,12 @@ Implemented: dual-track lifecycle (§4 below), desiredState
 Running/Paused/Cancelled/Completed, environmentRef, execution (presence opts into
 event-mode), runtimeRef (overrides the agent's runtime for tasks bound to
 this session, §3), sandbox status, event pointers, token usage aggregation,
-expiryTime snapshot, EventStoreReady condition, cleanup finalizer.
+expiryTime snapshot, EventStoreReady condition, cleanup finalizer,
+input.initialMessage (enqueued as user.message at first Running).
 
-Reserved: input.initialMessage (recorded, not enqueued),
-execution sub-fields (mode sync/asynchronous, streamProtocol, interruptible,
-resumable, autoStart), retention, callback, status.lastCheckpointID, phase
-Pausing (counted by quota, never published).
+Reserved: execution sub-fields (mode sync/asynchronous, streamProtocol,
+interruptible, resumable, autoStart), retention, callback,
+status.lastCheckpointID, phase Pausing (counted by quota, never published).
 
 Legacy contract (unchanged): sessions without environmentRef/execution keep
 Active/Idle + ContextPath/BoundPod/LastActiveTime PVC continuity.
@@ -243,7 +243,9 @@ Binding rules (each pinned by envtest):
   recoverable Failed (30s retry), with a terminal exemption for
   Cancelled/Completed/Expired (published best-effort, retried after store
   recovery).
-  Status pointers only advance.
+  Status pointers only advance. `input.initialMessage` is enqueued as
+  `user.message` (key `initial:<UID>`) before the first Running publish;
+  store failure retries via controller backoff without demoting the phase.
 - **Watches**: ManagedAgent/AgentEnvironment changes map to referencing
   event-mode sessions, so reference loss is observed immediately;
   AgentRuntime changes re-reconcile sessions whose runtimeRef names the
@@ -284,8 +286,8 @@ Source: `pkg/events` (model `event.go`, contract `store.go`, adapters
   caller-set; TIMESTAMPTZ microsecond precision). Factory: `NewStore(backend,
   dsn)`, unknown backend rejected, postgres requires a DSN.
 - **Idempotency keys in use**: session lifecycle `<UID>:<phase>:<seq>`;
-  append-to-session `task:<UID>`; interrupt `interrupt:<UID>`. Retried
-  reconciles dedupe in the store.
+  append-to-session `task:<UID>`; initialMessage `initial:<UID>`; interrupt
+  `interrupt:<UID>`. Retried reconciles dedupe in the store.
 - **Redaction + offload** (LimitingStore, wraps either backend): sensitive
   keys (api_key/token/secret/password/authorization, case-insensitive),
   Bearer tokens and `sk-` style keys → `[REDACTED]` before storage; payloads
@@ -346,7 +348,7 @@ Source: `pkg/task/session_mode.go`, `controller.go`; CEL on AgentTaskSpec.
 | --- | --- | --- |
 | `legacy` (default) | runtime dispatch: gates → sandbox → submit → poll → callback/finalizer; POST /tasks without runtimeRef, protocol adapter with it (§3) | — |
 | `append-to-session` | append `user.message` (payload = opaque input, correlationId = task name) to the session stream; Succeeded once durably stored; output {eventId, sequence, sessionRef} | requires sessionRef |
-| `create-session` | provision `<task>-sess` (no ownerRef; task label + agentRef validated on reuse; >63-char names truncated + fnv hash; env from task > agent default; initialMessage from input.message), then append as above; output adds sessionName | must NOT set sessionRef |
+| `create-session` | provision `<task>-sess` (no ownerRef; task label + agentRef validated on reuse; >63-char names truncated + fnv hash; env from task > agent default; initialMessage from input.message), then append as above; the session controller also enqueues initialMessage at first Running (`initial:<UID>`) — both user.message events exist, consumers dedupe semantically (harness, Phase 3); output adds sessionName | must NOT set sessionRef |
 | `interrupt: true` | append `session.interrupted` + set desiredState=Paused (conflict-retried); output {interrupted: true}; Running/Paused gate (Paused → no-op success); legacy session refused ("session is not event-mode") | requires sessionRef and non-legacy mode |
 
 Session-mode activation requires a configured event store AND a non-legacy

@@ -15,13 +15,16 @@
 package task
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 	"github.com/e2bgateway/agent-operator/pkg/events"
@@ -395,4 +398,91 @@ func TestEventSessionUsageAggregation(t *testing.T) {
 	})
 	// Session stays Running: usage touches must not disturb the lifecycle.
 	require.Equal(t, agentv1alpha1.SessionPhaseRunning, getSession(t, "evu-sess").Status.Phase)
+}
+
+// input.initialMessage is enqueued once as user.message (key initial:<UID>)
+// at session start; pause/resume must not duplicate it.
+func TestEventSessionInitialMessageEnqueued(t *testing.T) {
+	skipWithoutEnvtest(t)
+	createEnvWithTemplate(t, "im-env", "im-tmpl")
+	createSessionAgent(t, "im")
+	cleanupAgent(t, "im-agent", "default")
+	cleanupSession(t, "im-sess", "default")
+	s := &agentv1alpha1.AgentSession{
+		Name: "im-sess", Namespace: "default",
+		Spec: agentv1alpha1.AgentSessionSpec{
+			AgentRef:       corev1.LocalObjectReference{Name: "im-agent"},
+			EnvironmentRef: &corev1.LocalObjectReference{Name: "im-env"},
+			Input:          &agentv1alpha1.SessionInput{InitialMessage: "hello harness"},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, s))
+	driveSandboxReady(t, "im-sess-sbx", "default", "10.1.9.2")
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, "im-sess").Status.Phase == agentv1alpha1.SessionPhaseRunning
+	})
+	live := getSession(t, "im-sess")
+	evs, err := suiteEvents.Read(ctx, sessionStreamKey(live), 0, 1000)
+	require.NoError(t, err)
+	var found *events.Event
+	for i := range evs {
+		if evs[i].Type == events.TypeUserMessage {
+			found = &evs[i]
+		}
+	}
+	require.NotNil(t, found, "initialMessage must be enqueued as user.message")
+	require.JSONEq(t, `{"message":"hello harness"}`, string(found.Payload))
+	require.Equal(t, "initial:"+string(live.UID), found.IdempotencyKey)
+	// Pause/resume must not duplicate it.
+	live = getSession(t, "im-sess")
+	live.Spec.DesiredState = agentv1alpha1.DesiredStatePaused
+	require.NoError(t, k8sClient.Update(ctx, live))
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, "im-sess").Status.Phase == agentv1alpha1.SessionPhasePaused
+	})
+	live = getSession(t, "im-sess")
+	live.Spec.DesiredState = agentv1alpha1.DesiredStateRunning
+	require.NoError(t, k8sClient.Update(ctx, live))
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, "im-sess").Status.Phase == agentv1alpha1.SessionPhaseRunning
+	})
+	require.Equal(t, 1, countType(eventTypes(t, getSession(t, "im-sess")), events.TypeUserMessage))
+}
+
+// Control: a session without spec.input produces zero user.message events.
+func TestEventSessionNoInputNoUserMessage(t *testing.T) {
+	skipWithoutEnvtest(t)
+	newEventSessionFixture(t, "imn", "10.1.9.3")
+	require.Equal(t, 0, countType(eventTypes(t, getSession(t, "imn-sess")), events.TypeUserMessage))
+}
+
+// No-sandbox Running path, first pass: the enqueue must land under the
+// composed stream key even though publish has not assigned status.sessionID
+// yet (the helper bootstraps it exactly as publish does).
+func TestInitialMessageNoSandboxFirstPass(t *testing.T) {
+	s := hardeningSession("imns-sess", "")
+	s.Status.SessionID = ""
+	s.Spec.Input = &agentv1alpha1.SessionInput{InitialMessage: "hello"}
+	env := hardeningReadyEnv("imns-sess-env")
+	env.Spec.Sandbox = nil // no-sandbox Running path
+	sch := hardeningScheme(t)
+	c := fake.NewClientBuilder().WithScheme(sch).
+		WithObjects(s, hardeningAgent("imns-sess-agent"), env).
+		WithStatusSubresource(s).Build()
+	store := events.NewMemoryStore()
+	r := &AgentSessionReconciler{Client: c, Scheme: sch, Events: store}
+	require.NoError(t, reconcileSession(t, r, s.Name))
+	var live agentv1alpha1.AgentSession
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: s.Name, Namespace: "default"}, &live))
+	require.Equal(t, agentv1alpha1.SessionPhaseRunning, live.Status.Phase)
+	evs, err := store.Read(context.Background(), sessionStreamKey(&live), 0, 100)
+	require.NoError(t, err)
+	var found *events.Event
+	for i := range evs {
+		if evs[i].Type == events.TypeUserMessage {
+			found = &evs[i]
+		}
+	}
+	require.NotNil(t, found, "initialMessage must land under the composed stream key")
+	require.Equal(t, "initial:"+string(live.UID), found.IdempotencyKey)
 }

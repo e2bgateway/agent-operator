@@ -667,8 +667,8 @@ node — Pod restart loses events; use postgres for anything durable.
 | Layer | Tooling | Scope |
 | --- | --- | --- |
 | Unit | go test | pure builders, dispatch logic, tool handlers, goruntime/metrics, session cleanup finalizer (delete/retain/CRD-absent/transient-error); runtime adapters + JobRegistry + protocol mocks, SDK (separate module), query-cli; events: shared store contract suite (memory always; postgres gated on EVENTS_POSTGRES_DSN), append-if-absent/replay, redaction, size limits + offload, HTTPStore (against a real httptest handler), event-api handler, eventapi singleton renderer |
-| Integration | envtest (setup-envtest; Makefile default 1.33.x, CI 1.37.x) | reconcilers against a real API server; sandbox status driven by hand; suites: pkg/agent, pkg/tool, pkg/task, pkg/governance, pkg/apiscompat (CRD schema: session, task/tool, agentruntime, environment, validation hardening), pkg/environment (gates, degraded → recovery, NP ownership/TOCTOU), pkg/eventapi (singleton rendering, ingress NP, image pinning), pkg/agentruntime (Ready condition, watches); session event-mode lifecycle (Starting → Running, pause/resume, cancel-over-quota, admission retention, expiry snapshot, reference loss) + task dispatch gating / session sandbox reuse / environmentRef template source; session lifecycle events + status pointers + EventStoreReady failure/recovery; task session modes (append-to-session/create-session/interrupt); runtimeRef dispatch (pod + external modes, annotation survival, assistant.message) |
-| e2e | kind + helm install + real images | 14 tests: task, session, pod-loss recovery, builtin tools, file tools, rollback, quota, sandboxed task, MCP adapter, event-mode (environment + session → Running on the real agent-sandbox controller; sandbox Pod environment label matched by the `<env>-egress` NetworkPolicy podSelector; event-api append/list/SSE via in-process port-forward; append-to-session task; pause/resume with lifecycle events in the store), native runtime dispatch (pod-mode legacy-http runtimeRef; external a2a/agentscope/custom runtimes on plain mock-runtime Deployments, assistant.message in the event store; custom fail injection → Failed) |
+| Integration | envtest (setup-envtest; Makefile default 1.33.x, CI 1.37.x) | reconcilers against a real API server; sandbox status driven by hand; suites: pkg/agent, pkg/tool, pkg/task, pkg/governance, pkg/apiscompat (CRD schema: session, task/tool, agentruntime, environment, validation hardening), pkg/environment (gates, degraded → recovery, NP ownership/TOCTOU), pkg/eventapi (singleton rendering, ingress NP, image pinning), pkg/agentruntime (Ready condition, watches); session event-mode lifecycle (Starting → Running, pause/resume, cancel-over-quota, admission retention, expiry snapshot, reference loss) + task dispatch gating / session sandbox reuse / environmentRef template source; session lifecycle events + initialMessage enqueue + status pointers + EventStoreReady failure/recovery; task session modes (append-to-session/create-session/interrupt); runtimeRef dispatch (pod + external modes, annotation survival, assistant.message) |
+| e2e | kind + helm install + real images | 14 tests: task, session, pod-loss recovery, builtin tools, file tools, rollback, quota, sandboxed task, MCP adapter, event-mode (environment + session → Running on the real agent-sandbox controller; sandbox Pod environment label matched by the `<env>-egress` NetworkPolicy podSelector; event-api append/list/SSE via in-process port-forward; append-to-session task; pause/resume with lifecycle events in the store; initialMessage enqueued as user.message; desiredState=Completed → session.completed), native runtime dispatch (pod-mode legacy-http runtimeRef; external a2a/agentscope/custom runtimes on plain mock-runtime Deployments, assistant.message in the event store; custom fail injection → Failed) |
 
 The event-mode kind scenarios cover what envtest cannot: real sandbox Pod
 labels built by the upstream controller from the operator-merged podTemplate,
@@ -896,6 +896,12 @@ is refreshed from a live env before the Expired check (an extended
 maxLifetime is honored); the persisted snapshot remains the fallback after
 env deletion.
 
+`input.initialMessage` is enqueued once as `user.message` (idempotency key
+`initial:<UID>`, payload `{"message": ...}`) BEFORE the first Running
+publish, on both the sandbox and no-sandbox paths. A store failure returns
+an error for controller backoff retry without demoting the phase (it is
+not a lifecycle event); AppendIfAbsent dedupes resume re-attempts.
+
 ### Task session modes
 
 - `append-to-session` appends a `user.message` (idempotency key `task:<UID>`,
@@ -908,7 +914,10 @@ env deletion.
   comes from the task, falling back to the agent default; `execution: {}`
   opts it into event-mode even before an environment resolves;
   `input.initialMessage` is extracted from the input JSON's `message` field
-  (whole input verbatim otherwise).
+  (whole input verbatim otherwise). The session controller also enqueues
+  `input.initialMessage` as `user.message` (key `initial:<UID>`) at first
+  Running, so both the `task:<UID>` and `initial:<UID>` messages exist;
+  consumers dedupe semantically (harness, Phase 3).
 - `interrupt` appends `session.interrupted` (key `interrupt:<UID>`) and sets
   desiredState=Paused (conflict-retried). Gate: Running or Paused
   (interrupting an already-paused session is a no-op success); a legacy

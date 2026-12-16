@@ -43,6 +43,8 @@ import (
 //	c. Event API: POST user.message → GET events; SSE delivers a live event
 //	d. append-to-session AgentTask → Succeeded with the event in the store
 //	e. desiredState=Paused → Paused; Running → Running (resume)
+//	f. input.initialMessage enqueued as user.message at session start
+//	g. desiredState=Completed → terminal Completed with session.completed
 func TestEventMode(t *testing.T) {
 	ctx := context.Background()
 	const (
@@ -189,6 +191,42 @@ func TestEventMode(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, hasEventType(evs, events.TypeSessionPaused), "session.paused missing from store")
 		require.True(t, hasEventType(evs, events.TypeSessionResumed), "session.resumed missing from store")
+	})
+
+	t.Run("InitialMessageEnqueued", func(t *testing.T) {
+		// (f) A session created with input.initialMessage carries exactly one
+		// user.message (key initial:<UID>) once Running. A dedicated session:
+		// the shared one was created without input and is already Running.
+		const imSessName = "e2e-im-session"
+		require.NoError(t, f.CreateEventSession(ctx, imSessName, agentName, envName, func(s *agentv1alpha1.AgentSession) {
+			s.Spec.Input = &agentv1alpha1.SessionInput{InitialMessage: "hello from initialMessage"}
+		}))
+		imSess, err := f.WaitForSessionPhase(ctx, imSessName, agentv1alpha1.SessionPhaseRunning, 5*time.Minute)
+		require.NoError(t, err)
+		imSid, err := f.SessionStreamKey(ctx, imSess.Namespace, imSess.Name)
+		require.NoError(t, err)
+		imEvs, err := f.GetEvents(ctx, base, imSid, 0, 100)
+		require.NoError(t, err)
+		var found *events.Event
+		for i := range imEvs {
+			if imEvs[i].Type == events.TypeUserMessage {
+				found = &imEvs[i]
+			}
+		}
+		require.NotNil(t, found, "initialMessage must be enqueued as user.message")
+		require.JSONEq(t, `{"message":"hello from initialMessage"}`, string(found.Payload))
+		require.Equal(t, "initial:"+string(imSess.UID), found.IdempotencyKey)
+	})
+
+	t.Run("CompleteSession", func(t *testing.T) {
+		// (g) desiredState=Completed drives the terminal Completed phase and
+		// a session.completed event. Last: the shared session stays terminal.
+		require.NoError(t, f.SetSessionDesiredState(ctx, sessName, agentv1alpha1.DesiredStateCompleted))
+		_, err := f.WaitForSessionPhase(ctx, sessName, agentv1alpha1.SessionPhaseCompleted, 2*time.Minute)
+		require.NoError(t, err)
+		evs, err := f.GetEvents(ctx, base, sid, 0, 200)
+		require.NoError(t, err)
+		require.True(t, hasEventType(evs, events.TypeSessionCompleted), "session.completed missing from store")
 	})
 }
 

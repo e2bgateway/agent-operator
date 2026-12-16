@@ -36,8 +36,8 @@ boundary.
   hardened (redaction + offload), but no component creates checkpoints from
   agent state, `status.lastCheckpointID` is never set, and
   `harness.recovery` (restart-from-checkpoint) is inert.
-- **Session input/retention/callback behavior**: `input.initialMessage` is
-  recorded (create-session fills it) but never enqueued as an event;
+- **Session retention/callback behavior**: `input.initialMessage` is now
+  enqueued as `user.message` at first Running (key `initial:<UID>`);
   `retention.eventRetentionSeconds`/`artifactRetentionSeconds` and
   `callback` (terminal-event POST) are reserved; `execution` sub-fields
   (mode sync vs asynchronous, streamProtocol, interruptible, resumable,
@@ -98,7 +98,6 @@ additive.
 | Conditions `HarnessReady` / `EnvironmentReady` / `ToolsReady` / `PolicyAccepted` | constants declared, never set |
 | `ManagedAgent.spec.model.provider` / `.parameters` | recorded + snapshotted; runtime config carries only the model name |
 | `ManagedAgent.spec.storage.retainOnDelete` | inert: the session PVC always carries a controller ownerReference and is garbage-collected with the agent |
-| `AgentSession.spec.input.initialMessage` | recorded (create-session fills it from the task input) but never enqueued into the event stream |
 | `AgentSession.spec.execution` sub-fields | presence opts into event-mode; mode/streamProtocol/interruptible/resumable/autoStart do not change behavior |
 | `AgentSession.spec.retention`, `.callback` | reserved (Phase 3) |
 | `AgentSession.status.lastCheckpointID` | never set (no checkpoint producer) |

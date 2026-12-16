@@ -225,9 +225,21 @@ func TestTaskCreateSession(t *testing.T) {
 	require.NotEmpty(t, out["eventId"])
 	require.Positive(t, out["sequence"])
 
+	// Both user.message events exist: the task's full input (task:<taskUID>)
+	// and the session controller's initialMessage enqueue (initial:<sessUID>);
+	// consumers dedupe semantically (harness, Phase 3).
 	msgs := userMessages(t, sess)
-	require.Len(t, msgs, 1)
-	require.JSONEq(t, `{"message":"hello world","extra":1}`, string(msgs[0].Payload))
+	require.Len(t, msgs, 2)
+	byKey := map[string]events.Event{}
+	for _, m := range msgs {
+		byKey[m.IdempotencyKey] = m
+	}
+	taskMsg, ok := byKey["task:"+string(live.UID)]
+	require.True(t, ok, "task:<UID> user.message missing")
+	require.JSONEq(t, `{"message":"hello world","extra":1}`, string(taskMsg.Payload))
+	initialMsg, ok := byKey["initial:"+string(sess.UID)]
+	require.True(t, ok, "initial:<UID> user.message missing")
+	require.JSONEq(t, `{"message":"hello world"}`, string(initialMsg.Payload))
 	_, submitted := f.submitted("tmc-task")
 	require.False(t, submitted)
 

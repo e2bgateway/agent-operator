@@ -301,6 +301,11 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 		if idleExpired(s, &a, &env) {
 			return publish(agentv1alpha1.SessionPhasePaused, 0)
 		}
+		// Store failure → controller backoff retry; the phase is not demoted
+		// (initialMessage is not a lifecycle event).
+		if err := r.enqueueInitialMessage(ctx, s); err != nil {
+			return ctrl.Result{}, err
+		}
 		return publish(agentv1alpha1.SessionPhaseRunning, idleRequeue(s, &a, &env))
 	}
 	// Resume: persist Resuming before sandbox verification so
@@ -345,6 +350,11 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 	// Idle auto-pause (session spec > agent sessionDefaults > env lifecycle).
 	if idleExpired(s, &a, &env) {
 		return publish(agentv1alpha1.SessionPhasePaused, 0)
+	}
+	// Store failure → controller backoff retry; the phase is not demoted
+	// (initialMessage is not a lifecycle event).
+	if err := r.enqueueInitialMessage(ctx, s); err != nil {
+		return ctrl.Result{}, err
 	}
 	return publish(agentv1alpha1.SessionPhaseRunning, idleRequeue(s, &a, &env))
 }
@@ -499,28 +509,56 @@ func (r *AgentSessionReconciler) appendLifecycleEvent(ctx context.Context, s *ag
 	if err != nil {
 		return err
 	}
-	eventID, err := r.Events.AppendIfAbsent(ctx, sessionStreamKey(s), key, events.Event{
+	return r.appendSessionEvent(ctx, s, key, events.Event{
 		Type:     eventType,
 		Producer: "agent-operator",
 		Payload:  payload,
 	})
+}
+
+// appendSessionEvent appends ev under key and advances the status pointers
+// to the stored event. Pointers only advance: a stale Get (e.g. read lag
+// returning an older event) must never regress EventSequence/LastEventID.
+func (r *AgentSessionReconciler) appendSessionEvent(ctx context.Context, s *agentv1alpha1.AgentSession, key string, ev events.Event) error {
+	eventID, err := r.Events.AppendIfAbsent(ctx, sessionStreamKey(s), key, ev)
 	if err != nil {
 		return err
 	}
 	// Append only returns the EventID; fetch the stored event for its
 	// authoritative sequence (store contract).
-	ev, err := r.Events.Get(ctx, sessionStreamKey(s), eventID)
+	stored, err := r.Events.Get(ctx, sessionStreamKey(s), eventID)
 	if err != nil {
 		return err
 	}
-	// Pointers only advance: a stale Get (e.g. read lag returning an
-	// older event) must never regress EventSequence/LastEventID. From empty
-	// pointers the first fetched event always assigns.
-	if ev.Sequence > s.Status.EventSequence || (s.Status.EventSequence == 0 && s.Status.LastEventID == "") {
-		s.Status.EventSequence = ev.Sequence
-		s.Status.LastEventID = ev.EventID
+	// From empty pointers the first fetched event always assigns.
+	if stored.Sequence > s.Status.EventSequence || (s.Status.EventSequence == 0 && s.Status.LastEventID == "") {
+		s.Status.EventSequence = stored.Sequence
+		s.Status.LastEventID = stored.EventID
 	}
 	return nil
+}
+
+// enqueueInitialMessage stores spec.input.initialMessage once per session as
+// user.message (idempotency key initial:<UID>); resume re-attempts dedupe.
+func (r *AgentSessionReconciler) enqueueInitialMessage(ctx context.Context, s *agentv1alpha1.AgentSession) error {
+	if r.Events == nil || s.Spec.Input == nil || s.Spec.Input.InitialMessage == "" ||
+		s.Status.Phase == agentv1alpha1.SessionPhaseRunning {
+		return nil
+	}
+	// SessionID keys the stream; bootstrap it exactly as publish does so a
+	// first-pass no-sandbox Running publish enqueues under the right key.
+	if s.Status.SessionID == "" {
+		s.Status.SessionID = "sess_" + string(s.UID)
+	}
+	payload, err := json.Marshal(map[string]string{"message": s.Spec.Input.InitialMessage})
+	if err != nil {
+		return err
+	}
+	return r.appendSessionEvent(ctx, s, "initial:"+string(s.UID), events.Event{
+		Type:     events.TypeUserMessage,
+		Producer: "agent-operator",
+		Payload:  payload,
+	})
 }
 
 // mergeRequeue combines two requeue delays: the smallest positive wins
