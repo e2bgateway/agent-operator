@@ -466,9 +466,10 @@ func ensureSessionID(s *agentv1alpha1.AgentSession) {
 // event lost forever. The idempotency keys are unchanged from the failed pass
 // (pointers only advance on success), so a retry dedupes any append that
 // actually landed. On success the condition flips to True, the pointers
-// advance (monotonic guard), and the session stops requeueing; on failure the
-// condition stays False and the 30s cadence continues. Events==nil or a
-// True/absent condition keeps the plain terminal short-circuit.
+// advance (monotonic guard), the checkpoint anchor is refreshed, and the
+// session stops requeueing; on failure the condition stays False and the 30s
+// cadence continues. Events==nil or a True/absent condition keeps the plain
+// terminal short-circuit.
 func (r *AgentSessionReconciler) retryTerminalAppend(ctx context.Context, s *agentv1alpha1.AgentSession) (ctrl.Result, error) {
 	if r.Events == nil {
 		return ctrl.Result{}, nil
@@ -501,6 +502,12 @@ func (r *AgentSessionReconciler) retryTerminalAppend(ctx context.Context, s *age
 	})
 	if err := r.Client.Status().Update(ctx, s); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	// The failed pass may have checkpointed at the pre-terminal sequence;
+	// refresh the anchor latest-wins now that the pointers advanced.
+	// Best-effort: failure keeps the condition/requeue stance unchanged.
+	if err := r.ensureSessionCheckpoint(ctx, s); err != nil {
+		log.FromContext(ctx).Error(err, "terminal checkpoint refresh failed", "session", s.Name)
 	}
 	return ctrl.Result{}, nil
 }

@@ -159,6 +159,49 @@ func TestSessionCheckpointSkipsDemotedFailed(t *testing.T) {
 	require.Nil(t, cp, "a demoted Failed pass must not store a checkpoint")
 }
 
+// Unit: a terminal append that failed on the way in still checkpointed at the
+// pre-terminal sequence; once the store heals, retryTerminalAppend must
+// refresh the checkpoint anchor (latest-wins) to the terminal event —
+// retrySessionCheckpoint alone never fires because lastCheckpointID is set.
+func TestTerminalAppendRetryRefreshesCheckpoint(t *testing.T) {
+	s := hardeningSession("cktar-sess", agentv1alpha1.SessionPhaseRunning)
+	s.Spec.DesiredState = agentv1alpha1.DesiredStateCancelled
+	s.Status.EventSequence = 3
+	s.Status.LastEventID = "ev3"
+	mem := events.NewMemoryStore()
+	for _, ty := range []string{events.TypeSessionCreated, events.TypeSandboxProvisioning, events.TypeSessionStarted} {
+		_, err := mem.Append(context.Background(), sessionStreamKey(s), events.Event{Type: ty, Producer: "agent-operator"})
+		require.NoError(t, err)
+	}
+	store := &g4Store{EventStore: mem, failAll: true}
+	c := g4SessionClient(t, s, hardeningAgent("cktar-sess-agent"), hardeningReadyEnv("cktar-sess-env"))
+	r := &AgentSessionReconciler{Client: c, Scheme: hardeningScheme(t), Events: store}
+	// Failed pass: terminal exemption publishes Cancelled; the checkpoint
+	// anchors the pre-terminal sequence.
+	require.NoError(t, reconcileSession(t, r, s.Name))
+	live := g4GetSession(t, c, s.Name)
+	require.Equal(t, agentv1alpha1.SessionPhaseCancelled, live.Status.Phase)
+	cp, err := mem.GetCheckpoint(context.Background(), sessionStreamKey(live))
+	require.NoError(t, err)
+	require.NotNil(t, cp)
+	require.Equal(t, int64(3), cp.Sequence)
+
+	// Store heals: the append retry advances the pointers and must refresh
+	// the checkpoint to the terminal sequence and event ID.
+	store.failAll = false
+	require.NoError(t, reconcileSession(t, r, s.Name))
+	live = g4GetSession(t, c, s.Name)
+	require.Greater(t, live.Status.EventSequence, int64(3))
+	cp, err = mem.GetCheckpoint(context.Background(), sessionStreamKey(live))
+	require.NoError(t, err)
+	require.NotNil(t, cp)
+	require.Equal(t, "ckpt_"+string(live.UID)+"_Cancelled", cp.CheckpointID)
+	require.Equal(t, live.Status.EventSequence, cp.Sequence, "the retry must refresh the checkpoint anchor")
+	var state map[string]string
+	require.NoError(t, json.Unmarshal(cp.State, &state))
+	require.Equal(t, live.Status.LastEventID, state["lastEventId"], "the refreshed state must carry the terminal event ID")
+}
+
 // Acceptance: pausing a Running session produces a Paused checkpoint anchoring
 // the event sequence; a subsequent terminal (Completed) replaces it latest-wins
 // and updates status.lastCheckpointID.
