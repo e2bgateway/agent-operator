@@ -682,7 +682,7 @@ node — Pod restart loses events; use postgres for anything durable.
 | Layer | Tooling | Scope |
 | --- | --- | --- |
 | Unit | go test | pure builders, dispatch logic, tool handlers, goruntime/metrics, session cleanup finalizer (delete/retain/CRD-absent/transient-error); runtime adapters + JobRegistry + protocol mocks, SDK (separate module), query-cli; events: shared store contract suite (memory always; postgres gated on EVENTS_POSTGRES_DSN), append-if-absent/replay, redaction, size limits + offload, HTTPStore (against a real httptest handler), event-api handler, eventapi singleton renderer |
-| Integration | envtest (setup-envtest; Makefile default 1.33.x, CI 1.37.x) | reconcilers against a real API server; sandbox status driven by hand; suites: pkg/agent, pkg/tool, pkg/task, pkg/governance, pkg/apiscompat (CRD schema: session, task/tool, agentruntime, environment, validation hardening), pkg/environment (gates, degraded → recovery, NP ownership/TOCTOU), pkg/eventapi (singleton rendering, ingress NP, image pinning), pkg/agentruntime (Ready condition, watches); session event-mode lifecycle (Starting → Running, pause/resume, cancel-over-quota, admission retention, expiry snapshot, reference loss) + task dispatch gating / session sandbox reuse / environmentRef template source; session lifecycle events + initialMessage enqueue + status pointers + EventStoreReady failure/recovery; task session modes (append-to-session/create-session/interrupt); runtimeRef dispatch (pod + external modes, annotation survival, assistant.message) |
+| Integration | envtest (setup-envtest; Makefile default 1.33.x, CI 1.37.x) | reconcilers against a real API server; sandbox status driven by hand; suites: pkg/agent, pkg/tool, pkg/task, pkg/governance, pkg/apiscompat (CRD schema: session, task/tool, agentruntime, environment, validation hardening), pkg/environment (gates, degraded → recovery, NP ownership/TOCTOU), pkg/eventapi (singleton rendering, ingress NP, image pinning), pkg/agentruntime (Ready condition, watches); session event-mode lifecycle (Starting → Running, pause/resume, cancel-over-quota, admission retention, expiry snapshot, reference loss) + task dispatch gating / session sandbox reuse / environmentRef template source; session lifecycle events + initialMessage enqueue + status pointers + EventStoreReady failure/recovery + retention sweep (running/terminal); task session modes (append-to-session/create-session/interrupt); runtimeRef dispatch (pod + external modes, annotation survival, assistant.message) |
 | e2e | kind + helm install + real images | 14 tests: task, session, pod-loss recovery, builtin tools, file tools, rollback, quota, sandboxed task, MCP adapter, event-mode (environment + session → Running on the real agent-sandbox controller; sandbox Pod environment label matched by the `<env>-egress` NetworkPolicy podSelector; event-api append/list/SSE via in-process port-forward; append-to-session task; pause/resume with lifecycle events in the store; initialMessage enqueued as user.message; desiredState=Completed → session.completed), native runtime dispatch (pod-mode legacy-http runtimeRef; external a2a/agentscope/custom runtimes on plain mock-runtime Deployments, assistant.message in the event store; custom fail injection → Failed) |
 
 The event-mode kind scenarios cover what envtest cannot: real sandbox Pod
@@ -876,15 +876,16 @@ No producer emits `internal` events yet (harness, PR2), so the default
 changes no observable behavior today; this is a read filter, not access
 control — authentication remains Phase 4.
 
-Retention boundaries (`DeleteOlderThan`, consumed by the session controller
-in a follow-up): deletion creates sequence gaps — status pointers
-(`eventSequence`/`lastEventID`) stay monotonic and are never rewritten by
-retention; `Read`/replay older than the cutoff returns nothing, while
-afterSequence cursors keep working across gaps. Deletion is
-visibility-agnostic and idempotent; checkpoints and live Subscribe channels
-are unaffected. Offloaded payload objects are deleted with their events
-(best-effort, LimitingStore); `retention.artifactRetentionSeconds` remains a
-reserved independent window — no artifact enumeration exists yet.
+Retention boundaries (`DeleteOlderThan`, consumed by the session
+controller's per-pass sweep — see Session lifecycle events): deletion
+creates sequence gaps — status pointers (`eventSequence`/`lastEventID`) stay
+monotonic and are never rewritten by retention; `Read`/replay older than the
+cutoff returns nothing, while afterSequence cursors keep working across
+gaps. Deletion is visibility-agnostic and idempotent; checkpoints and live
+Subscribe channels are unaffected. Offloaded payload objects are deleted
+with their events (best-effort, LimitingStore);
+`retention.artifactRetentionSeconds` remains a reserved independent window —
+no artifact enumeration exists yet.
 
 No authentication until Phase 4 (capability tokens); the rendered
 `agent-event-api-ingress` NetworkPolicy is the boundary until then — only
@@ -985,6 +986,19 @@ the 30s cadence — in the terminal short-circuit and on Paused steady-state
 re-publishes — independently of the callback retry (both requeues merge).
 Failure is best-effort and never demotes the phase; Events==nil/legacy skips
 it. Harness conversation-state checkpoints (`checkpointEveryTurns`) remain PR2.
+
+Retention (`sweepRetention` in `session_lifecycle.go`): with
+`spec.retention.eventRetentionSeconds` set, every event-mode pass — including
+the terminal short-circuit, so terminal sessions keep their window — deletes
+events strictly older than now−retention via `DeleteOlderThan` and requeues at
+clamp(retention/4, 10s, 5min), merged smallest-positive-wins with the pass's
+other requeues. The sweep is idempotent and runs on every pass (no last-sweep
+state); the production LimitingStore delete pages the whole stream to
+collect offload refs (O(total)) — the cadence clamp bounds requeue-driven
+passes, while watch-driven passes sweep at watch frequency. Failure logs
+and retries at 30s, never demoting the phase or rewriting the status
+pointers. Events==nil, no window, unassigned sessionID and legacy sessions
+skip it; `artifactRetentionSeconds` stays reserved (no artifact enumeration).
 
 ### Task session modes
 

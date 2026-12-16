@@ -483,8 +483,8 @@ Detailed scope, reserved-field inventory and declared limitations:
 
 - **Phase 3** — platform-harness (inline `spec.harness`), Anthropic model
   adapter, assistant/tool event production, checkpoint-driven wake/recovery,
-  session retention behavior (initialMessage, execution gates and terminal
-  callback already landed).
+  session retention behavior (initialMessage, execution gates, terminal
+  callback and the eventRetentionSeconds sweep already landed).
 - **Phase 4** — capability tokens + Event API authentication, credential
   projection enforcement, MCP tunnel, tool audit/approval state machine,
   domain egress enforcement, sandboxes quota.

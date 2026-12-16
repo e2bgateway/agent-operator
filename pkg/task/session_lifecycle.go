@@ -29,6 +29,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 	"github.com/e2bgateway/agent-operator/pkg/environment"
@@ -52,6 +53,13 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 	}
 	switch s.Status.Phase {
 	case agentv1alpha1.SessionPhaseCancelled, agentv1alpha1.SessionPhaseCompleted, agentv1alpha1.SessionPhaseExpired:
+		// Terminal sessions keep their retention window: the sweep runs on
+		// every pass, even while the retries below are pending. Its requeue
+		// merges into every exit (smallest positive wins).
+		sweepAfter, sweepErr := r.sweepRetention(ctx, s)
+		if sweepErr != nil {
+			log.FromContext(ctx).Error(sweepErr, "retention sweep failed", "session", s.Name)
+		}
 		// Terminal — but a lifecycle append that failed on the way in gets
 		// retried here once the store recovers (the publish's 30s requeue
 		// lands in this short-circuit; without the retry it would be dead
@@ -60,21 +68,21 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 		if err != nil || res.RequeueAfter > 0 {
 			// The callback/checkpoint retries below wait for the append to
 			// land: same store dependency, so they would fail too.
-			return res, err
+			return ctrl.Result{RequeueAfter: mergeRequeue(res.RequeueAfter, sweepAfter)}, err
 		}
 		// A failed terminal callback is retried here on the 30s cadence
 		// while CallbackFailed=True (retryTerminalAppend stays append-only).
 		cbRes, cbErr := r.retrySessionCallback(ctx, s)
 		if cbErr != nil {
-			return cbRes, cbErr
+			return ctrl.Result{RequeueAfter: mergeRequeue(cbRes.RequeueAfter, sweepAfter)}, cbErr
 		}
 		// A checkpoint lost on the way in retries independently of the
-		// callback: merge both requeues so neither starves the other.
+		// callback: merge all requeues so none starves the others.
 		ckptRes, ckptErr := r.retrySessionCheckpoint(ctx, s)
 		if ckptErr != nil {
-			return ckptRes, ckptErr
+			return ctrl.Result{RequeueAfter: mergeRequeue(ckptRes.RequeueAfter, sweepAfter)}, ckptErr
 		}
-		return ctrl.Result{RequeueAfter: mergeRequeue(cbRes.RequeueAfter, ckptRes.RequeueAfter)}, nil
+		return ctrl.Result{RequeueAfter: mergeRequeue(mergeRequeue(cbRes.RequeueAfter, ckptRes.RequeueAfter), sweepAfter)}, nil
 	}
 
 	setCond := func(condType, reason, msg string) {
@@ -92,6 +100,14 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 	// pendingRequeue carries an intermediate publish's requeue (the Resuming
 	// wake) into the pass's final result — smallest positive wins.
 	var pendingRequeue time.Duration
+	// Retention sweep on every event-mode pass (terminal passes sweep in the
+	// short-circuit above). Failure is best-effort: log + 30s retry, never a
+	// phase demotion. The requeue rides pendingRequeue into the final publish.
+	sweepAfter, sweepErr := r.sweepRetention(ctx, s)
+	if sweepErr != nil {
+		log.FromContext(ctx).Error(sweepErr, "retention sweep failed", "session", s.Name)
+	}
+	pendingRequeue = mergeRequeue(pendingRequeue, sweepAfter)
 	// publish persists a phase for this pass. Intermediate states (e.g.
 	// Resuming) may be published before the pass's final phase so they are
 	// observable even if the pass is interrupted.
@@ -487,6 +503,20 @@ func (r *AgentSessionReconciler) retryTerminalAppend(ctx context.Context, s *age
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	return ctrl.Result{}, nil
+}
+
+// sweepRetention deletes events older than spec.retention.eventRetentionSeconds
+// and returns the next sweep requeue, clamp(retention/4, 10s, 5min); 0 means no
+// sweep configured. Failure returns a 30s retry — callers log, never demote.
+func (r *AgentSessionReconciler) sweepRetention(ctx context.Context, s *agentv1alpha1.AgentSession) (time.Duration, error) {
+	if r.Events == nil || s.Spec.Retention == nil || s.Spec.Retention.EventRetentionSeconds == nil || s.Status.SessionID == "" {
+		return 0, nil
+	}
+	retention := time.Duration(*s.Spec.Retention.EventRetentionSeconds) * time.Second
+	if _, err := r.Events.DeleteOlderThan(ctx, sessionStreamKey(s), time.Now().Add(-retention)); err != nil {
+		return 30 * time.Second, err
+	}
+	return min(max(retention/4, 10*time.Second), 5*time.Minute), nil
 }
 
 // sessionAdmitted reports whether the session passed quota admission and

@@ -43,14 +43,17 @@ boundary.
   `execution.autoStart`/`interruptible`/`resumable` are honored (table
   below), and `callback` posts terminal lifecycle events (terminal-only,
   events filter, 30s retry — see §3);
-  the store-level retention contract is implemented (`DeleteOlderThan` on
-  every EventStore adapter + `DELETE /v1/sessions/{session}/events?before=`;
-  sequences never reused, offloaded objects deleted with their events), but
-  no controller reads `retention.eventRetentionSeconds` yet (sweeper is a
-  follow-up) and `artifactRetentionSeconds` stays reserved (independent
-  window, no artifact enumeration);
-  `execution.mode` (sync vs asynchronous) and `streamProtocol` remain inert
-  (PR2) — the presence of `execution` opts a session into event-mode.
+  `retention.eventRetentionSeconds` is enforced on top of the store-level
+  retention contract (`DeleteOlderThan` on every EventStore adapter +
+  `DELETE /v1/sessions/{session}/events?before=`; sequences never reused,
+  offloaded objects deleted with their events): the session controller
+  sweeps on every event-mode pass — terminal short-circuits included — at
+  clamp(retention/4, 10s, 5min); sweep failure logs + 30s retry, never
+  demotes the phase, and status pointers are never rewritten.
+  `artifactRetentionSeconds` stays reserved (independent window, no artifact
+  enumeration); `execution.mode` (sync vs asynchronous) and `streamProtocol`
+  remain inert (PR2) — the presence of `execution` opts a session into
+  event-mode.
 
 ### Phase 4 — security enforcement
 
@@ -107,7 +110,7 @@ additive.
 | `ManagedAgent.spec.model.provider` / `.parameters` | recorded + snapshotted; runtime config carries only the model name |
 | `ManagedAgent.spec.storage.retainOnDelete` | inert: the session PVC always carries a controller ownerReference and is garbage-collected with the agent |
 | `AgentSession.spec.execution.mode` / `.streamProtocol` | inert (PR2): presence of `execution` opts into event-mode, but mode (sync/asynchronous) and streamProtocol do not change behavior. The other sub-fields are honored: autoStart=false publishes Paused (session.paused) until first task activity; interruptible=false fails interrupt tasks terminally ("session is not interruptible"); resumable=false holds Paused until task activity in all configurations (explicit-resume wake disabled; pause or spec-change clears pre-pause activity) — wake-on-task still resumes |
-| `AgentSession.spec.retention` | store contract implemented (`DeleteOlderThan` + DELETE events API); no controller reads `eventRetentionSeconds` yet (sweeper follow-up); `artifactRetentionSeconds` reserved (independent window, no artifact enumeration) |
+| `AgentSession.spec.retention` | `eventRetentionSeconds` enforced: per-pass `DeleteOlderThan` sweep on event-mode sessions (cadence clamp(retention/4, 10s, 5min), terminal short-circuits included; failure logs + 30s retry, never demotes the phase, status pointers never rewritten); legacy sessions never swept; `artifactRetentionSeconds` reserved (independent window, no artifact enumeration) |
 | `AgentSession.spec.callback` | implemented with limits: terminal-only POST (Cancelled/Completed/Expired; Failed is recoverable, excluded), events filter, bearer secretRef, 30s retry while CallbackFailed=True — at-least-once, receivers dedupe by sessionId+eventType (§3) |
 | `AgentSession.status.lastCheckpointID` | set by the session controller on Paused/terminal transitions (lifecycle checkpoint, deterministic `ckpt_<UID>_<phase>`, latest-wins); harness conversation-state checkpoints remain PR2 |
 | `AgentSession` phase `Pausing` | counted by quota aggregation but the state machine pauses directly (no intermediate publish) |

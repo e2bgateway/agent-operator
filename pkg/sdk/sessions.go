@@ -61,6 +61,14 @@ func WithCallback(cb *agentv1alpha1.SessionCallback) SessionOption {
 	}
 }
 
+// WithRetention sets the session's retention windows (eventRetentionSeconds
+// is enforced by the controller's sweep; artifactRetentionSeconds reserved).
+func WithRetention(ret *agentv1alpha1.SessionRetention) SessionOption {
+	return func(s *agentv1alpha1.AgentSession) {
+		s.Spec.Retention = ret
+	}
+}
+
 // CreateSession creates an event-mode AgentSession (Execution presence opts
 // into the event lifecycle) named "<agentName>-<random>" for the given agent.
 func (c *Client) CreateSession(ctx context.Context, ns, agentName string, opts ...SessionOption) (*agentv1alpha1.AgentSession, error) {

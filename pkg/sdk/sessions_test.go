@@ -88,6 +88,21 @@ func TestWithCallback(t *testing.T) {
 	require.Equal(t, "token", got.Spec.Callback.SecretRef.Key)
 }
 
+func TestWithRetention(t *testing.T) {
+	kc := fake.NewSimpleClientset()
+	c := NewClientFromInterfaces(kc, "")
+	ret := &agentv1alpha1.SessionRetention{EventRetentionSeconds: new(int64(3600))}
+	sess, err := c.CreateSession(context.Background(), "default", "agent1", WithRetention(ret))
+	require.NoError(t, err)
+	require.Equal(t, ret, sess.Spec.Retention)
+
+	got, err := c.GetSession(context.Background(), "default", sess.Name)
+	require.NoError(t, err)
+	require.NotNil(t, got.Spec.Retention)
+	require.Equal(t, int64(3600), *got.Spec.Retention.EventRetentionSeconds)
+	require.Nil(t, got.Spec.Retention.ArtifactRetentionSeconds)
+}
+
 func TestAppendMessageCreatesTask(t *testing.T) {
 	kc := fake.NewSimpleClientset()
 	c := NewClientFromInterfaces(kc, "")
