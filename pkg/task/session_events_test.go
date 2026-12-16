@@ -256,8 +256,9 @@ func TestEventSessionEventStoreFailureRecovery(t *testing.T) {
 }
 
 // Recovery test split: the store heals but the spec is UNCHANGED
-// — the session must recover autonomously via the 30s failure requeue, with
-// no spec flip to force a reconcile. The heal+flip variant stays covered by
+// — the session must recover autonomously with no spec flip to force a
+// reconcile (a metadata-only wake triggers the retry pass; the 30s failure
+// requeue is the fallback). The heal+flip variant stays covered by
 // TestEventSessionEventStoreFailureRecovery above.
 func TestEventSessionEventStoreRecoveryWithoutSpecChange(t *testing.T) {
 	skipWithoutEnvtest(t)
@@ -274,9 +275,11 @@ func TestEventSessionEventStoreRecoveryWithoutSpecChange(t *testing.T) {
 			cond != nil && cond.Status == metav1.ConditionFalse
 	})
 
-	// Heal the store and DO NOT touch the spec: the 30s requeue must drive
-	// the recovery on its own (tolerate ~35-40s).
+	// Heal the store and DO NOT touch the spec: a metadata-only wake drives
+	// the recovery reconcile immediately (generation unchanged; the 30s
+	// failure requeue remains the fallback).
 	suiteEventStore.failAppend.Store(false)
+	wakeSession(t, "evrs-sess", "default")
 	eventually(t, 40*time.Second, func() bool {
 		live := getSession(t, "evrs-sess")
 		cond := eventStoreReadyCond(live)
@@ -309,9 +312,11 @@ func TestEventSessionTerminalAppendRetriedAfterStoreRecovery(t *testing.T) {
 			cond != nil && cond.Status == metav1.ConditionFalse
 	})
 
-	// Heal the store and DO NOT touch the spec: the 30s requeue must retry
-	// the terminal append on its own (tolerate ~35-40s).
+	// Heal the store and DO NOT touch the spec: a metadata-only wake drives
+	// the terminal-append retry immediately (generation unchanged; the 30s
+	// failure requeue remains the fallback).
 	suiteEventStore.failAppend.Store(false)
+	wakeSession(t, "tars-sess", "default")
 	eventually(t, 40*time.Second, func() bool {
 		live := getSession(t, "tars-sess")
 		cond := eventStoreReadyCond(live)
@@ -384,6 +389,8 @@ func TestEventSessionUsageAggregation(t *testing.T) {
 		require.NoError(t, k8sClient.Create(ctx, task))
 		eventually(t, 30*time.Second, func() bool { return taskPhase(t, name) == agentv1alpha1.TaskPhaseRunning })
 		f.complete(name, pkgruntime.TaskStatus{Phase: pkgruntime.TaskSucceeded, Usage: &usage})
+		// Wake the poll so the completion is observed without the 5s requeue.
+		wakeTask(t, name, "default")
 		eventually(t, 30*time.Second, func() bool { return taskPhase(t, name) == agentv1alpha1.TaskPhaseSucceeded })
 	}
 	runTask("evu-task1", pkgruntime.Usage{InputTokens: 11, OutputTokens: 7})

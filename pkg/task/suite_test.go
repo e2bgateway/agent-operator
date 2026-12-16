@@ -214,6 +214,10 @@ func eventually(t *testing.T, timeout time.Duration, cond func() bool) {
 	t.Fatal("condition not met within timeout")
 }
 
+// testWakeAnnotation is a test-only metadata poke: patching it wakes the
+// object's reconciler immediately. No production code reads this key.
+const testWakeAnnotation = "agent.managed.io/test-wake"
+
 // pokeStatus applies mutate to the live version of obj and writes its status,
 // re-Getting and retrying on conflict. Reconcilers on the shared manager write
 // status concurrently (including stale reconcilers left behind by earlier

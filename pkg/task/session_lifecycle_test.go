@@ -15,6 +15,7 @@
 package task
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -130,6 +131,28 @@ func driveSandboxReady(t *testing.T, name, ns, ip string) {
 		}
 		return k8sClient.Status().Update(ctx, sb) == nil
 	})
+	// The session controller does not watch Sandbox CRs: wake it now instead
+	// of waiting out the 5s pollInterval requeue after the Ready transition.
+	if sessName, ok := strings.CutSuffix(name, "-sbx"); ok {
+		wakeSession(t, sessName, ns)
+	}
+}
+
+// wakeSession nudges the session reconciler with a metadata-only annotation
+// patch (generation unchanged, so explicitResume/idle semantics are untouched).
+// Best-effort: on any error the periodic requeue remains the fallback.
+func wakeSession(t *testing.T, name, ns string) {
+	t.Helper()
+	var s agentv1alpha1.AgentSession
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: ns}, &s); err != nil {
+		return // no owning session (sandbox-only tests) — nothing to wake
+	}
+	patch := client.MergeFrom(s.DeepCopy())
+	if s.Annotations == nil {
+		s.Annotations = map[string]string{}
+	}
+	s.Annotations[testWakeAnnotation] = time.Now().UTC().Format(time.RFC3339Nano)
+	_ = k8sClient.Patch(ctx, &s, patch)
 }
 
 // Acceptance 2+3: the session creates its Sandbox; it must not enter Running
