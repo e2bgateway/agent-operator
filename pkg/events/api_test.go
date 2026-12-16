@@ -72,6 +72,22 @@ func appendEvent(t *testing.T, baseURL, session, namespace, text string) (string
 	return out.EventID, out.Sequence
 }
 
+// appendEventVisibility posts one user.message event with an explicit
+// visibility and returns its eventId/sequence.
+func appendEventVisibility(t *testing.T, baseURL, session, namespace, text, visibility string) (string, int64) {
+	t.Helper()
+	body := fmt.Sprintf(`{"type":"user.message","visibility":%q,"payload":{"text":%q}}`, visibility, text)
+	resp := postJSON(t, baseURL+"/v1/sessions/"+session+"/events?namespace="+namespace, body)
+	require.Equal(t, http.StatusCreated, resp.StatusCode)
+	var out struct {
+		EventID  string `json:"eventId"`
+		Sequence int64  `json:"sequence"`
+	}
+	decodeJSON(t, resp, &out)
+	require.NotEmpty(t, out.EventID)
+	return out.EventID, out.Sequence
+}
+
 // readEvents GETs the event list and returns the decoded events.
 func readEvents(t *testing.T, baseURL, session, query string) []Event {
 	t.Helper()
@@ -689,6 +705,232 @@ func TestAPIStreamHeartbeatKeepsEventsFlowing(t *testing.T) {
 	id2, _ := appendEvent(t, srv.URL, "s1", "ns1", "m2")
 	assertSSEEvent(t, nextSSE(t, frames), 1, id1)
 	assertSSEEvent(t, nextSSE(t, frames), 2, id2)
+}
+
+// TestAPIListVisibilityFilter pins the Read visibility matrix: default and
+// explicit "user" hide internal events, "internal" returns only internal,
+// "all" returns both. Filtering happens after the Read page, so a page may
+// return fewer than limit; afterSequence pagination is unaffected.
+func TestAPIListVisibilityFilter(t *testing.T) {
+	baseURL, _ := newTestAPI(t)
+	userID, seq1 := appendEvent(t, baseURL, "s1", "ns1", "m1")
+	require.Equal(t, int64(1), seq1)
+	internalID, seq2 := appendEventVisibility(t, baseURL, "s1", "ns1", "m2", VisibilityInternal)
+	require.Equal(t, int64(2), seq2)
+
+	for _, tc := range []struct {
+		Scenario string
+		Query    string
+		WantIDs  []string
+	}{
+		{Scenario: "default hides internal", Query: "namespace=ns1", WantIDs: []string{userID}},
+		{Scenario: "explicit user", Query: "namespace=ns1&visibility=user", WantIDs: []string{userID}},
+		{Scenario: "empty value defaults to user", Query: "namespace=ns1&visibility=", WantIDs: []string{userID}},
+		{Scenario: "internal only", Query: "namespace=ns1&visibility=internal", WantIDs: []string{internalID}},
+		{Scenario: "all", Query: "namespace=ns1&visibility=all", WantIDs: []string{userID, internalID}},
+		// A full Read page of 2 filters down to 1: pages may be short.
+		{Scenario: "page shorter than limit", Query: "namespace=ns1&limit=2", WantIDs: []string{userID}},
+		{Scenario: "afterSequence with all", Query: "namespace=ns1&afterSequence=1&visibility=all", WantIDs: []string{internalID}},
+		{Scenario: "afterSequence default hides internal", Query: "namespace=ns1&afterSequence=1", WantIDs: nil},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			evs := readEvents(t, baseURL, "s1", tc.Query)
+			require.Len(t, evs, len(tc.WantIDs))
+			for i, id := range tc.WantIDs {
+				assert.Equal(t, id, evs[i].EventID)
+			}
+		})
+	}
+}
+
+// TestAPIListVisibilityCursor pins the additive nextAfterSequence cursor: it
+// carries the last RAW fetched sequence so clients advance past fully-filtered
+// pages; an empty raw page omits it (end of stream), and a fully-filtered page
+// serializes "events":[] (never null).
+func TestAPIListVisibilityCursor(t *testing.T) {
+	baseURL, _ := newTestAPI(t)
+	type page struct {
+		Events            []Event `json:"events"`
+		NextAfterSequence int64   `json:"nextAfterSequence"`
+	}
+	getPage := func(t *testing.T, session, query string) (string, page) {
+		t.Helper()
+		resp, err := http.Get(baseURL + "/v1/sessions/" + session + "/events?" + query)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		data, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		require.NoError(t, err)
+		var p page
+		require.NoError(t, json.Unmarshal(data, &p), "body: %s", data)
+		return string(data), p
+	}
+
+	// s1: user seq 1-3, internal seq 4.
+	for i := 1; i <= 3; i++ {
+		_, seq := appendEvent(t, baseURL, "s1", "ns1", fmt.Sprintf("u%d", i))
+		require.Equal(t, int64(i), seq)
+	}
+	id4, seq4 := appendEventVisibility(t, baseURL, "s1", "ns1", "i4", VisibilityInternal)
+	require.Equal(t, int64(4), seq4)
+
+	t.Run("internal filter over user run advances via cursor", func(t *testing.T) {
+		raw, p := getPage(t, "s1", "namespace=ns1&visibility=internal&limit=3")
+		require.Empty(t, p.Events)
+		assert.Contains(t, raw, `"events":[]`, "fully-filtered page must serialize [] not null")
+		require.Equal(t, int64(3), p.NextAfterSequence)
+		// Resuming from the cursor reaches the internal event beyond.
+		_, p2 := getPage(t, "s1", "namespace=ns1&visibility=internal&afterSequence=3")
+		require.Len(t, p2.Events, 1)
+		assert.Equal(t, id4, p2.Events[0].EventID)
+	})
+
+	t.Run("default user filter over internal run advances via cursor", func(t *testing.T) {
+		for i := 1; i <= 3; i++ {
+			_, seq := appendEventVisibility(t, baseURL, "s2", "ns1", fmt.Sprintf("i%d", i), VisibilityInternal)
+			require.Equal(t, int64(i), seq)
+		}
+		idU, seqU := appendEvent(t, baseURL, "s2", "ns1", "u4")
+		require.Equal(t, int64(4), seqU)
+		raw, p := getPage(t, "s2", "namespace=ns1&limit=3")
+		require.Empty(t, p.Events)
+		assert.Contains(t, raw, `"events":[]`)
+		require.Equal(t, int64(3), p.NextAfterSequence)
+		_, p2 := getPage(t, "s2", "namespace=ns1&afterSequence=3")
+		require.Len(t, p2.Events, 1)
+		assert.Equal(t, idU, p2.Events[0].EventID)
+	})
+
+	t.Run("empty raw page omits the cursor", func(t *testing.T) {
+		raw, p := getPage(t, "s1", "namespace=ns1&afterSequence=4")
+		require.Empty(t, p.Events)
+		assert.NotContains(t, raw, "nextAfterSequence")
+		assert.Contains(t, raw, `"events":[]`)
+	})
+
+	t.Run("short nonempty page cursor is last raw sequence", func(t *testing.T) {
+		id1, _ := appendEvent(t, baseURL, "s3", "ns1", "u1")
+		_, seq2 := appendEventVisibility(t, baseURL, "s3", "ns1", "i2", VisibilityInternal)
+		require.Equal(t, int64(2), seq2)
+		_, p := getPage(t, "s3", "namespace=ns1&limit=2")
+		require.Len(t, p.Events, 1)
+		assert.Equal(t, id1, p.Events[0].EventID)
+		assert.Equal(t, int64(2), p.NextAfterSequence)
+		assert.GreaterOrEqual(t, p.NextAfterSequence, p.Events[len(p.Events)-1].Sequence)
+	})
+}
+
+// TestAPIVisibilityInvalidValue: unknown visibility values are a 400 with the
+// API error shape on both the list and the stream (before SSE headers).
+func TestAPIVisibilityInvalidValue(t *testing.T) {
+	baseURL, _ := newTestAPI(t)
+	for _, endpoint := range []string{"events", "stream"} {
+		t.Run(endpoint, func(t *testing.T) {
+			resp, err := http.Get(baseURL + "/v1/sessions/s1/" + endpoint + "?namespace=ns1&visibility=bogus")
+			require.NoError(t, err)
+			// Close even on failure: an unexpected 200 SSE stream would
+			// otherwise block httptest.Server.Close in cleanup.
+			defer func() { _ = resp.Body.Close() }()
+			require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+			var out struct {
+				Error string `json:"error"`
+			}
+			decodeJSON(t, resp, &out)
+			assert.NotEmpty(t, out.Error)
+		})
+	}
+}
+
+// TestAPIGetEventUnfiltered pins the intentional boundary: Get by ID is a
+// direct reference and returns internal events regardless of visibility.
+func TestAPIGetEventUnfiltered(t *testing.T) {
+	baseURL, _ := newTestAPI(t)
+	id, _ := appendEventVisibility(t, baseURL, "s1", "ns1", "m1", VisibilityInternal)
+	for _, query := range []string{"namespace=ns1", "namespace=ns1&visibility=user"} {
+		resp, err := http.Get(baseURL + "/v1/sessions/s1/events/" + id + "?" + query)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		var ev Event
+		decodeJSON(t, resp, &ev)
+		assert.Equal(t, id, ev.EventID)
+		assert.Equal(t, VisibilityInternal, ev.Visibility)
+	}
+}
+
+// TestAPIStreamVisibilityFilter pins the SSE visibility matrix: backlog replay
+// and live delivery both skip non-matching events; delivered SSE ids may gap
+// (the id line stays authoritative).
+func TestAPIStreamVisibilityFilter(t *testing.T) {
+	for _, tc := range []struct {
+		Scenario string
+		Query    string
+		Backlog  []int64 // sequences replayed from the backlog (user=1, internal=2)
+		Skip     string  // visibility of live seq 3 ("" = delivered, no skip)
+		LiveVis  string  // visibility of the final live event
+		WantLive int64   // sequence of the final live event
+	}{
+		{Scenario: "default hides internal", Query: "", Backlog: []int64{1}, Skip: VisibilityInternal, LiveVis: VisibilityUser, WantLive: 4},
+		{Scenario: "explicit user", Query: "&visibility=user", Backlog: []int64{1}, Skip: VisibilityInternal, LiveVis: VisibilityUser, WantLive: 4},
+		{Scenario: "internal only", Query: "&visibility=internal", Backlog: []int64{2}, Skip: VisibilityUser, LiveVis: VisibilityInternal, WantLive: 4},
+		{Scenario: "all", Query: "&visibility=all", Backlog: []int64{1, 2}, Skip: "", LiveVis: VisibilityUser, WantLive: 3},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			baseURL, _ := newTestAPI(t)
+			ids := make(map[int64]string)
+			id1, _ := appendEvent(t, baseURL, "s1", "ns1", "m1")
+			ids[1] = id1
+			id2, _ := appendEventVisibility(t, baseURL, "s1", "ns1", "m2", VisibilityInternal)
+			ids[2] = id2
+
+			resp, cancel := openStream(t, baseURL, "s1", "namespace=ns1&afterSequence=0"+tc.Query)
+			defer func() {
+				cancel()
+				_ = resp.Body.Close()
+			}()
+			frames := scanSSE(resp.Body)
+			for _, seq := range tc.Backlog {
+				assertSSEEvent(t, nextSSE(t, frames), seq, ids[seq])
+			}
+			if tc.Skip != "" {
+				// Live seq 3 must be skipped: the next frame is the matching
+				// seq 4 (a leaked seq 3 frame fails the assertion below).
+				_, seq3 := appendEventVisibility(t, baseURL, "s1", "ns1", "m3", tc.Skip)
+				require.Equal(t, int64(3), seq3)
+			}
+			idLive, seqLive := appendEventVisibility(t, baseURL, "s1", "ns1", "m4", tc.LiveVis)
+			require.Equal(t, tc.WantLive, seqLive)
+			assertSSEEvent(t, nextSSE(t, frames), tc.WantLive, idLive)
+		})
+	}
+}
+
+// TestAPIStreamVisibilityGapSelfHeal: gap backfill must advance past filtered
+// events — a dropped internal delivery between two user events still self-heals
+// without leaking the internal event.
+func TestAPIStreamVisibilityGapSelfHeal(t *testing.T) {
+	mem := NewMemoryStore()
+	store := &droppingStore{MemoryStore: mem, drop: map[int64]bool{2: true}}
+	srv := httptest.NewServer(NewHandler(store))
+	t.Cleanup(srv.Close)
+
+	resp, cancel := openStream(t, srv.URL, "s1", "namespace=ns1&afterSequence=0")
+	defer func() {
+		cancel()
+		_ = resp.Body.Close()
+	}()
+	frames := scanSSE(resp.Body)
+
+	id1, seq1 := appendEvent(t, srv.URL, "s1", "ns1", "m1")
+	require.Equal(t, int64(1), seq1)
+	assertSSEEvent(t, nextSSE(t, frames), 1, id1)
+
+	// Internal seq 2 is dropped by Subscribe; user seq 3 arrives live. The
+	// handler backfills seq 2 via Read but must not emit it (default user).
+	_, seq2 := appendEventVisibility(t, srv.URL, "s1", "ns1", "m2", VisibilityInternal)
+	require.Equal(t, int64(2), seq2)
+	id3, seq3 := appendEvent(t, srv.URL, "s1", "ns1", "m3")
+	require.Equal(t, int64(3), seq3)
+	assertSSEEvent(t, nextSSE(t, frames), 3, id3)
 }
 
 // TestValidNamespaceAndSession pins the validation policies: namespace is a

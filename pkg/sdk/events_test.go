@@ -108,6 +108,111 @@ func TestReadEventsAndStream(t *testing.T) {
 	require.Empty(t, errs)
 }
 
+// TestReadEventsVisibility pins the SDK visibility plumbing against a fake
+// applying the documented server filter: the default omits the param (server
+// default user hides internal), WithVisibility sets it, and invalid values
+// pass through to the server's 400.
+func TestReadEventsVisibility(t *testing.T) {
+	userEv := testEvent
+	userEv.Visibility = "user"
+	internalEv := testEvent
+	internalEv.EventID = "evt_2"
+	internalEv.Sequence = 2
+	internalEv.Visibility = "internal"
+	queries := make(chan url.Values, 4)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/sessions/{session}/events", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		queries <- q
+		vis := q.Get("visibility")
+		if vis == "" {
+			vis = "user"
+		}
+		if vis != "user" && vis != "internal" && vis != "all" {
+			writeTestJSON(w, http.StatusBadRequest, map[string]string{"error": "visibility must be user, internal or all"})
+			return
+		}
+		var out []Event
+		for _, ev := range []Event{userEv, internalEv} {
+			if vis == "all" || ev.Visibility == vis {
+				out = append(out, ev)
+			}
+		}
+		writeTestJSON(w, http.StatusOK, map[string]any{"events": out})
+	})
+	srv := newFakeEventAPI(t, mux)
+	c := NewClientFromInterfaces(fake.NewSimpleClientset(), srv.URL)
+
+	evs, err := c.ReadEvents(context.Background(), "default", "s1", 0, 100)
+	require.NoError(t, err)
+	require.Len(t, evs, 1)
+	require.Equal(t, "evt_1", evs[0].EventID)
+	q := <-queries
+	_, ok := q["visibility"]
+	require.False(t, ok, "default ReadEvents must omit the visibility param")
+
+	evs, err = c.ReadEvents(context.Background(), "default", "s1", 0, 100, WithVisibility("all"))
+	require.NoError(t, err)
+	require.Len(t, evs, 2)
+	q = <-queries
+	require.Equal(t, "all", q.Get("visibility"))
+
+	evs, err = c.ReadEvents(context.Background(), "default", "s1", 0, 100, WithVisibility("internal"))
+	require.NoError(t, err)
+	require.Len(t, evs, 1)
+	require.Equal(t, "evt_2", evs[0].EventID)
+	q = <-queries
+	require.Equal(t, "internal", q.Get("visibility"))
+
+	_, err = c.ReadEvents(context.Background(), "default", "s1", 0, 100, WithVisibility("bogus"))
+	require.ErrorContains(t, err, "visibility must be user, internal or all")
+	<-queries
+}
+
+// TestStreamEventsVisibilityOption: the default stream omits the visibility
+// param (server default user); WithStreamVisibility sets it on the request.
+func TestStreamEventsVisibilityOption(t *testing.T) {
+	queries := make(chan url.Values, 2)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/sessions/{session}/stream", func(w http.ResponseWriter, r *http.Request) {
+		queries <- r.URL.Query()
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		data, _ := json.Marshal(testEvent)
+		_, _ = fmt.Fprintf(w, "id: 1\ndata: %s\n\n", data)
+		flusher.Flush()
+		<-r.Context().Done()
+	})
+	srv := newFakeEventAPI(t, mux)
+	c := NewClientFromInterfaces(fake.NewSimpleClientset(), srv.URL)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	evCh, errCh := c.StreamEvents(ctx, "default", "s1", 0)
+	<-evCh
+	q := <-queries
+	_, ok := q["visibility"]
+	require.False(t, ok, "default StreamEvents must omit the visibility param")
+	cancel()
+	for range evCh {
+	}
+	for range errCh {
+	}
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	evCh2, errCh2 := c.StreamEvents(ctx2, "default", "s1", 0, WithStreamVisibility("all"))
+	<-evCh2
+	q = <-queries
+	require.Equal(t, "all", q.Get("visibility"))
+	cancel2()
+	for range evCh2 {
+	}
+	for range errCh2 {
+	}
+}
+
 func TestStreamMultilineDataAndReconnect(t *testing.T) {
 	var mu sync.Mutex
 	conns := 0

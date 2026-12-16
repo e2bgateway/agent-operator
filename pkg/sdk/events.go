@@ -89,10 +89,18 @@ func (c *Client) AppendEvent(ctx context.Context, ns, session string, ev Event) 
 
 // ReadEvents lists events after afterSequence (limit <= 0 uses the server
 // default of 100, capped at 1000). Negative parameters are clamped to 0.
-func (c *Client) ReadEvents(ctx context.Context, ns, session string, afterSequence int64, limit int) ([]Event, error) {
+// Visibility defaults to the server's user-only filter; see WithVisibility.
+func (c *Client) ReadEvents(ctx context.Context, ns, session string, afterSequence int64, limit int, opts ...ReadOption) ([]Event, error) {
+	var o readOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
 	q := url.Values{}
 	q.Set("afterSequence", strconv.FormatInt(max(afterSequence, 0), 10))
 	q.Set("limit", strconv.Itoa(max(limit, 0)))
+	if o.visibility != "" {
+		q.Set("visibility", o.visibility)
+	}
 	code, data, err := c.do(ctx, http.MethodGet, c.sessionURL(ns, session, "events", q), nil)
 	if err != nil {
 		return nil, fmt.Errorf("read session %q events: %w", session, err)
@@ -136,7 +144,12 @@ func (c *Client) GetEvent(ctx context.Context, ns, session, eventID string) (Eve
 // re-established with exponential backoff (250ms→5s, half-jitter), resuming
 // after the last observed sequence; connection failures are reported
 // non-blockingly on the error channel. Both channels close when ctx is done.
-func (c *Client) StreamEvents(ctx context.Context, ns, session string, afterSequence int64) (<-chan Event, <-chan error) {
+// Visibility defaults to the server's user-only filter; see WithStreamVisibility.
+func (c *Client) StreamEvents(ctx context.Context, ns, session string, afterSequence int64, opts ...StreamOption) (<-chan Event, <-chan error) {
+	var o streamOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
 	ch := make(chan Event, streamBuffer)
 	errCh := make(chan error, streamBuffer)
 	go func() {
@@ -146,7 +159,7 @@ func (c *Client) StreamEvents(ctx context.Context, ns, session string, afterSequ
 			errCh <- errors.New("no Event API URL configured (use WithEventAPIURL)")
 			return
 		}
-		c.stream(ctx, ns, session, max(afterSequence, 0), ch, errCh)
+		c.stream(ctx, ns, session, max(afterSequence, 0), o.visibility, ch, errCh)
 	}()
 	return ch, errCh
 }
@@ -190,14 +203,15 @@ func (c *Client) GetCheckpoint(ctx context.Context, ns, session string) (*Checkp
 }
 
 // stream maintains the SSE connection until ctx is done, reconnecting with
-// the last observed sequence after drops.
-func (c *Client) stream(ctx context.Context, ns, session string, after int64, ch chan Event, errCh chan error) {
+// the last observed sequence after drops. visibility ("" = server default)
+// is sent on every connection, including reconnects.
+func (c *Client) stream(ctx context.Context, ns, session string, after int64, visibility string, ch chan Event, errCh chan error) {
 	last := after
 	var bo reconnectBackoff
 	for ctx.Err() == nil {
 		var gotFrame bool
 		var err error
-		last, gotFrame, err = c.streamOnce(ctx, ns, session, last, ch)
+		last, gotFrame, err = c.streamOnce(ctx, ns, session, last, visibility, ch)
 		if err != nil && ctx.Err() == nil {
 			select {
 			case errCh <- err:
@@ -218,11 +232,14 @@ func (c *Client) stream(ctx context.Context, ns, session string, after int64, ch
 // streamOnce consumes one SSE connection, returning the last observed
 // sequence (including skipped deliveries), whether any frame was observed
 // (data or heartbeat), and any connection-level error.
-func (c *Client) streamOnce(ctx context.Context, ns, session string, after int64, ch chan Event) (int64, bool, error) {
+func (c *Client) streamOnce(ctx context.Context, ns, session string, after int64, visibility string, ch chan Event) (int64, bool, error) {
 	last := after
 	gotFrame := false
 	q := url.Values{}
 	q.Set("afterSequence", strconv.FormatInt(after, 10))
+	if visibility != "" {
+		q.Set("visibility", visibility)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.sessionURL(ns, session, "stream", q), nil)
 	if err != nil {
 		return last, gotFrame, err

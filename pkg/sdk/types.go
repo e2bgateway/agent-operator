@@ -55,3 +55,29 @@ type AppendResult struct {
 	EventID  string
 	Sequence int64
 }
+
+// ReadOption customizes ReadEvents (see WithVisibility).
+type ReadOption func(*readOptions)
+
+type readOptions struct {
+	visibility string
+}
+
+// WithVisibility sets the ReadEvents visibility filter (user|internal|all).
+// Omitted: no param is sent and the server default (user) applies.
+func WithVisibility(v string) ReadOption {
+	return func(o *readOptions) { o.visibility = v }
+}
+
+// StreamOption customizes StreamEvents (see WithStreamVisibility).
+type StreamOption func(*streamOptions)
+
+type streamOptions struct {
+	visibility string
+}
+
+// WithStreamVisibility sets the StreamEvents visibility filter
+// (user|internal|all). Omitted: the server default (user) applies.
+func WithStreamVisibility(v string) StreamOption {
+	return func(o *streamOptions) { o.visibility = v }
+}

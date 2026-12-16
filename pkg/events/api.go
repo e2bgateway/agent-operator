@@ -42,6 +42,9 @@ const (
 	// maxSessionNameBytes caps the session path segment length (DNS-1123
 	// subdomain budget).
 	maxSessionNameBytes = 253
+	// visibilityAll is the read/stream filter matching every event; it is not
+	// a valid Event.Visibility value.
+	visibilityAll = "all"
 )
 
 // NewHandler returns the Event API HTTP handler over store. The API is a
@@ -53,9 +56,9 @@ const (
 // Routes:
 //
 //	POST /v1/sessions/{session}/events            append (idempotent via idempotencyKey)
-//	GET  /v1/sessions/{session}/events            list (?afterSequence=&limit=)
-//	GET  /v1/sessions/{session}/events/{eventId}  fetch one event
-//	GET  /v1/sessions/{session}/stream            SSE (?afterSequence=)
+//	GET  /v1/sessions/{session}/events            list (?afterSequence=&limit=&visibility=)
+//	GET  /v1/sessions/{session}/events/{eventId}  fetch one event (unfiltered)
+//	GET  /v1/sessions/{session}/stream            SSE (?afterSequence=&visibility=)
 //	POST /v1/sessions/{session}/checkpoint        store latest checkpoint
 //	GET  /v1/sessions/{session}/checkpoint        fetch latest checkpoint
 //	GET  /healthz                                 liveness
@@ -167,15 +170,29 @@ func (h *apiHandler) listEvents(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	visibility, ok := visibilityQuery(w, r)
+	if !ok {
+		return
+	}
 	evs, err := h.store.Read(r.Context(), sessionID, after, int(limit))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if evs == nil {
-		evs = []Event{}
+	// Filtering happens AFTER the store Read: a page may return fewer than
+	// limit events. nextAfterSequence carries the last raw fetched sequence
+	// (omitted on an empty raw page) so clients advance past filtered pages.
+	filtered := make([]Event, 0, len(evs))
+	for _, ev := range evs {
+		if matchesVisibility(ev, visibility) {
+			filtered = append(filtered, ev)
+		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"events": evs})
+	out := map[string]any{"events": filtered}
+	if len(evs) > 0 {
+		out["nextAfterSequence"] = evs[len(evs)-1].Sequence
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (h *apiHandler) getEvent(w http.ResponseWriter, r *http.Request) {
@@ -203,12 +220,20 @@ func (h *apiHandler) getEvent(w http.ResponseWriter, r *http.Request) {
 // still resume with afterSequence (the SSE id line carries the event sequence)
 // and backfill via GET events after a disconnect. A ": ping" comment frame is
 // emitted every heartbeat interval to keep idle connections alive.
+//
+// Non-matching events (?visibility=, default user) are skipped but still
+// advance the internal cursor, so delivered SSE ids may gap — the id line
+// stays authoritative and reconnect replay re-filters skipped events.
 func (h *apiHandler) stream(w http.ResponseWriter, r *http.Request) {
 	sessionID, ok := sessionKey(w, r)
 	if !ok {
 		return
 	}
 	after, ok := int64Query(w, r, "afterSequence")
+	if !ok {
+		return
+	}
+	visibility, ok := visibilityQuery(w, r)
 	if !ok {
 		return
 	}
@@ -232,10 +257,10 @@ func (h *apiHandler) stream(w http.ResponseWriter, r *http.Request) {
 			return // headers already sent; the client reconnects with afterSequence
 		}
 		for _, ev := range evs {
-			if !writeSSEEvent(w, flusher, ev) {
+			last = ev.Sequence // advance past skipped events too (pagination)
+			if matchesVisibility(ev, visibility) && !writeSSEEvent(w, flusher, ev) {
 				return
 			}
-			last = ev.Sequence
 		}
 		if len(evs) < sseReplayPageSize {
 			break
@@ -284,21 +309,21 @@ func (h *apiHandler) stream(w http.ResponseWriter, r *http.Request) {
 						if g.Sequence <= last {
 							continue
 						}
-						if !writeSSEEvent(w, flusher, g) {
-							return
-						}
 						last = g.Sequence
 						advanced = true
+						if matchesVisibility(g, visibility) && !writeSSEEvent(w, flusher, g) {
+							return
+						}
 					}
 					if !advanced || len(gap) < sseReplayPageSize {
 						break // gap drained (or store cannot fill it)
 					}
 				}
 			}
-			if !writeSSEEvent(w, flusher, ev) {
+			last = ev.Sequence
+			if matchesVisibility(ev, visibility) && !writeSSEEvent(w, flusher, ev) {
 				return
 			}
-			last = ev.Sequence
 		}
 	}
 }
@@ -435,6 +460,33 @@ func int64Query(w http.ResponseWriter, r *http.Request, name string) (int64, boo
 		return 0, false
 	}
 	return n, true
+}
+
+// visibilityQuery parses the optional visibility filter ("" → user, the
+// default). It writes a 400 and returns false for unknown values.
+func visibilityQuery(w http.ResponseWriter, r *http.Request) (string, bool) {
+	switch v := r.URL.Query().Get("visibility"); v {
+	case "":
+		return VisibilityUser, true
+	case VisibilityUser, VisibilityInternal, visibilityAll:
+		return v, true
+	default:
+		writeError(w, http.StatusBadRequest, "visibility must be user, internal or all")
+		return "", false
+	}
+}
+
+// matchesVisibility reports whether ev passes the filter; an empty
+// Event.Visibility counts as user (the store default).
+func matchesVisibility(ev Event, filter string) bool {
+	if filter == visibilityAll {
+		return true
+	}
+	v := ev.Visibility
+	if v == "" {
+		v = VisibilityUser
+	}
+	return v == filter
 }
 
 // decodeBody reads a capped request body and unmarshals it into dst, writing

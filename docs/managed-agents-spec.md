@@ -346,9 +346,9 @@ Served by `cmd/event-api` (flags: --bind-address :8082, --store-backend,
 
 ```
 POST /v1/sessions/{session}/events            → 201 {eventId, sequence}
-GET  /v1/sessions/{session}/events            ?afterSequence=&limit= → {events}
-GET  /v1/sessions/{session}/events/{eventId}  → Event | 404
-GET  /v1/sessions/{session}/stream            ?afterSequence= → SSE
+GET  /v1/sessions/{session}/events            ?afterSequence=&limit=&visibility= → {events}
+GET  /v1/sessions/{session}/events/{eventId}  → Event | 404 (unfiltered)
+GET  /v1/sessions/{session}/stream            ?afterSequence=&visibility= → SSE
 POST /v1/sessions/{session}/checkpoint        → 201 stored checkpoint
 GET  /v1/sessions/{session}/checkpoint        → Checkpoint | 404
 GET  /healthz
@@ -362,6 +362,14 @@ GET  /healthz
   visibility?, eventId?}; server assigns sequence/timestamp; idempotent retry
   returns the original event; eventId reuse → 409; bodies capped 8 MiB (413);
   negative query values → 400; types extensible (non-empty, no whitespace).
+- Reads/streams filter by `?visibility=user|internal|all` (default `user`;
+  unknown → 400) at the API boundary — the store contract stays unfiltered.
+  List pages filter after Read (may be shorter than limit; the additive
+  `nextAfterSequence` cursor — last raw fetched sequence, omitted on an
+  empty raw page — advances past fully-filtered pages); SSE skips
+  non-matching frames (delivered ids may gap; the id line is authoritative).
+  Get by ID is intentionally unfiltered. No internal events are produced yet
+  (harness, PR2); this is a read filter, not access control (Phase 4).
 - Stateless: no Kubernetes API access, no session-existence checks — unknown
   sessions create streams on demand.
 - No authentication until Phase 4; the ingress NetworkPolicy is the boundary.

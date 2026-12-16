@@ -89,8 +89,16 @@ paths:
     get:
       operationId: listEvents
       summary: List events after a sequence number (replay)
+      description: >-
+        Events are filtered by visibility after the store Read page, so a
+        page may contain fewer than limit events. Resume with afterSequence
+        set to nextAfterSequence (the last raw fetched sequence, omitted
+        when the raw page is empty) to advance past fully-filtered pages;
+        resuming after the last received sequence remains valid for
+        short-but-nonempty pages. Get by ID is not filtered.
       parameters:
         - $ref: "#/components/parameters/AfterSequence"
+        - $ref: "#/components/parameters/Visibility"
         - name: limit
           in: query
           description: >-
@@ -151,9 +159,12 @@ paths:
         disconnects. Each frame is "id: <sequence>" followed by
         "data: <Event JSON>"; clients resume with afterSequence set to the
         last received id and backfill gaps via GET events. The connection
-        stays open — no terminating response body.
+        stays open — no terminating response body. Events not matching the
+        visibility filter are skipped, so delivered id values may gap; the
+        id line remains the authoritative resume point.
       parameters:
         - $ref: "#/components/parameters/AfterSequence"
+        - $ref: "#/components/parameters/Visibility"
       responses:
         "200":
           description: SSE stream opened
@@ -238,6 +249,23 @@ components:
         type: integer
         format: int64
         default: 0
+    Visibility:
+      name: visibility
+      in: query
+      description: >-
+        visibility filter for reads and streams: "user" (default) hides
+        internal events, "internal" returns only internal events, "all"
+        returns both. Filtering is applied after the store Read page, so a
+        page may contain fewer than limit events; pagination advances via
+        the response's nextAfterSequence cursor. On the SSE stream,
+        non-matching events are skipped and delivered id values may gap
+        (the id line stays authoritative).
+        GET by ID is intentionally unfiltered. Unknown values are rejected
+        with 400.
+      schema:
+        type: string
+        enum: [user, internal, all]
+        default: user
   responses:
     BadRequest:
       description: invalid JSON body, event type, visibility, namespace or query parameter
@@ -341,6 +369,14 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/Event"
+        nextAfterSequence:
+          type: integer
+          format: int64
+          description: >-
+            last raw fetched sequence (before visibility filtering); resume
+            with afterSequence set to this value to advance past
+            fully-filtered pages. Omitted when the raw page is empty
+            (end of stream).
     Checkpoint:
       type: object
       properties:

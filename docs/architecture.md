@@ -823,9 +823,9 @@ Routes (`pkg/events/api.go`; OpenAPI 3.0: `api/openapi/managed-agents.yaml`):
 
 ```
 POST /v1/sessions/{session}/events            append → 201 {eventId, sequence}
-GET  /v1/sessions/{session}/events            ?afterSequence=&limit= → {events}
-GET  /v1/sessions/{session}/events/{eventId}  one event | 404
-GET  /v1/sessions/{session}/stream            SSE (?afterSequence=)
+GET  /v1/sessions/{session}/events            ?afterSequence=&limit=&visibility= → {events}
+GET  /v1/sessions/{session}/events/{eventId}  one event | 404 (unfiltered)
+GET  /v1/sessions/{session}/stream            SSE (?afterSequence=&visibility=)
 POST /v1/sessions/{session}/checkpoint        latest-wins upsert → 201
 GET  /v1/sessions/{session}/checkpoint        latest | 404
 GET  /healthz
@@ -842,6 +842,19 @@ extensible); visibility is user|internal; negative afterSequence/limit → 400;
 caller-set eventId reuse → 409. Append→Get and CreateCheckpoint→Get are
 documented non-atomic pairs (append-only immutability makes event retries
 safe; checkpoint responses are advisory under concurrent writers).
+
+Visibility is enforced at the API boundary, not in the store contract:
+reads and streams take `?visibility=user|internal|all` (default `user`,
+unknown values → 400). `listEvents` filters the Read page after fetching
+(a page may return fewer than `limit`; the additive `nextAfterSequence`
+cursor — last raw fetched sequence, omitted on an empty raw page — lets
+clients advance past fully-filtered pages); the SSE handler skips
+non-matching backlog/live frames while advancing its cursor, so delivered
+id values may gap — the id line stays authoritative. Get by ID is
+intentionally unfiltered (direct reference).
+No producer emits `internal` events yet (harness, PR2), so the default
+changes no observable behavior today; this is a read filter, not access
+control — authentication remains Phase 4.
 
 No authentication until Phase 4 (capability tokens); the rendered
 `agent-event-api-ingress` NetworkPolicy is the boundary until then — only

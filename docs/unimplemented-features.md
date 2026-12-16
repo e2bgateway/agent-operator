@@ -207,6 +207,14 @@ Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
   Sequence the current `eventSequence`. A failed write is best-effort (30s
   requeue) and never demotes the phase. Harness conversation-state checkpoints
   (`checkpointEveryTurns`) arrive with PR2.
+- **Event visibility is a read filter, not access control**: reads and streams
+  take `?visibility=user|internal|all` (default `user` hides internal events;
+  unknown values → 400). Filtering lives in the API handlers — list pages may
+  be shorter than limit (the additive `nextAfterSequence` cursor advances
+  past fully-filtered pages), SSE delivered ids may gap — and Get by ID stays
+  intentionally unfiltered (direct reference). No producer emits internal
+  events yet (harness, PR2), so the default changes no observable behavior
+  today. Authentication/authorization remains Phase 4.
 
 ## 4. Open review minors
 
@@ -226,7 +234,9 @@ completed-history summary below. Still open:
   `Completed` phase (client/harness-driven; `session.completed` event,
   terminal exemption + append retry, excluded from `concurrentSessions`);
   `spec.callback` posts terminal lifecycle events (terminal-only delivery,
-  events filter, bearer secretRef, CallbackFailed 30s retry).
+  events filter, bearer secretRef, CallbackFailed 30s retry); Event API
+  reads/streams filter by visibility (default user-only, Get-by-ID
+  unfiltered — see limitations above).
 - **Phase 0/1 minors (10/10)**: CI bundle drift gate; example
   newline; CheckSessionQuota merged into CheckSessionAdmission (+1 concurrent
   slot semantics pinned); NP-delete ownerRef verification; ConditionReady
