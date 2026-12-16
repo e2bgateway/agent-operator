@@ -36,7 +36,8 @@ import (
 // Append to leave a committed event, even under concurrency.
 // agent_events_notify_trg fires pg_notify('agent_events', session_id) on every
 // INSERT so Subscribe can wake on notifications instead of waiting for the
-// fallback poll tick.
+// fallback poll tick. agent_event_sequences holds the per-session sequence
+// high-water mark so retention deletes never cause sequence reuse.
 const postgresDDL = `
 CREATE TABLE IF NOT EXISTS agent_events (
   session_id TEXT NOT NULL, sequence BIGINT NOT NULL, event_id TEXT NOT NULL,
@@ -48,6 +49,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS agent_events_event_id ON agent_events(session_
 CREATE TABLE IF NOT EXISTS agent_checkpoints (
   session_id TEXT PRIMARY KEY, checkpoint_id TEXT NOT NULL, sequence BIGINT NOT NULL,
   state JSONB, created_at TIMESTAMPTZ NOT NULL);
+CREATE TABLE IF NOT EXISTS agent_event_sequences (
+  session_id TEXT PRIMARY KEY, last_sequence BIGINT NOT NULL);
 CREATE OR REPLACE FUNCTION agent_events_notify() RETURNS trigger AS $$
 BEGIN PERFORM pg_notify('agent_events', NEW.session_id); RETURN NEW; END
 $$ LANGUAGE plpgsql;
@@ -206,9 +209,14 @@ func (s *PostgresStore) insertEvent(ctx context.Context, ev Event, idempotent bo
 			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, ev.SessionID); err != nil {
 				return fmt.Errorf("lock session %q: %w", ev.SessionID, err)
 			}
+			// The high-water mark keeps sequences monotonic across retention:
+			// MAX(sequence) alone would reuse sequences once DeleteOlderThan
+			// removes the newest events.
 			var seq int64
 			if err := tx.QueryRowContext(ctx,
-				`SELECT COALESCE(MAX(sequence),0)+1 FROM agent_events WHERE session_id=$1`, ev.SessionID,
+				`SELECT GREATEST(COALESCE(MAX(sequence),0),
+					COALESCE((SELECT last_sequence FROM agent_event_sequences WHERE session_id=$1),0))+1
+				FROM agent_events WHERE session_id=$1`, ev.SessionID,
 			).Scan(&seq); err != nil {
 				return fmt.Errorf("next sequence for session %q: %w", ev.SessionID, err)
 			}
@@ -230,7 +238,10 @@ func (s *PostgresStore) insertEvent(ctx context.Context, ev Event, idempotent bo
 			switch {
 			case errors.Is(err, sql.ErrNoRows):
 				// ON CONFLICT DO NOTHING: the key already exists, return the
-				// existing event's ID without appending a duplicate.
+				// existing event's ID without appending a duplicate. A
+				// concurrent DeleteOlderThan committing between the INSERT
+				// and this lookup can delete that row, surfacing ErrNoRows
+				// here — transient; the caller's retry re-appends.
 				if err := tx.QueryRowContext(ctx,
 					`SELECT event_id FROM agent_events WHERE session_id=$1 AND idempotency_key=$2`,
 					ev.SessionID, ev.IdempotencyKey,
@@ -240,6 +251,13 @@ func (s *PostgresStore) insertEvent(ctx context.Context, ev Event, idempotent bo
 				return nil
 			case err != nil:
 				return mapDuplicateError(ev, err)
+			}
+			// Committed insert only: an idempotency hit must not advance the
+			// high-water mark past sequences that were never stored.
+			if _, err := tx.ExecContext(ctx, `INSERT INTO agent_event_sequences (session_id, last_sequence)
+				VALUES ($1,$2) ON CONFLICT (session_id) DO UPDATE SET last_sequence=EXCLUDED.last_sequence`,
+				ev.SessionID, ev.Sequence); err != nil {
+				return fmt.Errorf("advance sequence high-water for session %q: %w", ev.SessionID, err)
 			}
 			return nil
 		})
@@ -291,6 +309,20 @@ func (s *PostgresStore) Get(ctx context.Context, sessionID, eventID string) (Eve
 		return Event{}, fmt.Errorf("get event %q in session %q: %w", eventID, sessionID, err)
 	}
 	return ev, nil
+}
+
+// DeleteOlderThan implements EventStore. Checkpoints and the sequence
+// high-water mark are untouched, so later appends never reuse sequences.
+func (s *PostgresStore) DeleteOlderThan(ctx context.Context, sessionID string, cutoff time.Time) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM agent_events WHERE session_id=$1 AND ts < $2`, sessionID, cutoff)
+	if err != nil {
+		return 0, fmt.Errorf("delete events older than %s for session %q: %w", cutoff.Format(time.RFC3339Nano), sessionID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("count deleted events for session %q: %w", sessionID, err)
+	}
+	return n, nil
 }
 
 // CreateCheckpoint implements EventStore (upsert, latest wins).

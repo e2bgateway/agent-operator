@@ -102,10 +102,16 @@ func (s *MemoryStore) Read(ctx context.Context, sessionID string, afterSequence 
 	if st == nil {
 		return nil, nil
 	}
-	// Sequences are dense from 1 (events[i].Sequence == i+1), so the events
-	// after afterSequence start exactly at index afterSequence.
-	start := max(afterSequence, 0)
-	if start >= int64(len(st.events)) {
+	// Sequences may gap after DeleteOlderThan; events stay ordered by
+	// sequence, so binary-search the first Sequence > afterSequence (the
+	// comparator never returns 0, making the result the strict upper bound).
+	start, _ := slices.BinarySearchFunc(st.events, afterSequence, func(ev Event, after int64) int {
+		if ev.Sequence > after {
+			return 1
+		}
+		return -1
+	})
+	if start >= len(st.events) {
 		return nil, nil
 	}
 	tail := st.events[start:]
@@ -131,6 +137,41 @@ func (s *MemoryStore) Get(ctx context.Context, sessionID, eventID string) (Event
 		}
 	}
 	return Event{}, ErrEventNotFound
+}
+
+// DeleteOlderThan implements EventStore. The sequence counter is untouched;
+// idempotency keys of deleted events are dropped (matching postgres, where
+// deleting the row frees the partial unique index key).
+func (s *MemoryStore) DeleteOlderThan(ctx context.Context, sessionID string, cutoff time.Time) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	st := s.sessions[sessionID]
+	if st == nil {
+		return 0, nil
+	}
+	deletedIDs := make(map[string]struct{})
+	kept := slices.DeleteFunc(st.events, func(ev Event) bool {
+		if !ev.Timestamp.Before(cutoff) {
+			return false
+		}
+		deletedIDs[ev.EventID] = struct{}{}
+		return true
+	})
+	if len(deletedIDs) == 0 {
+		return 0, nil
+	}
+	st.eventIndex = make(map[string]int, len(kept))
+	for i, ev := range kept {
+		st.eventIndex[ev.EventID] = i
+	}
+	for key, id := range st.idempotency {
+		if _, gone := deletedIDs[id]; gone {
+			delete(st.idempotency, key)
+		}
+	}
+	st.events = kept
+	return int64(len(deletedIDs)), nil
 }
 
 // CreateCheckpoint implements EventStore.

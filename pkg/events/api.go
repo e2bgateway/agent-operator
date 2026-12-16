@@ -57,6 +57,7 @@ const (
 //
 //	POST /v1/sessions/{session}/events            append (idempotent via idempotencyKey)
 //	GET  /v1/sessions/{session}/events            list (?afterSequence=&limit=&visibility=)
+//	DELETE /v1/sessions/{session}/events          retention (?before=RFC3339, required)
 //	GET  /v1/sessions/{session}/events/{eventId}  fetch one event (unfiltered)
 //	GET  /v1/sessions/{session}/stream            SSE (?afterSequence=&visibility=)
 //	POST /v1/sessions/{session}/checkpoint        store latest checkpoint
@@ -78,6 +79,7 @@ func NewHandlerWithHeartbeat(store EventStore, interval time.Duration) http.Hand
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("POST /v1/sessions/{session}/events", h.appendEvent)
 	mux.HandleFunc("GET /v1/sessions/{session}/events", h.listEvents)
+	mux.HandleFunc("DELETE /v1/sessions/{session}/events", h.deleteEvents)
 	mux.HandleFunc("GET /v1/sessions/{session}/events/{eventId}", h.getEvent)
 	mux.HandleFunc("GET /v1/sessions/{session}/stream", h.stream)
 	mux.HandleFunc("POST /v1/sessions/{session}/checkpoint", h.createCheckpoint)
@@ -193,6 +195,32 @@ func (h *apiHandler) listEvents(w http.ResponseWriter, r *http.Request) {
 		out["nextAfterSequence"] = evs[len(evs)-1].Sequence
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// deleteEvents applies retention: events strictly older than ?before=
+// (RFC3339, required) are deleted regardless of visibility; the response
+// carries the deleted count. Sequences are never reused.
+func (h *apiHandler) deleteEvents(w http.ResponseWriter, r *http.Request) {
+	sessionID, ok := sessionKey(w, r)
+	if !ok {
+		return
+	}
+	before := r.URL.Query().Get("before")
+	if before == "" {
+		writeError(w, http.StatusBadRequest, "before is required (RFC3339 timestamp)")
+		return
+	}
+	cutoff, err := time.Parse(time.RFC3339, before)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "before must be an RFC3339 timestamp")
+		return
+	}
+	deleted, err := h.store.DeleteOlderThan(r.Context(), sessionID, cutoff)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": deleted})
 }
 
 func (h *apiHandler) getEvent(w http.ResponseWriter, r *http.Request) {

@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -812,4 +813,163 @@ func TestLimitingStoreDelegatesOtherMethods(t *testing.T) {
 
 	cancel()
 	requireClosed(t, ch)
+}
+
+// deleteFailObjectStore fails Delete; Put/Get use the embedded filesystem store.
+type deleteFailObjectStore struct {
+	*FilesystemObjectStore
+	err error
+}
+
+func (d *deleteFailObjectStore) Delete(context.Context, string) error { return d.err }
+
+// deleteErrorStore fails DeleteOlderThan; all other methods use the embedded store.
+type deleteErrorStore struct {
+	*MemoryStore
+	err error
+}
+
+func (d *deleteErrorStore) DeleteOlderThan(context.Context, string, time.Time) (int64, error) {
+	return 0, d.err
+}
+
+// TestLimitingStoreDeleteOlderThan: retention deletes offloaded objects WITH
+// their events (best-effort, orphan-cleanup stance), collects refs across
+// Read pages, and never touches objects of surviving events.
+func TestLimitingStoreDeleteOlderThan(t *testing.T) {
+	base := time.Now().UTC().Truncate(time.Second).Add(-3 * time.Hour)
+	cutoff := base.Add(1500 * time.Millisecond)
+
+	t.Run("offloaded objects deleted with their events", func(t *testing.T) {
+		objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
+		s := NewLimitingStore(NewMemoryStore(), objects, 64)
+		ctx := context.Background()
+
+		oldOff, err := s.Append(ctx, "s1", Event{Type: TypeToolCallResult, Payload: largePayload(), Timestamp: base})
+		require.NoError(t, err)
+		_, err = s.Append(ctx, "s1", Event{Type: TypeUserMessage, Payload: json.RawMessage(`{"text":"hi"}`), Timestamp: base.Add(time.Second)})
+		require.NoError(t, err)
+		newOff, err := s.Append(ctx, "s1", Event{Type: TypeToolCallResult, Payload: largePayload(), Timestamp: base.Add(2 * time.Second)})
+		require.NoError(t, err)
+
+		deleted, err := s.DeleteOlderThan(ctx, "s1", cutoff)
+		require.NoError(t, err)
+		assert.Equal(t, int64(2), deleted)
+		assert.Equal(t, []string{"s1/" + oldOff}, objects.deletes, "only the doomed offloaded event's object is deleted")
+
+		_, err = objects.Get(ctx, "s1/"+oldOff)
+		require.ErrorIs(t, err, os.ErrNotExist, "the deleted event's object must be removed")
+		raw, err := objects.Get(ctx, "s1/"+newOff)
+		require.NoError(t, err, "the surviving event's object must stay")
+		assert.Contains(t, string(raw), strings.Repeat("x", 100))
+
+		got, err := s.Read(ctx, "s1", 0, 0)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.Equal(t, newOff, got[0].EventID)
+		assert.Equal(t, int64(3), got[0].Sequence)
+	})
+
+	t.Run("ref cleanup failure does not fail the delete", func(t *testing.T) {
+		boom := errors.New("boom")
+		objects := &deleteFailObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir()), err: boom}
+		s := NewLimitingStore(NewMemoryStore(), objects, 64)
+		ctx := context.Background()
+
+		id, err := s.Append(ctx, "s1", Event{Type: TypeToolCallResult, Payload: largePayload(), Timestamp: base})
+		require.NoError(t, err)
+
+		deleted, err := s.DeleteOlderThan(ctx, "s1", cutoff)
+		require.NoError(t, err, "object cleanup is best-effort (orphan-cleanup stance)")
+		assert.Equal(t, int64(1), deleted)
+		got, err := s.Read(ctx, "s1", 0, 0)
+		require.NoError(t, err)
+		assert.Empty(t, got)
+		_, err = objects.Get(ctx, "s1/"+id)
+		require.NoError(t, err, "the orphaned object stays when Delete fails")
+	})
+
+	t.Run("inner delete failure leaves objects untouched", func(t *testing.T) {
+		boom := errors.New("boom")
+		objects := NewFilesystemObjectStore(t.TempDir())
+		s := NewLimitingStore(&deleteErrorStore{MemoryStore: NewMemoryStore(), err: boom}, objects, 64)
+		ctx := context.Background()
+
+		id, err := s.Append(ctx, "s1", Event{Type: TypeToolCallResult, Payload: largePayload(), Timestamp: base})
+		require.NoError(t, err)
+
+		_, err = s.DeleteOlderThan(ctx, "s1", cutoff)
+		require.ErrorIs(t, err, boom)
+		_, err = objects.Get(ctx, "s1/"+id)
+		require.NoError(t, err, "no object may be deleted when the store delete failed")
+	})
+
+	t.Run("inline ref lookalike never deletes a live object", func(t *testing.T) {
+		objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
+		s := NewLimitingStore(NewMemoryStore(), objects, 64)
+		ctx := context.Background()
+
+		liveID, err := s.Append(ctx, "s1", Event{Type: TypeToolCallResult, Payload: largePayload(), Timestamp: base.Add(2 * time.Second)})
+		require.NoError(t, err)
+		// Small INLINE payload that merely looks like a stub ($ref is a
+		// standard JSON-Schema keyword) and points at the live object's key.
+		lookalike := json.RawMessage(`{"$ref":"s1/` + liveID + `","size":1}`)
+		require.LessOrEqual(t, len(lookalike), 64, "lookalike must stay inline")
+		_, err = s.Append(ctx, "s1", Event{Type: TypeUserMessage, Payload: lookalike, Timestamp: base})
+		require.NoError(t, err)
+
+		deleted, err := s.DeleteOlderThan(ctx, "s1", cutoff)
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), deleted)
+		assert.Empty(t, objects.deletes, "an inline lookalike is not an offload stub")
+		_, err = objects.Get(ctx, "s1/"+liveID)
+		require.NoError(t, err, "the surviving event's object must not be deleted")
+	})
+
+	t.Run("cross-session ref lookalike never deletes another session's object", func(t *testing.T) {
+		objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
+		s := NewLimitingStore(NewMemoryStore(), objects, 64)
+		ctx := context.Background()
+
+		otherID, err := s.Append(ctx, "s2", Event{Type: TypeToolCallResult, Payload: largePayload(), Timestamp: base})
+		require.NoError(t, err)
+		// Inline lookalike with a plausible stub size but a FOREIGN session
+		// key: the session-prefix invariant must reject it.
+		lookalike := json.RawMessage(`{"$ref":"s2/` + otherID + `","size":999}`)
+		require.LessOrEqual(t, len(lookalike), 64, "lookalike must stay inline")
+		_, err = s.Append(ctx, "s1", Event{Type: TypeUserMessage, Payload: lookalike, Timestamp: base})
+		require.NoError(t, err)
+
+		deleted, err := s.DeleteOlderThan(ctx, "s1", cutoff)
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), deleted)
+		assert.Empty(t, objects.deletes, "retention in s1 must never touch s2's objects")
+		_, err = objects.Get(ctx, "s2/"+otherID)
+		require.NoError(t, err, "the other session's object must survive")
+	})
+
+	t.Run("refs collected across Read pages", func(t *testing.T) {
+		objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
+		s := NewLimitingStore(NewMemoryStore(), objects, 16)
+		ctx := context.Background()
+
+		// One more than maxReadLimit so ref collection must paginate.
+		const n = maxReadLimit + 1
+		payload := json.RawMessage(strings.Repeat("y", 100))
+		ids := make([]string, n)
+		for i := range n {
+			id, err := s.Append(ctx, "s1", Event{Type: TypeToolCallResult, Payload: payload, Timestamp: base})
+			require.NoError(t, err)
+			ids[i] = id
+		}
+
+		deleted, err := s.DeleteOlderThan(ctx, "s1", cutoff)
+		require.NoError(t, err)
+		assert.Equal(t, int64(n), deleted)
+		require.Len(t, objects.deletes, n, "every doomed offload ref must be collected across pages")
+		for _, i := range []int{0, maxReadLimit - 1, maxReadLimit, n - 1} {
+			_, err = objects.Get(ctx, "s1/"+ids[i])
+			require.ErrorIs(t, err, os.ErrNotExist, "object %d must be removed", i)
+		}
+	})
 }

@@ -18,8 +18,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -575,4 +577,100 @@ func TestScanSSEFrames(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestHTTPStoreDeleteOlderThan: the client round-trips the DELETE route with
+// an RFC3339 before parameter; the server-side sequence counter survives.
+func TestHTTPStoreDeleteOlderThan(t *testing.T) {
+	store, mem := newHTTPTestStore(t)
+	ctx := context.Background()
+
+	for range 3 {
+		_, err := store.Append(ctx, "ns1/sess1", Event{Type: TypeUserMessage})
+		require.NoError(t, err)
+	}
+	deleted, err := store.DeleteOlderThan(ctx, "ns1/sess1", time.Now().UTC().Add(time.Hour))
+	require.NoError(t, err)
+	assert.Equal(t, int64(3), deleted)
+
+	got, err := store.Read(ctx, "ns1/sess1", 0, 0)
+	require.NoError(t, err)
+	assert.Empty(t, got)
+
+	// Sequences are never reused: the next append continues after 3.
+	id, err := store.Append(ctx, "ns1/sess1", Event{Type: TypeUserMessage})
+	require.NoError(t, err)
+	ev, err := mem.Get(ctx, "ns1/sess1", id)
+	require.NoError(t, err)
+	assert.Equal(t, int64(4), ev.Sequence)
+
+	// Unknown session deletes nothing.
+	deleted, err = store.DeleteOlderThan(ctx, "ns1/none", time.Now().UTC())
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), deleted)
+}
+
+// TestAPIDeleteEvents: the DELETE events route requires a valid RFC3339
+// before parameter (400 otherwise), returns {"deleted": N}, and scopes the
+// deletion to the ?namespace= stream.
+func TestAPIDeleteEvents(t *testing.T) {
+	mem := NewMemoryStore()
+	srv := httptest.NewServer(NewHandler(mem))
+	t.Cleanup(srv.Close)
+	ctx := context.Background()
+
+	base := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
+	_, err := mem.Append(ctx, "default/s1", Event{Type: TypeUserMessage, Timestamp: base})
+	require.NoError(t, err)
+	_, err = mem.Append(ctx, "ns1/s1", Event{Type: TypeUserMessage, Timestamp: base})
+	require.NoError(t, err)
+
+	doDelete := func(t *testing.T, session, query string) (int, map[string]any) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodDelete, srv.URL+"/v1/sessions/"+url.PathEscape(session)+"/events?"+query, nil)
+		require.NoError(t, err)
+		resp, err := srv.Client().Do(req)
+		require.NoError(t, err)
+		defer func() { _ = resp.Body.Close() }()
+		data, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		var body map[string]any
+		require.NoError(t, json.Unmarshal(data, &body), "body: %s", data)
+		return resp.StatusCode, body
+	}
+
+	cutoff := base.Add(time.Second)
+	for _, tc := range []struct {
+		Scenario    string
+		Session     string
+		Query       string
+		WantCode    int
+		WantDeleted int // -1 = not asserted (error responses).
+	}{
+		{Scenario: "missing before rejected", Session: "s1", Query: "", WantCode: http.StatusBadRequest, WantDeleted: -1},
+		{Scenario: "invalid before rejected", Session: "s1", Query: "before=yesterday", WantCode: http.StatusBadRequest, WantDeleted: -1},
+		{Scenario: "valid before deletes older events", Session: "s1", Query: "before=" + url.QueryEscape(cutoff.Format(time.RFC3339)), WantCode: http.StatusOK, WantDeleted: 1},
+		{Scenario: "second call idempotent", Session: "s1", Query: "before=" + url.QueryEscape(cutoff.Format(time.RFC3339)), WantCode: http.StatusOK, WantDeleted: 0},
+		{Scenario: "timezone offset form accepted", Session: "s1", Query: "before=" + url.QueryEscape(cutoff.In(time.FixedZone("plus2", 2*3600)).Format(time.RFC3339)), WantCode: http.StatusOK, WantDeleted: 0},
+		{Scenario: "unknown session deletes nothing", Session: "none", Query: "before=" + url.QueryEscape(cutoff.Format(time.RFC3339)), WantCode: http.StatusOK, WantDeleted: 0},
+		{Scenario: "namespace scopes the deletion", Session: "s1", Query: "namespace=ns1&before=" + url.QueryEscape(cutoff.Format(time.RFC3339)), WantCode: http.StatusOK, WantDeleted: 1},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			code, body := doDelete(t, tc.Session, tc.Query)
+			assert.Equal(t, tc.WantCode, code)
+			if tc.WantDeleted < 0 {
+				assert.NotEmpty(t, body["error"])
+				return
+			}
+			assert.EqualValues(t, tc.WantDeleted, body["deleted"])
+		})
+	}
+
+	// The default-namespace event was deleted; the ns1 event went last.
+	got, err := mem.Read(ctx, "default/s1", 0, 0)
+	require.NoError(t, err)
+	assert.Empty(t, got)
+	got, err = mem.Read(ctx, "ns1/s1", 0, 0)
+	require.NoError(t, err)
+	assert.Empty(t, got)
 }

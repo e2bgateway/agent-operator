@@ -518,4 +518,104 @@ func testStoreContract(t *testing.T, store EventStore) {
 		cancel()
 		requireClosed(t, ch)
 	})
+
+	// Retention contract: DeleteOlderThan removes events strictly older than
+	// the cutoff, returns the count, never renumbers survivors or reuses
+	// sequences, and leaves checkpoints untouched.
+	t.Run("DeleteOlderThanRetention", func(t *testing.T) {
+		p := sessionPrefix(t)
+		s1 := p + "s1"
+		ctx := context.Background()
+
+		base := time.Now().UTC().Truncate(time.Second).Add(-3 * time.Hour)
+		ids := make([]string, 3)
+		for i := range 3 {
+			id, err := store.Append(ctx, s1, Event{Type: TypeUserMessage, Timestamp: base.Add(time.Duration(i) * time.Second)})
+			require.NoError(t, err)
+			ids[i] = id
+		}
+		// HTTPStore appends carry server-assigned timestamps (the wire schema
+		// has no timestamp field); read back the stored forms and cut strictly
+		// between events 2 and 3 whatever the adapter stored.
+		evs, err := store.Read(ctx, s1, 0, 0)
+		require.NoError(t, err)
+		require.Len(t, evs, 3)
+		require.True(t, evs[0].Timestamp.Before(evs[1].Timestamp), "fixture timestamps must be strictly ordered")
+		require.True(t, evs[1].Timestamp.Before(evs[2].Timestamp), "fixture timestamps must be strictly ordered")
+		cutoff := evs[1].Timestamp.Add(evs[2].Timestamp.Sub(evs[1].Timestamp) / 2)
+
+		require.NoError(t, store.CreateCheckpoint(ctx, s1, Checkpoint{Sequence: 2, State: json.RawMessage(`{"cursor":2}`)}))
+
+		deleted, err := store.DeleteOlderThan(ctx, s1, cutoff)
+		require.NoError(t, err)
+		assert.Equal(t, int64(2), deleted)
+
+		got, err := store.Read(ctx, s1, 0, 0)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.Equal(t, int64(3), got[0].Sequence, "surviving events keep their original sequence")
+		assert.Equal(t, ids[2], got[0].EventID)
+
+		// Read skips the gap left by the deletion.
+		got, err = store.Read(ctx, s1, 1, 0)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.Equal(t, int64(3), got[0].Sequence)
+
+		// Deleted events are gone from Get too.
+		_, err = store.Get(ctx, s1, ids[0])
+		require.ErrorIs(t, err, ErrEventNotFound)
+
+		// Idempotent second call; a cutoff equal to a survivor's timestamp is
+		// strictly older-than, so the survivor stays.
+		deleted, err = store.DeleteOlderThan(ctx, s1, cutoff)
+		require.NoError(t, err)
+		assert.Equal(t, int64(0), deleted)
+		deleted, err = store.DeleteOlderThan(ctx, s1, got[0].Timestamp)
+		require.NoError(t, err)
+		assert.Equal(t, int64(0), deleted)
+
+		// Checkpoints are untouched by retention.
+		cp, err := store.GetCheckpoint(ctx, s1)
+		require.NoError(t, err)
+		require.NotNil(t, cp)
+		assert.Equal(t, int64(2), cp.Sequence)
+		assert.JSONEq(t, `{"cursor":2}`, string(cp.State))
+
+		// The sequence counter is not reset: the next append continues after 3.
+		id4, err := store.Append(ctx, s1, Event{Type: TypeUserMessage})
+		require.NoError(t, err)
+		ev4, err := store.Get(ctx, s1, id4)
+		require.NoError(t, err)
+		assert.Equal(t, int64(4), ev4.Sequence)
+
+		// Emptying the log must not reset the counter either.
+		deleted, err = store.DeleteOlderThan(ctx, s1, time.Now().UTC().Add(time.Hour))
+		require.NoError(t, err)
+		assert.Equal(t, int64(2), deleted)
+		id5, err := store.Append(ctx, s1, Event{Type: TypeUserMessage})
+		require.NoError(t, err)
+		ev5, err := store.Get(ctx, s1, id5)
+		require.NoError(t, err)
+		assert.Equal(t, int64(5), ev5.Sequence, "sequences are never reused, even when the log is emptied")
+
+		// Idempotency keys of deleted events are freed on every adapter:
+		// reusing the key appends a FRESH event at the next sequence.
+		keyed, err := store.AppendIfAbsent(ctx, s1, "retention-key", Event{Type: TypeUserMessage})
+		require.NoError(t, err)
+		deleted, err = store.DeleteOlderThan(ctx, s1, time.Now().UTC().Add(time.Hour))
+		require.NoError(t, err)
+		assert.Equal(t, int64(2), deleted) // ev5 + the keyed event
+		reused, err := store.AppendIfAbsent(ctx, s1, "retention-key", Event{Type: TypeUserMessage})
+		require.NoError(t, err)
+		assert.NotEqual(t, keyed, reused, "a deleted event's idempotency key must append fresh, not return the deleted ID")
+		ev6, err := store.Get(ctx, s1, reused)
+		require.NoError(t, err)
+		assert.Equal(t, int64(7), ev6.Sequence, "the fresh event continues the sequence, no reuse")
+
+		// Unknown session deletes nothing.
+		deleted, err = store.DeleteOlderThan(ctx, p+"nope", cutoff)
+		require.NoError(t, err)
+		assert.Equal(t, int64(0), deleted)
+	})
 }

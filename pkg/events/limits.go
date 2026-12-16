@@ -20,6 +20,8 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strings"
+	"time"
 )
 
 // DefaultMaxPayloadBytes is the inline payload size limit used when
@@ -42,7 +44,8 @@ type payloadRef struct {
 // checkpoint State in a distinct path namespace (key
 // "<escaped sessionID>/chk/<escaped checkpointID>") so a caller-set EventID
 // like "chk_X" can never alias checkpoint "X"; GetCheckpoint returns the
-// stored form as-is. All other methods delegate unchanged.
+// stored form as-is. DeleteOlderThan removes offloaded objects with their
+// deleted events; the remaining methods delegate unchanged.
 type LimitingStore struct {
 	inner           EventStore
 	objects         ObjectStore
@@ -107,6 +110,48 @@ func (s *LimitingStore) deleteOrphanedOffload(ctx context.Context, storedID, pro
 	if offloadKey != "" && storedID != processedID {
 		_ = s.objects.Delete(ctx, offloadKey)
 	}
+}
+
+// DeleteOlderThan implements EventStore. Offloaded payloads are deleted WITH
+// their events: $ref keys are collected via paged Read before delegating the
+// delete, then removed best-effort (orphan-cleanup stance — a failed object
+// Delete leaves an orphan, never a failed retention pass).
+func (s *LimitingStore) DeleteOlderThan(ctx context.Context, sessionID string, cutoff time.Time) (int64, error) {
+	var refs []string
+	after := int64(0)
+	keyPrefix := url.PathEscape(sessionID) + "/"
+	for {
+		page, err := s.inner.Read(ctx, sessionID, after, maxReadLimit)
+		if err != nil {
+			return 0, fmt.Errorf("read events for retention in session %q: %w", sessionID, err)
+		}
+		for _, ev := range page {
+			after = ev.Sequence
+			if !ev.Timestamp.Before(cutoff) {
+				continue
+			}
+			// Only genuine offload stubs qualify: offload fires strictly above
+			// the inline limit under this session's key prefix. An inline
+			// payload merely containing $ref/size ($ref is a JSON-Schema
+			// keyword) must never hand a live object's key to Delete.
+			var ref payloadRef
+			if err := json.Unmarshal(ev.Payload, &ref); err == nil &&
+				ref.Size > s.maxPayloadBytes && strings.HasPrefix(ref.Ref, keyPrefix) {
+				refs = append(refs, ref.Ref)
+			}
+		}
+		if len(page) < maxReadLimit {
+			break
+		}
+	}
+	deleted, err := s.inner.DeleteOlderThan(ctx, sessionID, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	for _, ref := range refs {
+		_ = s.objects.Delete(ctx, ref)
+	}
+	return deleted, nil
 }
 
 // Read implements EventStore.

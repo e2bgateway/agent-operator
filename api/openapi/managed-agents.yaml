@@ -119,6 +119,30 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "500":
           $ref: "#/components/responses/InternalError"
+    delete:
+      operationId: deleteEventsOlderThan
+      summary: Delete events strictly older than a timestamp (retention)
+      description: >-
+        Deletes events with timestamp strictly older than before, regardless
+        of visibility, and returns the deleted count. Sequences are never
+        reused or renumbered: reads skip the gaps and later appends continue
+        after the last assigned sequence. Checkpoints are untouched. Replay
+        older than the cutoff returns nothing. Offloaded payload objects are
+        deleted with their events (best-effort). Idempotent: a second call
+        with the same before returns 0.
+      parameters:
+        - $ref: "#/components/parameters/Before"
+      responses:
+        "200":
+          description: retention applied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalError"
   /v1/sessions/{session}/events/{eventId}:
     parameters:
       - $ref: "#/components/parameters/Session"
@@ -249,6 +273,16 @@ components:
         type: integer
         format: int64
         default: 0
+    Before:
+      name: before
+      in: query
+      required: true
+      description: >-
+        RFC3339 timestamp; events strictly older than this are deleted.
+        Missing or invalid values are rejected with 400.
+      schema:
+        type: string
+        format: date-time
     Visibility:
       name: visibility
       in: query
@@ -268,7 +302,7 @@ components:
         default: user
   responses:
     BadRequest:
-      description: invalid JSON body, event type, visibility, namespace or query parameter
+      description: invalid JSON body, event type, visibility, namespace, before or query parameter
       content:
         application/json:
           schema:
@@ -330,7 +364,9 @@ components:
         sequence:
           type: integer
           format: int64
-          description: per-stream monotonically increasing, server-assigned.
+          description: >-
+            per-stream monotonically increasing, server-assigned; never
+            reused. Retention deletes may leave gaps.
         type:
           type: string
         timestamp:
@@ -377,6 +413,14 @@ components:
             with afterSequence set to this value to advance past
             fully-filtered pages. Omitted when the raw page is empty
             (end of stream).
+    DeleteResponse:
+      type: object
+      required: [deleted]
+      properties:
+        deleted:
+          type: integer
+          format: int64
+          description: number of events deleted (0 on an idempotent repeat).
     Checkpoint:
       type: object
       properties:

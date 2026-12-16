@@ -747,33 +747,44 @@ produced by the task controller on runtimeRef task success when the runtime
 still resolves (§4); constants for not-yet-produced types
 (assistant.thinking/tool/harness) exist for forward compatibility.
 
-The seven-method `EventStore` contract (`store.go`):
+The eight-method `EventStore` contract (`store.go`):
 
 - `Append` / `AppendIfAbsent` — sequence monotonic per session from 1;
   a non-empty idempotencyKey makes Append idempotent too (a hit returns the
   existing EventID, no duplicate); a caller-set EventID already present is
   rejected with `ErrDuplicateEventID`.
 - `Read(afterSequence, limit)` — ascending; limit ≤ 0 defaults to 100, capped
-  at 1000.
+  at 1000; skips sequence gaps left by retention deletes.
 - `Get` — `ErrEventNotFound` sentinel.
 - `CreateCheckpoint` / `GetCheckpoint` — latest-wins upsert; none → (nil, nil).
 - `Subscribe(afterSequence)` — buffered channel (64), replay-then-live,
   skip-on-full (consumers backfill via Read), closed on ctx.Done.
+- `DeleteOlderThan(cutoff)` — retention: deletes events with Timestamp
+  strictly older than cutoff (visibility-agnostic), returns the count.
+  Sequences are never reused or renumbered; checkpoints and live subscribers
+  are untouched; idempotent (a repeat returns 0).
 
 A shared contract test suite (`contract_test.go`) exercises every adapter
 against the same semantics.
 
 ### Backends
 
-- **memory** (`memory.go`) — in-process, mutex-guarded; dense sequences give
-  O(1) Read slicing and an eventID→index map gives O(1) Get; payloads cloned
-  on write/read. Dev/e2e default. Lost on Pod restart.
+- **memory** (`memory.go`) — in-process, mutex-guarded; an ordered slice with
+  binary-search Read (sequences may gap after retention) and an eventID→index
+  map gives O(1) Get; payloads cloned on write/read. The sequence counter
+  survives deletes; idempotency keys of deleted events are dropped (matching
+  postgres, where the row's unique index frees the key). Dev/e2e default.
+  Lost on Pod restart.
 - **postgres** (`postgres.go`, `lib/pq`) — durable. Schema auto-migrated
   (IF NOT EXISTS): `agent_events` (PK session_id+sequence, partial unique
-  idempotency index, unique event_id index) and `agent_checkpoints`. Append
+  idempotency index, unique event_id index), `agent_checkpoints` and
+  `agent_event_sequences` (per-session sequence high-water mark). Append
   runs in a transaction with a per-session advisory lock serializing
-  sequence assignment; idempotent appends use ON CONFLICT DO NOTHING +
-  existing-ID lookup; SQLSTATE 40001 retried ≤ 3. Subscribe delivers via
+  sequence assignment: seq = GREATEST(MAX(sequence), high-water)+1, and the
+  high-water advances only on committed inserts — retention deletes never
+  cause sequence reuse, and idempotency hits never skip a number. Idempotent
+  appends use ON CONFLICT DO NOTHING + existing-ID lookup; SQLSTATE 40001
+  retried ≤ 3. Subscribe delivers via
   LISTEN/NOTIFY (AFTER INSERT trigger `pg_notify('agent_events', session_id)`)
   with a 500ms fallback poll (listener outage / lost notification) and
   drain-until-short-page replay (backlogs > 1000 events arrive in one wake).
@@ -800,7 +811,15 @@ offloaded to an ObjectStore under
 alias a checkpoint object). Idempotency hits clean up freshly offloaded
 orphans; caller-set IDs are pre-checked so a rejected duplicate never
 overwrites the stored object. Checkpoints are latest-wins: superseded
-offloaded objects are left to store-level cleanup.
+offloaded objects are left to store-level cleanup. `DeleteOlderThan` collects
+the `$ref` keys of doomed events via paged Read before delegating the delete
+(stubs validated against the offload invariant: size above the inline limit
+and this session's key prefix, so an inline `$ref`-lookalike payload can
+never delete a live object), then removes the objects best-effort — artifacts
+are deleted WITH their events; a failed object Delete leaves an orphan,
+never a failed retention pass (same stance as orphan cleanup). Checkpoint
+objects are not enumerated by retention (`artifactRetentionSeconds` remains
+a reserved independent window).
 
 The only ObjectStore adapter today is filesystem (`objectstore.go`: atomic
 temp-file+rename Put, path-traversal validation, defense-in-depth containment
@@ -824,6 +843,7 @@ Routes (`pkg/events/api.go`; OpenAPI 3.0: `api/openapi/managed-agents.yaml`):
 ```
 POST /v1/sessions/{session}/events            append → 201 {eventId, sequence}
 GET  /v1/sessions/{session}/events            ?afterSequence=&limit=&visibility= → {events}
+DELETE /v1/sessions/{session}/events          ?before=RFC3339 (required) → 200 {deleted}
 GET  /v1/sessions/{session}/events/{eventId}  one event | 404 (unfiltered)
 GET  /v1/sessions/{session}/stream            SSE (?afterSequence=&visibility=)
 POST /v1/sessions/{session}/checkpoint        latest-wins upsert → 201
@@ -839,7 +859,7 @@ keys are `sess_<UID>` and legacy names round-trip through URL escaping — an
 embedded `/` cannot alias another stream since the namespace never contains
 one. Event types must be non-empty without whitespace (the set is
 extensible); visibility is user|internal; negative afterSequence/limit → 400;
-caller-set eventId reuse → 409. Append→Get and CreateCheckpoint→Get are
+missing/invalid `before` on DELETE → 400; caller-set eventId reuse → 409. Append→Get and CreateCheckpoint→Get are
 documented non-atomic pairs (append-only immutability makes event retries
 safe; checkpoint responses are advisory under concurrent writers).
 
@@ -855,6 +875,16 @@ intentionally unfiltered (direct reference).
 No producer emits `internal` events yet (harness, PR2), so the default
 changes no observable behavior today; this is a read filter, not access
 control — authentication remains Phase 4.
+
+Retention boundaries (`DeleteOlderThan`, consumed by the session controller
+in a follow-up): deletion creates sequence gaps — status pointers
+(`eventSequence`/`lastEventID`) stay monotonic and are never rewritten by
+retention; `Read`/replay older than the cutoff returns nothing, while
+afterSequence cursors keep working across gaps. Deletion is
+visibility-agnostic and idempotent; checkpoints and live Subscribe channels
+are unaffected. Offloaded payload objects are deleted with their events
+(best-effort, LimitingStore); `retention.artifactRetentionSeconds` remains a
+reserved independent window — no artifact enumeration exists yet.
 
 No authentication until Phase 4 (capability tokens); the rendered
 `agent-event-api-ingress` NetworkPolicy is the boundary until then — only

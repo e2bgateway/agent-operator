@@ -103,6 +103,10 @@ func (s *toggleEventStore) Subscribe(ctx context.Context, sessionID string, afte
 	return s.inner.Subscribe(ctx, sessionID, afterSequence)
 }
 
+func (s *toggleEventStore) DeleteOlderThan(ctx context.Context, sessionID string, cutoff time.Time) (int64, error) {
+	return s.inner.DeleteOlderThan(ctx, sessionID, cutoff)
+}
+
 // suiteRuntimeURL holds the current test's protocol-server URL. Every
 // runtime dispatcher's RuntimeURLFor reads it, so stale reconcilers left on
 // the shared manager resolve to the live server instead of a closed

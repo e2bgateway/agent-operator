@@ -97,7 +97,8 @@ type HTTPStore struct {
 	client  *http.Client
 
 	// UnaryTimeout bounds each unary call (Append/AppendIfAbsent/Read/Get/
-	// CreateCheckpoint/GetCheckpoint) independently of the caller's context.
+	// CreateCheckpoint/GetCheckpoint/DeleteOlderThan) independently of the
+	// caller's context.
 	// Defaults to DefaultUnaryTimeout; set <=0 to disable (caller ctx only).
 	// It does NOT apply to Subscribe, whose SSE stream is long-lived.
 	UnaryTimeout time.Duration
@@ -245,6 +246,29 @@ func (s *HTTPStore) GetCheckpoint(ctx context.Context, sessionID string) (*Check
 	default:
 		return nil, fmt.Errorf("get checkpoint for session %q: status %d: %s", sessionID, code, apiErrorMessage(data))
 	}
+}
+
+// DeleteOlderThan implements EventStore over DELETE events?before=<RFC3339>.
+// The cutoff is sent with nanosecond precision (still valid RFC3339) so the
+// strictly-older-than boundary survives the round trip.
+func (s *HTTPStore) DeleteOlderThan(ctx context.Context, sessionID string, cutoff time.Time) (int64, error) {
+	q := url.Values{}
+	q.Set("before", cutoff.UTC().Format(time.RFC3339Nano))
+	code, data, err := s.do(ctx, http.MethodDelete, s.sessionURL(sessionID, "events", q), nil)
+	if err != nil {
+		return 0, fmt.Errorf("delete events older than %s in session %q: %w", cutoff.Format(time.RFC3339Nano), sessionID, err)
+	}
+	if code != http.StatusOK {
+		return 0, fmt.Errorf("delete events older than %s in session %q: status %d: %s",
+			cutoff.Format(time.RFC3339Nano), sessionID, code, apiErrorMessage(data))
+	}
+	var out struct {
+		Deleted int64 `json:"deleted"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return 0, fmt.Errorf("decode delete response for session %q: %w", sessionID, err)
+	}
+	return out.Deleted, nil
 }
 
 // Subscribe implements EventStore over SSE. The returned channel is buffered
