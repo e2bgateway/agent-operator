@@ -456,7 +456,11 @@ Reconcile order and semantics (all verified in `session_lifecycle.go`):
   until task activity in ALL configurations: the explicit-resume
   (generation-bump) wake is disabled, and pre-pause `status.lastActiveTime`
   is cleared (on a pause publish, and on a spec-change pass while Paused)
-  so it cannot count as fresh — wake-on-task still resumes.
+  so it cannot count as fresh — wake-on-task still resumes. A task activity
+  touch racing a non-resumable flip-pass can be cleared by the
+  generation-bump activity clear; a conflict-retried touch re-lands after
+  the hold publish (the session wakes on a later pass), while a lost
+  best-effort touch leaves it Paused until the next task.
   `execution.interruptible=false` gates interrupt tasks (§11).
 - **Resuming** is persisted as an intermediate phase but emits no event; the
   subsequent Running publish emits `session.resumed`. An intermediate
@@ -959,9 +963,12 @@ persisted snapshot remains the fallback after env deletion.
 `initial:<UID>`, payload `{"message": ...}`) BEFORE the first Running
 publish, on both the sandbox and no-sandbox paths. A store failure returns
 an error for controller backoff retry without demoting the phase (it is
-not a lifecycle event); AppendIfAbsent dedupes resume re-attempts. The
-once-per-session guarantee holds within the retention window: after the
-sweep deletes the `initial:<UID>` event its idempotency key is freed, so a
+not a lifecycle event); AppendIfAbsent dedupes resume re-attempts. On a
+first-pass no-sandbox session the enqueue runs before the first publish, so
+the initial `user.message` can be stored ahead of `session.created`; the
+store contract imposes no cross-type ordering. The once-per-session
+guarantee holds within the retention window: after the sweep deletes the
+`initial:<UID>` event its idempotency key is freed, so a
 later pause/resume re-enqueues the message. With `execution.autoStart=false`
 the post-sandbox publish is Paused (emitting `session.paused`) until first
 task activity; the pause is a real pause, not a suppressed start.

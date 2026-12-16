@@ -215,6 +215,12 @@ Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
   Sequence the current `eventSequence`. A failed write is best-effort (30s
   requeue) and never demotes the phase. Harness conversation-state checkpoints
   (`checkpointEveryTurns`) arrive with PR2.
+- **A non-resumable flip-pass can clear a racing activity touch**: a task
+  touch landing between the flip-pass's Get and its status write is cleared
+  by the generation-bump activity clear (the conflicted pass re-runs and
+  clears again). A conflict-retried usage touch re-lands after the hold
+  publish and wakes the session on a later pass; a lost best-effort touch
+  leaves it Paused until the next task — self-healing, never a stuck state.
 - **Event visibility is a read filter, not access control**: reads and streams
   take `?visibility=user|internal|all` (default `user` hides internal events;
   unknown values → 400). Filtering lives in the API handlers — list pages may
