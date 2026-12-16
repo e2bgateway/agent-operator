@@ -314,6 +314,91 @@ func TestStreamMultilineDataAndReconnect(t *testing.T) {
 	}
 }
 
+// A 4xx stream response is permanent: the error is reported once, both
+// channels close, and no reconnect is attempted.
+func TestStream4xxTerminal(t *testing.T) {
+	var mu sync.Mutex
+	reqs := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/sessions/{session}/stream", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reqs++
+		mu.Unlock()
+		writeTestJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid visibility"})
+	})
+	srv := newFakeEventAPI(t, mux)
+	c := NewClientFromInterfaces(fake.NewSimpleClientset(), srv.URL)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	evCh, errCh := c.StreamEvents(ctx, "default", "s1", 0, WithStreamVisibility("bogus"))
+	select {
+	case err := <-errCh:
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "400")
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for the terminal stream error")
+	}
+	select {
+	case _, ok := <-evCh:
+		require.False(t, ok, "event channel must close on a terminal error")
+	case <-time.After(3 * time.Second):
+		t.Fatal("event channel did not close after the terminal error")
+	}
+	for range errCh {
+		t.Fatal("a terminal error must be reported exactly once")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, 1, reqs, "a 4xx must not be retried")
+}
+
+// A 5xx stream response keeps the existing reconnect backoff: the error is
+// reported and the next connection delivers events.
+func TestStream5xxReconnects(t *testing.T) {
+	var mu sync.Mutex
+	reqs := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/sessions/{session}/stream", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reqs++
+		n := reqs
+		mu.Unlock()
+		if n == 1 {
+			writeTestJSON(w, http.StatusInternalServerError, map[string]string{"error": "boom"})
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		data, _ := json.Marshal(testEvent)
+		_, _ = fmt.Fprintf(w, "id: 1\ndata: %s\n\n", data)
+		flusher.Flush()
+		<-r.Context().Done()
+	})
+	srv := newFakeEventAPI(t, mux)
+	c := NewClientFromInterfaces(fake.NewSimpleClientset(), srv.URL)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	evCh, errCh := c.StreamEvents(ctx, "default", "s1", 0)
+	select {
+	case err := <-errCh:
+		require.Contains(t, err.Error(), "500")
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for the 500 report")
+	}
+	select {
+	case ev := <-evCh:
+		require.Equal(t, "evt_1", ev.EventID)
+	case <-time.After(5 * time.Second):
+		t.Fatal("5xx must keep reconnecting")
+	}
+	cancel()
+	for range evCh {
+	}
+	for range errCh {
+	}
+}
+
 func TestStreamEventsWithoutEventAPIURL(t *testing.T) {
 	c := NewClientFromInterfaces(fake.NewSimpleClientset(), "")
 	evCh, errCh := c.StreamEvents(t.Context(), "default", "s1", 0)

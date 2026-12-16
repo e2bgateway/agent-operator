@@ -33,6 +33,10 @@ import (
 // ErrEventNotFound is returned by GetEvent when the event does not exist (404).
 var ErrEventNotFound = errors.New("event not found")
 
+// errStreamTerminal marks a permanent (4xx) stream failure: reconnecting
+// cannot succeed, so stream reports it and stops.
+var errStreamTerminal = errors.New("terminal stream error")
+
 const (
 	// streamBuffer sizes the StreamEvents channels; deliveries to a full
 	// event buffer are skipped (backfill via ReadEvents).
@@ -151,8 +155,10 @@ func (c *Client) GetEvent(ctx context.Context, ns, session, eventID string) (Eve
 // full buffer are skipped — backfill via ReadEvents. Dropped connections are
 // re-established with exponential backoff (250ms→5s, half-jitter), resuming
 // after the last observed sequence; connection failures are reported
-// non-blockingly on the error channel. Both channels close when ctx is done.
-// Visibility defaults to the server's user-only filter; see WithStreamVisibility.
+// non-blockingly on the error channel. Both channels close when ctx is done
+// or on a permanent (4xx) stream failure, which is reported once and never
+// retried. Visibility defaults to the server's user-only filter; see
+// WithStreamVisibility.
 func (c *Client) StreamEvents(ctx context.Context, ns, session string, afterSequence int64, opts ...StreamOption) (<-chan Event, <-chan error) {
 	var o streamOptions
 	for _, opt := range opts {
@@ -211,8 +217,9 @@ func (c *Client) GetCheckpoint(ctx context.Context, ns, session string) (*Checkp
 }
 
 // stream maintains the SSE connection until ctx is done, reconnecting with
-// the last observed sequence after drops. visibility ("" = server default)
-// is sent on every connection, including reconnects.
+// the last observed sequence after drops. A permanent (4xx) failure stops the
+// loop after reporting the error. visibility ("" = server default) is sent on
+// every connection, including reconnects.
 func (c *Client) stream(ctx context.Context, ns, session string, after int64, visibility string, ch chan Event, errCh chan error) {
 	last := after
 	var bo reconnectBackoff
@@ -224,6 +231,9 @@ func (c *Client) stream(ctx context.Context, ns, session string, after int64, vi
 			select {
 			case errCh <- err:
 			default:
+			}
+			if errors.Is(err, errStreamTerminal) {
+				return // permanent failure: StreamEvents' defers close both channels
 			}
 		}
 		if gotFrame {
@@ -259,6 +269,10 @@ func (c *Client) streamOnce(ctx context.Context, ns, session string, after int64
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, maxFrameBytes))
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+			return last, gotFrame, fmt.Errorf("%w: stream session %q: status %d: %s",
+				errStreamTerminal, session, resp.StatusCode, apiErrorMessage(data))
+		}
 		return last, gotFrame, fmt.Errorf("stream session %q: status %d: %s", session, resp.StatusCode, apiErrorMessage(data))
 	}
 
