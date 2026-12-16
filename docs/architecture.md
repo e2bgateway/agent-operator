@@ -1056,7 +1056,10 @@ skip it; `artifactRetentionSeconds` stays reserved (no artifact enumeration).
   (interrupting an already-paused session is a no-op success); a legacy
   session is refused with "session is not event-mode". A session with
   `execution.interruptible=false` fails the interrupt task terminally
-  (TaskFailed "session is not interruptible"): no event, no pause.
+  (TaskFailed "session is not interruptible") regardless of the retry
+  budget: no event, no pause. The conflict-retried pause update guards on
+  the re-read session: UID mismatch requeues, live non-interruptible refuses
+  terminally, terminal desiredState skips the pause (interrupt succeeds).
 
 These tasks never dispatch to a runtime: they succeed once the event is
 durably stored, with `{eventId, sequence, sessionRef}` as output

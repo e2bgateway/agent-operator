@@ -790,6 +790,12 @@ func (r *AgentTaskReconciler) finishOrRetry(ctx context.Context, t *agentv1alpha
 		}
 		return ctrl.Result{RequeueAfter: time.Duration(backoff) * time.Second}, nil
 	}
+	return r.finishTask(ctx, t, sess, finalPhase, condType, msg)
+}
+
+// finishTask terminates the task unconditionally (no retry budget): final
+// phase + CompletionTime + condition, status write, callback, activity touch.
+func (r *AgentTaskReconciler) finishTask(ctx context.Context, t *agentv1alpha1.AgentTask, sess *agentv1alpha1.AgentSession, finalPhase, condType, msg string) (ctrl.Result, error) {
 	now := metav1.Now()
 	t.Status.Phase = finalPhase
 	t.Status.CompletionTime = &now
@@ -872,16 +878,26 @@ func (r *AgentTaskReconciler) aggregateSessionUsage(ctx context.Context, sess *a
 	}
 }
 
+// touchSession refreshes session activity (wake-on-task), re-reading and
+// re-applying on conflict so a racing session-controller write cannot drop
+// the touch. Best-effort: the final error is ignored; the next task re-touches.
 func (r *AgentTaskReconciler) touchSession(ctx context.Context, sess *agentv1alpha1.AgentSession) {
 	if sess == nil {
 		return
 	}
-	now := metav1.Now()
-	sess.Status.LastActiveTime = &now
-	if !sess.IsEventMode() {
-		sess.Status.Phase = agentv1alpha1.SessionPhaseActive
-	}
-	_ = r.Client.Status().Update(ctx, sess) // best-effort; next task re-touches
+	nn := types.NamespacedName{Name: sess.Name, Namespace: sess.Namespace}
+	_ = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var cur agentv1alpha1.AgentSession
+		if err := r.Client.Get(ctx, nn, &cur); err != nil {
+			return err
+		}
+		now := metav1.Now()
+		cur.Status.LastActiveTime = &now
+		if !cur.IsEventMode() {
+			cur.Status.Phase = agentv1alpha1.SessionPhaseActive
+		}
+		return r.Client.Status().Update(ctx, &cur)
+	})
 }
 
 func (r *AgentTaskReconciler) SetupWithManager(mgr ctrl.Manager) error {

@@ -223,9 +223,10 @@ Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
 - **A lost best-effort activity touch delays wake-on-task**: wake-on-task
   compares lastActiveTime against the pause boundary (lastPauseTime), so
   pre-pause activity never wakes a held non-resumable session and post-pause
-  touches survive re-publishes. A touch lost to a conflict leaves the
-  session Paused until the next task re-touches — self-healing, never a
-  stuck state.
+  touches survive re-publishes. The touch is conflict-retried (bounded
+  re-read + re-apply); only after the retries exhaust does it stay
+  best-effort — the session stays Paused until the next task re-touches,
+  self-healing, never a stuck state.
 - **Event visibility is a read filter, not access control**: reads and streams
   take `?visibility=user|internal|all` (default `user` hides internal events;
   unknown values → 400). Filtering lives in the API handlers — list pages may
