@@ -991,12 +991,14 @@ transition INTO Paused or a true terminal (Cancelled/Completed/Expired) the
 controller stores `Checkpoint{checkpointId: "ckpt_<UID>_<phase>", sequence:
 status.eventSequence, state: {phase, lastEventId, sessionName}}` via
 `CreateCheckpoint` (latest-wins upsert; the deterministic ID makes re-attempts
-idempotent) and sets `status.lastCheckpointID`. A missing checkpoint retries on
-the 30s cadence — in the terminal short-circuit and on Paused steady-state
-re-publishes — independently of the callback retry (both requeues merge). A
-terminal append retried after store recovery (`retryTerminalAppend`) refreshes
-the anchor unconditionally, so a checkpoint written at the pre-terminal
-sequence is replaced with the terminal sequence/state.
+idempotent) and sets `status.lastCheckpointID`. A missing or failed checkpoint
+(`CheckpointReady=False`) retries on the 30s cadence — in the terminal
+short-circuit and on Paused steady-state re-publishes — independently of the
+callback retry (both requeues merge); a refresh with an unchanged pointer and
+True condition skips the status write. A terminal append retried after store
+recovery (`retryTerminalAppend`) refreshes the anchor unconditionally, so a
+checkpoint written at the pre-terminal sequence is replaced with the terminal
+sequence/state.
 Failure is best-effort and never demotes the phase; Events==nil/legacy skips
 it. Harness conversation-state checkpoints (`checkpointEveryTurns`) remain PR2.
 

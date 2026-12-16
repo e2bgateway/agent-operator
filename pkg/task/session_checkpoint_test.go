@@ -18,12 +18,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 	"github.com/e2bgateway/agent-operator/pkg/events"
@@ -97,6 +102,10 @@ func TestEnsureSessionCheckpointStoreFailure(t *testing.T) {
 	require.NoError(t, r.Client.Get(context.Background(), types.NamespacedName{Name: s.Name, Namespace: "default"}, &live))
 	require.Empty(t, live.Status.LastCheckpointID)
 	require.Equal(t, agentv1alpha1.SessionPhasePaused, live.Status.Phase)
+	cond := meta.FindStatusCondition(live.Status.Conditions, agentv1alpha1.ConditionCheckpointReady)
+	require.NotNil(t, cond, "failure must mark CheckpointReady=False")
+	require.Equal(t, metav1.ConditionFalse, cond.Status)
+	require.Equal(t, "CheckpointFailed", cond.Reason)
 }
 
 // Unit: Events==nil skips checkpoint production entirely.
@@ -240,4 +249,140 @@ func TestSessionCheckpointPauseAndTerminal(t *testing.T) {
 	require.Equal(t, live.Status.EventSequence, cp.Sequence)
 	require.NoError(t, json.Unmarshal(cp.State, &state))
 	require.Equal(t, agentv1alpha1.SessionPhaseCompleted, state["phase"])
+}
+
+// checkpointFailStore wraps a live store with CreateCheckpoint failure
+// injection; appends and reads delegate unchanged.
+type checkpointFailStore struct {
+	events.EventStore
+	fail bool
+}
+
+var _ events.EventStore = (*checkpointFailStore)(nil)
+
+func (s *checkpointFailStore) CreateCheckpoint(ctx context.Context, key string, cp events.Checkpoint) error {
+	if s.fail {
+		return errors.New("checkpoint store down")
+	}
+	return s.EventStore.CreateCheckpoint(ctx, key, cp)
+}
+
+// countSessionStatusWrites wraps the client counting AgentSession status writes.
+func countSessionStatusWrites(c client.WithWatch, n *atomic.Int32) client.WithWatch {
+	return interceptor.NewClient(c, interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, inner client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if _, ok := obj.(*agentv1alpha1.AgentSession); ok {
+				n.Add(1)
+			}
+			return inner.Status().Update(ctx, obj, opts...)
+		},
+	})
+}
+
+// Refresh-gap regression: the post-terminal-append checkpoint refresh fails
+// with lastCheckpointID already set (a pre-terminal anchor). The failure must
+// mark CheckpointReady=False and requeue; once the store heals, the next
+// terminal pass refreshes the anchor to the terminal sequence even though the
+// pointer is set.
+func TestTerminalCheckpointRefreshFailureRetries(t *testing.T) {
+	s := hardeningSession("ckgap-sess", agentv1alpha1.SessionPhaseRunning)
+	s.Spec.DesiredState = agentv1alpha1.DesiredStateCancelled
+	s.Status.EventSequence = 3
+	s.Status.LastEventID = "ev3"
+	s.Status.LastCheckpointID = "ckpt_" + string(s.UID) + "_Paused"
+	mem := events.NewMemoryStore()
+	for _, ty := range []string{events.TypeSessionCreated, events.TypeSandboxProvisioning, events.TypeSessionStarted} {
+		_, err := mem.Append(context.Background(), sessionStreamKey(s), events.Event{Type: ty, Producer: "agent-operator"})
+		require.NoError(t, err)
+	}
+	require.NoError(t, mem.CreateCheckpoint(context.Background(), sessionStreamKey(s), events.Checkpoint{
+		CheckpointID: s.Status.LastCheckpointID, Sequence: 3, State: []byte(`{"phase":"Paused"}`),
+	}))
+	store := &checkpointFailStore{EventStore: mem, fail: true}
+	c := g4SessionClient(t, s, hardeningAgent("ckgap-sess-agent"), hardeningReadyEnv("ckgap-sess-env"))
+	r := &AgentSessionReconciler{Client: c, Scheme: hardeningScheme(t), Events: store}
+
+	// Terminal pass: the append lands but the checkpoint refresh fails.
+	res, err := r.Reconcile(context.Background(), ctrlRequest(s.Name))
+	require.NoError(t, err)
+	require.Equal(t, 30*time.Second, res.RequeueAfter)
+	live := g4GetSession(t, c, s.Name)
+	require.Equal(t, agentv1alpha1.SessionPhaseCancelled, live.Status.Phase)
+	require.Equal(t, "ckpt_"+string(s.UID)+"_Paused", live.Status.LastCheckpointID,
+		"a failed refresh keeps the old pointer")
+	cond := meta.FindStatusCondition(live.Status.Conditions, agentv1alpha1.ConditionCheckpointReady)
+	require.NotNil(t, cond, "refresh failure must mark CheckpointReady=False")
+	require.Equal(t, metav1.ConditionFalse, cond.Status)
+	require.Equal(t, "CheckpointFailed", cond.Reason)
+
+	// Store heals: the next terminal pass must refresh the stale anchor.
+	store.fail = false
+	res, err = r.Reconcile(context.Background(), ctrlRequest(s.Name))
+	require.NoError(t, err)
+	require.Zero(t, res.RequeueAfter)
+	live = g4GetSession(t, c, s.Name)
+	require.Equal(t, "ckpt_"+string(s.UID)+"_Cancelled", live.Status.LastCheckpointID)
+	require.True(t, meta.IsStatusConditionTrue(live.Status.Conditions, agentv1alpha1.ConditionCheckpointReady))
+	cp, err := mem.GetCheckpoint(context.Background(), sessionStreamKey(live))
+	require.NoError(t, err)
+	require.NotNil(t, cp)
+	require.Equal(t, live.Status.EventSequence, cp.Sequence)
+	require.Greater(t, cp.Sequence, int64(3), "the anchor must advance to the terminal sequence")
+}
+
+// Paused steady-state: a failed checkpoint (pointer set, CheckpointReady=False)
+// is re-attempted on the next re-publish, not only a missing one.
+func TestPausedSteadyStateRetriesFailedCheckpoint(t *testing.T) {
+	s := hardeningSession("ckps-sess", agentv1alpha1.SessionPhasePaused)
+	s.Spec.DesiredState = agentv1alpha1.DesiredStatePaused
+	s.Status.EventSequence = 4
+	s.Status.LastEventID = "ev4"
+	s.Status.LastCheckpointID = "ckpt_" + string(s.UID) + "_Paused"
+	meta.SetStatusCondition(&s.Status.Conditions, metav1.Condition{
+		Type: agentv1alpha1.ConditionCheckpointReady, Status: metav1.ConditionFalse,
+		Reason: "CheckpointFailed", Message: "store down", ObservedGeneration: s.Generation,
+	})
+	mem := events.NewMemoryStore()
+	c := g4SessionClient(t, s, hardeningAgent("ckps-sess-agent"), hardeningReadyEnv("ckps-sess-env"))
+	r := &AgentSessionReconciler{Client: c, Scheme: hardeningScheme(t), Events: mem}
+	res, err := r.Reconcile(context.Background(), ctrlRequest(s.Name))
+	require.NoError(t, err)
+	require.Zero(t, res.RequeueAfter)
+	live := g4GetSession(t, c, s.Name)
+	require.Equal(t, agentv1alpha1.SessionPhasePaused, live.Status.Phase)
+	require.True(t, meta.IsStatusConditionTrue(live.Status.Conditions, agentv1alpha1.ConditionCheckpointReady))
+	cp, err := mem.GetCheckpoint(context.Background(), sessionStreamKey(live))
+	require.NoError(t, err)
+	require.NotNil(t, cp, "the failed checkpoint must be re-attempted")
+	require.Equal(t, int64(4), cp.Sequence)
+}
+
+// No-op skip: a success with an unchanged pointer and an already-True
+// condition upserts the checkpoint (latest-wins) but issues no status write.
+func TestEnsureSessionCheckpointSkipsNoOpWrite(t *testing.T) {
+	r, s := liveCheckpointSession(t, "ckptnoop-sess", agentv1alpha1.SessionPhaseCompleted, 9, "evt_xyz")
+	var updates atomic.Int32
+	r.Client = countSessionStatusWrites(r.Client.(client.WithWatch), &updates)
+	require.NoError(t, r.ensureSessionCheckpoint(context.Background(), s))
+	require.Equal(t, int32(1), updates.Load(), "first success persists pointer + condition")
+	require.True(t, meta.IsStatusConditionTrue(s.Status.Conditions, agentv1alpha1.ConditionCheckpointReady))
+
+	require.NoError(t, r.ensureSessionCheckpoint(context.Background(), s))
+	require.Equal(t, int32(1), updates.Load(), "unchanged pointer + True condition must skip the status write")
+	cp, err := r.Events.GetCheckpoint(context.Background(), sessionStreamKey(s))
+	require.NoError(t, err)
+	require.NotNil(t, cp)
+	require.Equal(t, int64(9), cp.Sequence, "the latest-wins upsert still runs")
+}
+
+// Backfill: a set pointer without the condition (pre-upgrade state) still
+// writes once to record CheckpointReady=True.
+func TestEnsureSessionCheckpointBackfillsCondition(t *testing.T) {
+	r, s := liveCheckpointSession(t, "ckptbf-sess", agentv1alpha1.SessionPhaseCompleted, 9, "evt_xyz")
+	s.Status.LastCheckpointID = "ckpt_" + string(s.UID) + "_Completed"
+	var updates atomic.Int32
+	r.Client = countSessionStatusWrites(r.Client.(client.WithWatch), &updates)
+	require.NoError(t, r.ensureSessionCheckpoint(context.Background(), s))
+	require.Equal(t, int32(1), updates.Load(), "pointer without the condition must write once")
+	require.True(t, meta.IsStatusConditionTrue(s.Status.Conditions, agentv1alpha1.ConditionCheckpointReady))
 }

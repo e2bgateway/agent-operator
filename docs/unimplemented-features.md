@@ -208,8 +208,9 @@ Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
   drops the retry marker.
 - **Lifecycle checkpoints are event-stream anchors, not conversation state**:
   the session controller writes a checkpoint on transitions into
-  Paused/Cancelled/Completed/Expired and retries a missing one on the 30s
-  cadence (terminal short-circuit / Paused steady-state re-publishes). The ID
+  Paused/Cancelled/Completed/Expired and retries a missing or failed one
+  (`CheckpointReady=False`) on the 30s cadence (terminal short-circuit /
+  Paused steady-state re-publishes). The ID
   is deterministic (`ckpt_<UID>_<phase>`) so a re-attempt is an idempotent
   latest-wins upsert; State carries `{phase, lastEventId, sessionName}` and
   Sequence the current `eventSequence`. A failed write is best-effort (30s

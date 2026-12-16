@@ -72,7 +72,8 @@ Implemented: dual-track lifecycle (§4 below), desiredState
 Running/Paused/Cancelled/Completed, environmentRef, execution (presence opts into
 event-mode), runtimeRef (overrides the agent's runtime for tasks bound to
 this session, §3), sandbox status, event pointers, token usage aggregation,
-expiryTime snapshot, EventStoreReady condition, cleanup finalizer,
+expiryTime snapshot, EventStoreReady/CheckpointReady conditions, cleanup
+finalizer,
 input.initialMessage (enqueued as user.message at first Running),
 execution.autoStart/interruptible/resumable gates (§4), callback
 (terminal-event POST, §4), lifecycle checkpoints (status.lastCheckpointID, §4),
@@ -275,9 +276,9 @@ Binding rules (each pinned by envtest):
   anchoring event replay — `ckpt_<UID>_<phase>` (deterministic, latest-wins
   upsert), Sequence = current `eventSequence`, State =
   `{phase, lastEventId, sessionName}` — and sets `status.lastCheckpointID`.
-  A missing checkpoint retries on the 30s cadence in the terminal
-  short-circuit and on Paused steady-state re-publishes, independently of the
-  callback retry. Best-effort: failure never demotes the phase;
+  A missing or failed checkpoint (`CheckpointReady=False`) retries on the 30s
+  cadence in the terminal short-circuit and on Paused steady-state
+  re-publishes, independently of the callback retry. Best-effort: failure never demotes the phase;
   Events==nil/legacy skips it. Harness conversation-state checkpoints
   (`checkpointEveryTurns`) remain PR2.
 - **Watches**: ManagedAgent/AgentEnvironment changes map to referencing

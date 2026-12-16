@@ -45,6 +45,10 @@ const (
 	// event store. False means an append failed; the session is demoted to a
 	// recoverable Failed phase and retried until the store recovers.
 	ConditionEventStoreReady = "EventStoreReady"
+	// ConditionCheckpointReady reports whether the lifecycle checkpoint anchor
+	// is current. False means the last checkpoint write failed; the 30s retry
+	// re-attempts it even when status.lastCheckpointID is already set.
+	ConditionCheckpointReady = "CheckpointReady"
 )
 
 type AgentSessionSpec struct {

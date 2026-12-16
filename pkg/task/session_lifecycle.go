@@ -178,15 +178,16 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 		}
 		// Lifecycle checkpoint: anchor event replay on transitions INTO
 		// Paused or a true terminal, and on Paused steady-state re-publishes
-		// while the checkpoint is still missing (a failed transition attempt
-		// retries here; terminal steady states retry in the short-circuit).
-		// Switch on the PUBLISHED phase: an append failure may have demoted
-		// the target to Failed, which must not produce a checkpoint.
-		// Best-effort — failure never demotes the phase, only requeues.
+		// while the checkpoint is still missing or failed (a failed transition
+		// attempt retries here; terminal steady states retry in the
+		// short-circuit). Switch on the PUBLISHED phase: an append failure may
+		// have demoted the target to Failed, which must not produce a
+		// checkpoint. Best-effort — failure never demotes the phase, only
+		// requeues.
 		switch s.Status.Phase {
 		case agentv1alpha1.SessionPhasePaused, agentv1alpha1.SessionPhaseCancelled,
 			agentv1alpha1.SessionPhaseCompleted, agentv1alpha1.SessionPhaseExpired:
-			if oldPhase != s.Status.Phase || (s.Status.Phase == agentv1alpha1.SessionPhasePaused && s.Status.LastCheckpointID == "") {
+			if oldPhase != s.Status.Phase || (s.Status.Phase == agentv1alpha1.SessionPhasePaused && checkpointPending(s)) {
 				if err := r.ensureSessionCheckpoint(ctx, s); err != nil {
 					after = mergeRequeue(after, 30*time.Second)
 				}
@@ -505,7 +506,7 @@ func (r *AgentSessionReconciler) retryTerminalAppend(ctx context.Context, s *age
 	}
 	// The failed pass may have checkpointed at the pre-terminal sequence;
 	// refresh the anchor latest-wins now that the pointers advanced.
-	// Best-effort: failure keeps the condition/requeue stance unchanged.
+	// Best-effort: failure marks CheckpointReady=False for the 30s retry.
 	if err := r.ensureSessionCheckpoint(ctx, s); err != nil {
 		log.FromContext(ctx).Error(err, "terminal checkpoint refresh failed", "session", s.Name)
 	}
