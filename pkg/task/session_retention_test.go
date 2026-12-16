@@ -101,7 +101,7 @@ func TestEventSessionRetentionSweep(t *testing.T) {
 	appendRetentionMarker(t, key, "ret-old-1", old)
 	appendRetentionMarker(t, key, "ret-old-2", old)
 	appendRetentionMarker(t, key, "ret-fresh", time.Now())
-	wakeSession(t, "ret-sess", "default")
+	wakeObject(t, &agentv1alpha1.AgentSession{Name: "ret-sess", Namespace: "default"})
 
 	eventually(t, 30*time.Second, func() bool {
 		markers := retentionMarkers(t, key)
@@ -130,7 +130,7 @@ func TestEventSessionRetentionSweepTerminal(t *testing.T) {
 	require.Positive(t, seq)
 
 	appendRetentionMarker(t, key, "rett-old", time.Now().Add(-time.Hour))
-	wakeSession(t, "rett-sess", "default")
+	wakeObject(t, &agentv1alpha1.AgentSession{Name: "rett-sess", Namespace: "default"})
 	eventually(t, 30*time.Second, func() bool {
 		return !slices.Contains(retentionMarkers(t, key), "rett-old")
 	})

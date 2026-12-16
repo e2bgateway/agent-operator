@@ -31,7 +31,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/scheme"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 	pkgruntime "github.com/e2bgateway/agent-operator/pkg/runtime"
@@ -187,23 +186,6 @@ func taskPhase(t *testing.T, name string) string {
 	return got.Status.Phase
 }
 
-// wakeTask nudges the task reconciler with a metadata-only annotation patch
-// so a poll observes a mock-runtime state change without waiting out the 5s
-// pollInterval requeue. Best-effort; the requeue remains the fallback.
-func wakeTask(t *testing.T, name, ns string) {
-	t.Helper()
-	var task agentv1alpha1.AgentTask
-	if err := k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: ns}, &task); err != nil {
-		return
-	}
-	patch := client.MergeFrom(task.DeepCopy())
-	if task.Annotations == nil {
-		task.Annotations = map[string]string{}
-	}
-	task.Annotations[testWakeAnnotation] = time.Now().UTC().Format(time.RFC3339Nano)
-	_ = k8sClient.Patch(ctx, &task, patch)
-}
-
 // TestTaskDeletionCancelsRuntime must stay the first envtest that registers
 // an AgentTaskReconciler: later tests leave stale reconcilers on the shared
 // manager whose fake runtimes are closed, and those would race this one to
@@ -253,7 +235,7 @@ func TestRunningTaskAgentDeleted(t *testing.T) {
 	require.NoError(t, k8sClient.Delete(ctx, pod))
 	// The task controller watches neither pods nor agents: wake the poll now
 	// instead of waiting out the 5s pollInterval requeue.
-	wakeTask(t, "task-orphan", "default")
+	wakeObject(t, &agentv1alpha1.AgentTask{Name: "task-orphan", Namespace: "default"})
 
 	eventually(t, 30*time.Second, func() bool {
 		phase := taskPhase(t, "task-orphan")

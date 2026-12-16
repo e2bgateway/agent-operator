@@ -218,9 +218,41 @@ func eventually(t *testing.T, timeout time.Duration, cond func() bool) {
 	t.Fatal("condition not met within timeout")
 }
 
+// consistently fails if cond ever returns false within d (poll 100ms) —
+// the negative counterpart of eventually for stability assertions.
+func consistently(t *testing.T, d time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		if !cond() {
+			t.Fatal("condition became false within the stability window")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
 // testWakeAnnotation is a test-only metadata poke: patching it wakes the
 // object's reconciler immediately. No production code reads this key.
 const testWakeAnnotation = "agent.managed.io/test-wake"
+
+// wakeObject nudges obj's reconciler with a metadata-only annotation patch
+// (generation unchanged, so spec-driven semantics are untouched). Best-effort:
+// a Get failure means the object is genuinely absent — nothing to wake; on any
+// error the periodic requeue remains the fallback.
+func wakeObject[T client.Object](t *testing.T, obj T) {
+	t.Helper()
+	if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+		return
+	}
+	patch := client.MergeFrom(obj.DeepCopyObject().(client.Object))
+	ann := obj.GetAnnotations()
+	if ann == nil {
+		ann = map[string]string{}
+	}
+	ann[testWakeAnnotation] = time.Now().UTC().Format(time.RFC3339Nano)
+	obj.SetAnnotations(ann)
+	_ = k8sClient.Patch(ctx, obj, patch)
+}
 
 // pokeStatus applies mutate to the live version of obj and writes its status,
 // re-Getting and retrying on conflict. Reconcilers on the shared manager write

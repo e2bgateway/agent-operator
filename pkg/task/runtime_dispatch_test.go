@@ -704,7 +704,7 @@ func TestLegacyDispatchUnchanged(t *testing.T) {
 	eventually(t, 20*time.Second, func() bool { return taskPhase(t, "rlg-task") == agentv1alpha1.TaskPhaseRunning })
 	f.complete("rlg-task", pkgruntime.TaskStatus{Phase: pkgruntime.TaskSucceeded, Output: json.RawMessage(`{"ok":true}`)})
 	// Wake the poll so the completion is observed without the 5s requeue.
-	wakeTask(t, "rlg-task", "default")
+	wakeObject(t, &agentv1alpha1.AgentTask{Name: "rlg-task", Namespace: "default"})
 	eventually(t, 20*time.Second, func() bool { return taskPhase(t, "rlg-task") == agentv1alpha1.TaskPhaseSucceeded })
 
 	done := getTaskObj(t, "rlg-task")

@@ -15,6 +15,7 @@
 package task
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -26,6 +27,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 	"github.com/e2bgateway/agent-operator/pkg/events"
@@ -151,7 +153,7 @@ func TestSessionCallbackPostsTerminalEvent(t *testing.T) {
 
 	// Steady-state re-publishes (metadata wakes) must not re-POST.
 	for range 3 {
-		wakeSession(t, "scb1-sess", "default")
+		wakeObject(t, &agentv1alpha1.AgentSession{Name: "scb1-sess", Namespace: "default"})
 		time.Sleep(300 * time.Millisecond)
 	}
 	select {
@@ -190,6 +192,159 @@ func TestSessionCallbackRetryOnFailure(t *testing.T) {
 		return callbackFailedCond(getSession(t, "scb2-sess")) == nil
 	})
 	require.GreaterOrEqual(t, len(posts), 2, "the retry must re-POST after the receiver heals")
+}
+
+// Unit: a persistently failing callback retry keeps the exact 30s cadence —
+// CallbackFailed stays True, the terminal phase is untouched.
+func TestSessionCallbackRetryCadence(t *testing.T) {
+	var code atomic.Int32
+	code.Store(http.StatusInternalServerError)
+	posts := make(chan callbackPost, 8)
+	srv := newCallbackServer(t, &code, posts)
+
+	s := hardeningSession("cbcad-sess", agentv1alpha1.SessionPhaseCompleted)
+	s.Spec.Callback = &agentv1alpha1.SessionCallback{URL: srv.URL}
+	s.Status.Conditions = []metav1.Condition{{
+		Type: agentv1alpha1.ConditionCallbackFailed, Status: metav1.ConditionTrue,
+		Reason: "CallbackFailed", Message: "prior failure", LastTransitionTime: metav1.Now(),
+	}}
+	c := g4SessionClient(t, s)
+	r := &AgentSessionReconciler{Client: c, Scheme: hardeningScheme(t), Events: events.NewMemoryStore()}
+	live := g4GetSession(t, c, s.Name)
+	res, err := r.retrySessionCallback(context.Background(), live)
+	require.NoError(t, err)
+	require.Equal(t, 30*time.Second, res.RequeueAfter, "persistent failure must requeue on the 30s cadence")
+	require.Equal(t, metav1.ConditionTrue, callbackFailedCond(live).Status)
+	require.Equal(t, agentv1alpha1.SessionPhaseCompleted, live.Status.Phase, "callback failure must never change the phase")
+	require.Len(t, posts, 1, "the retry must re-POST exactly once per pass")
+}
+
+// Unit: removing spec.callback from a terminal session with CallbackFailed=True
+// clears the condition on the retry pass — no requeue, no POST, clear persisted.
+func TestSessionCallbackRetryClearsWhenDeconfigured(t *testing.T) {
+	var code atomic.Int32
+	code.Store(http.StatusOK)
+	posts := make(chan callbackPost, 8)
+	newCallbackServer(t, &code, posts)
+
+	s := hardeningSession("cbclr-sess", agentv1alpha1.SessionPhaseCompleted)
+	s.Spec.Callback = nil // deconfigured after the failure
+	s.Status.Conditions = []metav1.Condition{{
+		Type: agentv1alpha1.ConditionCallbackFailed, Status: metav1.ConditionTrue,
+		Reason: "CallbackFailed", Message: "prior failure", LastTransitionTime: metav1.Now(),
+	}}
+	c := g4SessionClient(t, s)
+	r := &AgentSessionReconciler{Client: c, Scheme: hardeningScheme(t), Events: events.NewMemoryStore()}
+	live := g4GetSession(t, c, s.Name)
+	res, err := r.retrySessionCallback(context.Background(), live)
+	require.NoError(t, err)
+	require.Zero(t, res.RequeueAfter, "a deconfigured callback must not requeue")
+	require.Nil(t, callbackFailedCond(live), "the condition must be cleared")
+	require.Nil(t, callbackFailedCond(g4GetSession(t, c, s.Name)), "the clear must be persisted")
+	select {
+	case p := <-posts:
+		t.Fatalf("deconfigured callback must not POST: %+v", p)
+	default:
+	}
+}
+
+// Terminal breadth: desiredState=Cancelled delivers ONE session.cancelled
+// POST with the exact body contract (empty events filter delivers all).
+func TestSessionCallbackPostsCancelled(t *testing.T) {
+	skipWithoutEnvtest(t)
+	var code atomic.Int32
+	code.Store(http.StatusOK)
+	posts := make(chan callbackPost, 8)
+	srv := newCallbackServer(t, &code, posts)
+
+	newCallbackSessionFixture(t, "scb4", "10.1.11.4", &agentv1alpha1.SessionCallback{URL: srv.URL})
+	setDesiredState(t, "scb4-sess", agentv1alpha1.DesiredStateCancelled)
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, "scb4-sess").Status.Phase == agentv1alpha1.SessionPhaseCancelled
+	})
+
+	var post callbackPost
+	select {
+	case post = <-posts:
+	case <-time.After(10 * time.Second):
+		t.Fatal("cancelled callback never received")
+	}
+	require.Equal(t, http.MethodPost, post.method)
+	live := getSession(t, "scb4-sess")
+	require.Equal(t, map[string]any{
+		"sessionName":   "scb4-sess",
+		"sessionId":     live.Status.SessionID,
+		"phase":         agentv1alpha1.SessionPhaseCancelled,
+		"eventType":     events.TypeSessionCancelled,
+		"eventSequence": float64(live.Status.EventSequence),
+		"lastEventId":   live.Status.LastEventID,
+	}, post.body)
+	require.Nil(t, callbackFailedCond(live), "successful callback must not set CallbackFailed")
+}
+
+// Terminal breadth: env lifecycle.maxLifetimeSeconds=1 expires the session
+// (from Starting — the 1s lifetime elapses before the sandbox is Ready) and
+// the Expired transition delivers ONE session.expired POST.
+func TestSessionCallbackPostsExpired(t *testing.T) {
+	skipWithoutEnvtest(t)
+	var code atomic.Int32
+	code.Store(http.StatusOK)
+	posts := make(chan callbackPost, 8)
+	srv := newCallbackServer(t, &code, posts)
+
+	createSandboxTemplate(t, "scb5-tmpl", "default")
+	cleanupTemplate(t, "scb5-tmpl", "default")
+	cleanupEnv(t, "scb5-env", "default")
+	one := int64(1)
+	env := &agentv1alpha1.AgentEnvironment{
+		Name: "scb5-env", Namespace: "default",
+		Spec: agentv1alpha1.AgentEnvironmentSpec{
+			Sandbox:   &agentv1alpha1.EnvironmentSandbox{TemplateRef: corev1.LocalObjectReference{Name: "scb5-tmpl"}},
+			Lifecycle: &agentv1alpha1.EnvironmentLifecycle{MaxLifetimeSeconds: &one},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, env))
+	eventually(t, 30*time.Second, func() bool {
+		var live agentv1alpha1.AgentEnvironment
+		return k8sClient.Get(ctx, types.NamespacedName{Name: "scb5-env", Namespace: "default"}, &live) == nil &&
+			live.Status.Phase == agentv1alpha1.PhaseReady
+	})
+	createSessionAgent(t, "scb5")
+	cleanupAgent(t, "scb5-agent", "default")
+	cleanupSession(t, "scb5-sess", "default")
+	s := &agentv1alpha1.AgentSession{
+		Name: "scb5-sess", Namespace: "default",
+		Spec: agentv1alpha1.AgentSessionSpec{
+			AgentRef:       corev1.LocalObjectReference{Name: "scb5-agent"},
+			EnvironmentRef: &corev1.LocalObjectReference{Name: "scb5-env"},
+			Callback:       &agentv1alpha1.SessionCallback{URL: srv.URL},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, s))
+	// maxLifetime=1s: expiry lands on the next pass after the snapshot; wake
+	// passes so it does not wait out the Starting poll requeue.
+	eventually(t, 30*time.Second, func() bool {
+		wakeObject(t, &agentv1alpha1.AgentSession{Name: "scb5-sess", Namespace: "default"})
+		return getSession(t, "scb5-sess").Status.Phase == agentv1alpha1.SessionPhaseExpired
+	})
+
+	var post callbackPost
+	select {
+	case post = <-posts:
+	case <-time.After(10 * time.Second):
+		t.Fatal("expired callback never received")
+	}
+	require.Equal(t, http.MethodPost, post.method)
+	live := getSession(t, "scb5-sess")
+	require.Equal(t, map[string]any{
+		"sessionName":   "scb5-sess",
+		"sessionId":     live.Status.SessionID,
+		"phase":         agentv1alpha1.SessionPhaseExpired,
+		"eventType":     events.TypeSessionExpired,
+		"eventSequence": float64(live.Status.EventSequence),
+		"lastEventId":   live.Status.LastEventID,
+	}, post.body)
+	require.Nil(t, callbackFailedCond(live), "successful callback must not set CallbackFailed")
 }
 
 // Events filter: a callback subscribed only to session.cancelled receives

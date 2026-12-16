@@ -154,10 +154,14 @@ func TestPolicyPreservesEnvironmentNetworkPolicy(t *testing.T) {
 	// Force a second reconcile: recreate the ghost and poke the policy; the
 	// ghost must go again while the environment NP still survives.
 	require.NoError(t, k8sClient.Create(ctx, newGhost()))
-	var cur agentv1alpha1.AgentPolicy
-	require.NoError(t, k8sClient.Get(ctx, types.NamespacedName{Name: "keep-pol", Namespace: ns}, &cur))
-	cur.Annotations = map[string]string{"test/poke": "1"}
-	require.NoError(t, k8sClient.Update(ctx, &cur))
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var cur agentv1alpha1.AgentPolicy
+		if err := k8sClient.Get(ctx, types.NamespacedName{Name: "keep-pol", Namespace: ns}, &cur); err != nil {
+			return err
+		}
+		cur.Annotations = map[string]string{"test/poke": "1"}
+		return k8sClient.Update(ctx, &cur)
+	}))
 	eventually(t, 15*time.Second, func() bool {
 		var np networkingv1.NetworkPolicy
 		return k8sClient.Get(ctx, ghostNN, &np) != nil

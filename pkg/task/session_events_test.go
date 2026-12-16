@@ -279,7 +279,7 @@ func TestEventSessionEventStoreRecoveryWithoutSpecChange(t *testing.T) {
 	// the recovery reconcile immediately (generation unchanged; the 30s
 	// failure requeue remains the fallback).
 	suiteEventStore.failAppend.Store(false)
-	wakeSession(t, "evrs-sess", "default")
+	wakeObject(t, &agentv1alpha1.AgentSession{Name: "evrs-sess", Namespace: "default"})
 	eventually(t, 40*time.Second, func() bool {
 		live := getSession(t, "evrs-sess")
 		cond := eventStoreReadyCond(live)
@@ -316,7 +316,7 @@ func TestEventSessionTerminalAppendRetriedAfterStoreRecovery(t *testing.T) {
 	// the terminal-append retry immediately (generation unchanged; the 30s
 	// failure requeue remains the fallback).
 	suiteEventStore.failAppend.Store(false)
-	wakeSession(t, "tars-sess", "default")
+	wakeObject(t, &agentv1alpha1.AgentSession{Name: "tars-sess", Namespace: "default"})
 	eventually(t, 40*time.Second, func() bool {
 		live := getSession(t, "tars-sess")
 		cond := eventStoreReadyCond(live)
@@ -390,7 +390,7 @@ func TestEventSessionUsageAggregation(t *testing.T) {
 		eventually(t, 30*time.Second, func() bool { return taskPhase(t, name) == agentv1alpha1.TaskPhaseRunning })
 		f.complete(name, pkgruntime.TaskStatus{Phase: pkgruntime.TaskSucceeded, Usage: &usage})
 		// Wake the poll so the completion is observed without the 5s requeue.
-		wakeTask(t, name, "default")
+		wakeObject(t, &agentv1alpha1.AgentTask{Name: name, Namespace: "default"})
 		eventually(t, 30*time.Second, func() bool { return taskPhase(t, name) == agentv1alpha1.TaskPhaseSucceeded })
 	}
 	runTask("evu-task1", pkgruntime.Usage{InputTokens: 11, OutputTokens: 7})
