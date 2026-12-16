@@ -83,6 +83,24 @@ func TestAgentSessionSchema(t *testing.T) {
 			},
 		},
 		{
+			Scenario: "event-mode session accepted with desiredState=Completed",
+			Build: func() *agentv1alpha1.AgentSession {
+				return &agentv1alpha1.AgentSession{
+					Name: "cmp", Namespace: ns.Name,
+					Spec: agentv1alpha1.AgentSessionSpec{
+						AgentRef:       corev1.LocalObjectReference{Name: "a"},
+						EnvironmentRef: &corev1.LocalObjectReference{Name: "env"},
+						DesiredState:   "Completed",
+					},
+				}
+			},
+			Check: func(t *testing.T, s *agentv1alpha1.AgentSession) {
+				if s.Spec.DesiredState != "Completed" {
+					t.Fatalf("desiredState must stay Completed, got %q", s.Spec.DesiredState)
+				}
+			},
+		},
+		{
 			Scenario: "out-of-enum desiredState rejected",
 			Build: func() *agentv1alpha1.AgentSession {
 				return &agentv1alpha1.AgentSession{

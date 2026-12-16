@@ -36,9 +36,6 @@ boundary.
   hardened (redaction + offload), but no component creates checkpoints from
   agent state, `status.lastCheckpointID` is never set, and
   `harness.recovery` (restart-from-checkpoint) is inert.
-- **`Completed` session phase**: reserved terminal phase; only a harness can
-  drive a session to Completed. The constant exists and the terminal
-  short-circuit handles it, but no transition produces it today.
 - **Session input/retention/callback behavior**: `input.initialMessage` is
   recorded (create-session fills it) but never enqueued as an event;
   `retention.eventRetentionSeconds`/`artifactRetentionSeconds` and
@@ -105,7 +102,7 @@ additive.
 | `AgentSession.spec.execution` sub-fields | presence opts into event-mode; mode/streamProtocol/interruptible/resumable/autoStart do not change behavior |
 | `AgentSession.spec.retention`, `.callback` | reserved (Phase 3) |
 | `AgentSession.status.lastCheckpointID` | never set (no checkpoint producer) |
-| `AgentSession` phase `Completed`, `Pausing` | Completed is harness-driven (Phase 3); Pausing is counted by quota aggregation but the state machine pauses directly (no intermediate publish) |
+| `AgentSession` phase `Pausing` | counted by quota aggregation but the state machine pauses directly (no intermediate publish) |
 | `AgentTask.spec.priority` | recorded, not used for ordering (Phase 5) |
 | `AgentTask.spec.execution.interrupt` | implemented with limits: appends `session.interrupted` + sets desiredState=Paused; there is no harness mid-run cancellation to perform (Phase 3); interrupting a Paused session is a no-op success; legacy sessions are refused |
 | `AgentTool.spec.version` | recorded/snapshotted only |
@@ -205,6 +202,9 @@ completed-history summary below. Still open:
 
 ### Completed history (summary)
 
+- **Phase 3 (in progress)**: `desiredState=Completed` drives the terminal
+  `Completed` phase (client/harness-driven; `session.completed` event,
+  terminal exemption + append retry, excluded from `concurrentSessions`).
 - **Phase 0/1 minors (10/10)**: CI bundle drift gate; example
   newline; CheckSessionQuota merged into CheckSessionAdmission (+1 concurrent
   slot semantics pinned); NP-delete ownerRef verification; ConditionReady

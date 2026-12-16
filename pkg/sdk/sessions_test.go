@@ -86,6 +86,23 @@ func TestInterrupt(t *testing.T) {
 	require.Equal(t, "sess1", task.Spec.SessionRef.Name)
 }
 
+func TestCompleteSession(t *testing.T) {
+	kc := fake.NewSimpleClientset(&agentv1alpha1.AgentSession{
+		ObjectMeta: metav1.ObjectMeta{Name: "sess1", Namespace: "default"},
+		Spec: agentv1alpha1.AgentSessionSpec{
+			AgentRef:     corev1.LocalObjectReference{Name: "agent1"},
+			DesiredState: agentv1alpha1.DesiredStateRunning,
+		},
+	})
+	c := NewClientFromInterfaces(kc, "")
+	sess, err := c.CompleteSession(context.Background(), "default", "sess1")
+	require.NoError(t, err)
+	require.Equal(t, agentv1alpha1.DesiredStateCompleted, sess.Spec.DesiredState)
+	got, err := c.GetSession(context.Background(), "default", "sess1")
+	require.NoError(t, err)
+	require.Equal(t, agentv1alpha1.DesiredStateCompleted, got.Spec.DesiredState)
+}
+
 func TestWaitForSessionPhase(t *testing.T) {
 	kc := fake.NewSimpleClientset(&agentv1alpha1.AgentSession{
 		ObjectMeta: metav1.ObjectMeta{Name: "sess1", Namespace: "default"},

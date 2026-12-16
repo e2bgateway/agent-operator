@@ -27,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/util/retry"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 )
@@ -67,6 +68,22 @@ func (c *Client) CreateSession(ctx context.Context, ns, agentName string, opts .
 // GetSession fetches an AgentSession by name.
 func (c *Client) GetSession(ctx context.Context, ns, name string) (*agentv1alpha1.AgentSession, error) {
 	return c.kube.AgentV1alpha1().AgentSessions(ns).Get(ctx, name, metav1.GetOptions{})
+}
+
+// CompleteSession declaratively completes a session (desiredState=Completed).
+// The session controller publishes the terminal Completed phase.
+func (c *Client) CompleteSession(ctx context.Context, ns, name string) (*agentv1alpha1.AgentSession, error) {
+	var out *agentv1alpha1.AgentSession
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		sess, err := c.GetSession(ctx, ns, name)
+		if err != nil {
+			return err
+		}
+		sess.Spec.DesiredState = agentv1alpha1.DesiredStateCompleted
+		out, err = c.kube.AgentV1alpha1().AgentSessions(ns).Update(ctx, sess, metav1.UpdateOptions{})
+		return err
+	})
+	return out, err
 }
 
 // AppendMessage enqueues text on a session as an append-to-session AgentTask

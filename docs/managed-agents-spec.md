@@ -69,15 +69,15 @@ network.allowedDomains (egress gateway).
 ### AgentSession
 
 Implemented: dual-track lifecycle (§4 below), desiredState
-Running/Paused/Cancelled, environmentRef, execution (presence opts into
+Running/Paused/Cancelled/Completed, environmentRef, execution (presence opts into
 event-mode), runtimeRef (overrides the agent's runtime for tasks bound to
 this session, §3), sandbox status, event pointers, token usage aggregation,
 expiryTime snapshot, EventStoreReady condition, cleanup finalizer.
 
 Reserved: input.initialMessage (recorded, not enqueued),
 execution sub-fields (mode sync/asynchronous, streamProtocol, interruptible,
-resumable, autoStart), retention, callback, status.lastCheckpointID, phases
-Completed (harness-driven) and Pausing (counted by quota, never published).
+resumable, autoStart), retention, callback, status.lastCheckpointID, phase
+Pausing (counted by quota, never published).
 
 Legacy contract (unchanged): sessions without environmentRef/execution keep
 Active/Idle + ContextPath/BoundPod/LastActiveTime PVC continuity.
@@ -182,7 +182,7 @@ harness-only shape (no runtime image) is a Phase 3 additive change.
 Source: `pkg/task/session_lifecycle.go`, `session_controller.go`,
 `session_cleanup.go`. Event-mode is opted into by `environmentRef` or
 `execution` (`IsEventMode()`); `spec.desiredState` (Running default / Paused /
-Cancelled) is the declarative control.
+Cancelled / Completed) is the declarative control.
 
 ```
   create ─► Pending ─► Starting ─► Running
@@ -198,7 +198,7 @@ Cancelled) is the declarative control.
 
   terminal: Cancelled (desiredState=Cancelled, bypasses all gates)
             Expired (status.expiryTime passed)
-            Completed (reserved — harness-driven, Phase 3)
+            Completed (desiredState=Completed, terminal)
 ```
 
 Binding rules (each pinned by envtest):
@@ -214,9 +214,10 @@ Binding rules (each pinned by envtest):
   (re-gating would let competing sessions demote each other forever). The
   check adds one concurrent slot for the not-yet-counted caller;
   `hard.sessions` compares `used > hard` (the caller object already exists).
-- **Cancel is terminal and never starved** — it runs before any resolution
-  or quota. **Pause keeps the sandbox** and is reachable regardless of env
-  readiness.
+- **Cancel/Complete are terminal and never starved** —
+  `desiredState=Cancelled/Completed` publishes the terminal phase before any
+  resolution or quota. **Pause keeps the sandbox** and is reachable
+  regardless of env readiness.
 - **Idle wake**: idle auto-pause resolves session spec > agent
   sessionDefaults > env lifecycle and applies on every Running path. An
   idle-paused session (Paused, desiredState still Running) wakes on task
@@ -240,7 +241,8 @@ Binding rules (each pinned by envtest):
 - **Event integration**: lifecycle events are appended BEFORE the status
   write on every phase change (§5); append failure → EventStoreReady=False +
   recoverable Failed (30s retry), with a terminal exemption for
-  Cancelled/Expired (published best-effort, retried after store recovery).
+  Cancelled/Completed/Expired (published best-effort, retried after store
+  recovery).
   Status pointers only advance.
 - **Watches**: ManagedAgent/AgentEnvironment changes map to referencing
   event-mode sessions, so reference loss is observed immediately;
@@ -440,7 +442,7 @@ Detailed scope, reserved-field inventory and declared limitations:
 
 - **Phase 3** — platform-harness (inline `spec.harness`), Anthropic model
   adapter, assistant/tool event production, checkpoint-driven wake/recovery,
-  `Completed` phase, session input/retention/callback behavior.
+  session input/retention/callback behavior.
 - **Phase 4** — capability tokens + Event API authentication, credential
   projection enforcement, MCP tunnel, tool audit/approval state machine,
   domain egress enforcement, sandboxes quota.

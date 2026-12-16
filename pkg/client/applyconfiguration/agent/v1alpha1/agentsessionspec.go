@@ -40,7 +40,7 @@ type AgentSessionSpecApplyConfiguration struct {
 	// execution configures event-mode execution behavior.
 	Execution *SessionExecutionApplyConfiguration `json:"execution,omitempty"`
 	// desiredState is the declarative lifecycle control: Running (default),
-	// Paused, or Cancelled.
+	// Paused, Cancelled, or Completed (terminal).
 	DesiredState *string `json:"desiredState,omitempty"`
 	// retention configures event and artifact retention windows.
 	Retention *SessionRetentionApplyConfiguration `json:"retention,omitempty"`

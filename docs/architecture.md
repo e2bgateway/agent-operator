@@ -178,7 +178,7 @@ controller behavior yet — the full list is in
 | AgentRuntime | reusable runtime description: protocol (legacy-http/a2a/agentscope/custom), pod port or external endpoint (exactly one), per-protocol options, timeoutSeconds | conditions (Ready), observedGeneration |
 | AgentTool | tool registry entry: http / mcp / shell / builtin; enabled, approvalPolicy; version/capability/execution/audit recorded (capability/execution/audit not yet enforced) | ready, InvalidSpec condition; builtin policies rendered to toolserver config |
 | AgentTask | one-shot task: input (opaque RawExtension), retry, timeout, callback, environmentRef, execution (legacy / append-to-session / create-session, interrupt) | phase (Pending/Running/Succeeded/Failed/Timeout), attempts, output, usage, event pointers as output for session modes, conditions (QuotaExceeded/SessionNotRunning/EnvironmentNotReady/…) |
-| AgentSession | dual-track: legacy PVC continuity (Active/Idle) + event-mode state machine opted into via environmentRef/execution, driven by desiredState (Running/Paused/Cancelled); runtimeRef overrides the agent's runtime for bound tasks | phase (Pending/Starting/Running/Paused/Resuming, recoverable Failed, terminal Cancelled/Expired; Completed reserved), sandbox (name/phase/endpoint), event pointers (sessionID/eventSequence/lastEventID/lastCheckpointID), usage, expiryTime snapshot, conditions (incl. EventStoreReady) |
+| AgentSession | dual-track: legacy PVC continuity (Active/Idle) + event-mode state machine opted into via environmentRef/execution, driven by desiredState (Running/Paused/Cancelled/Completed); runtimeRef overrides the agent's runtime for bound tasks | phase (Pending/Starting/Running/Paused/Resuming, recoverable Failed, terminal Cancelled/Completed/Expired), sandbox (name/phase/endpoint), event pointers (sessionID/eventSequence/lastEventID/lastCheckpointID), usage, expiryTime snapshot, conditions (incl. EventStoreReady) |
 | AgentEnvironment | reusable execution environment: mode, sandbox templateRef, network boundary (allowedCIDRs enforced, allowedDomains recorded), lifecycle (idleTimeout/maxLifetime/cleanupPolicy); credentials/filesystem/resources recorded | phase (Ready/Degraded), sandboxTemplateReady, networkPolicyReady, conditions |
 | AgentRevision | immutable spec snapshot `<agent>-rev-<n>` (full ManagedAgentSpec JSON — new spec fields are covered automatically) | hash-deduplicated, pruned to revisionHistoryLimit |
 | AgentPolicy | selector + allowedTools whitelist + deniedTools + CIDR egress rules; allowedEgressDomains/session/harness/credentials/approvals recorded | appliedAgents; NetworkPolicies rendered |
@@ -386,7 +386,7 @@ Active/Idle phase (`session_controller.go`): ContextPath
 `/data/sessions/<name>`, idle after `spec.idleTimeoutSeconds`, BoundPod soft
 affinity. Sessions setting either field opt into the event-mode state machine
 (`session_lifecycle.go`), driven by `spec.desiredState`
-(Running/Paused/Cancelled):
+(Running/Paused/Cancelled/Completed):
 
 ```
   create ─► Pending ─► Starting ─► Running
@@ -403,7 +403,7 @@ affinity. Sessions setting either field opt into the event-mode state machine
 
   terminal: Cancelled (desiredState=Cancelled, bypasses all gates)
             Expired (expiryTime snapshot passed)
-            Completed (reserved — harness-driven, phase 3)
+            Completed (desiredState=Completed, terminal)
 ```
 
 Reconcile order and semantics (all verified in `session_lifecycle.go`):
@@ -411,8 +411,9 @@ Reconcile order and semantics (all verified in `session_lifecycle.go`):
 - The `agent.managed.io/session-cleanup` finalizer is added on first pass.
   Terminal phases short-circuit — except that a failed terminal lifecycle
   append is retried there after store recovery (`retryTerminalAppend`).
-- **Cancel first**: `desiredState=Cancelled` publishes Cancelled without
-  agent/env resolution or quota — cancel is never starved.
+- **Cancel/Complete first**: `desiredState=Cancelled` publishes Cancelled
+  and `desiredState=Completed` publishes Completed without agent/env
+  resolution or quota — terminal intent is never starved.
 - **Resolution**: agent (for `sessionDefaults`) then environment
   (`session.environmentRef` > `agent.environmentRef`). No environment
   resolved at all → Pending + NoEnvironment. Agent/env NotFound: an admitted
@@ -882,11 +883,12 @@ publish bootstraps `session.created`; idempotency key `<UID>:<phase>:<seq>`
 dedupes retries). Phase→event mapping: Starting→sandbox.provisioning,
 Running→session.started (session.resumed when coming from Paused/Resuming),
 Paused→session.paused, Cancelled→session.cancelled, Failed→session.failed,
-Expired→session.expired; Pending/Resuming/Completed emit none. Append failure
-sets `EventStoreReady=False` and demotes the session to a recoverable Failed
-with a 30s retry until the store recovers — except for the terminal targets
-Cancelled/Expired, which are published best-effort with the failure carried
-by the condition (terminal exemption); the terminal short-circuit retries the
+Expired→session.expired, Completed→session.completed; Pending/Resuming emit
+none. Append failure sets `EventStoreReady=False` and demotes the session to
+a recoverable Failed with a 30s retry until the store recovers — except for
+the terminal targets Cancelled/Completed/Expired, which are published
+best-effort with the failure carried by the condition (terminal exemption);
+the terminal short-circuit retries the
 failed append after store recovery (same idempotency key, dedupes) and flips
 EventStoreReady back to True. Status pointers only advance: a stale Get after
 an Append never regresses `eventSequence`/`lastEventID`. The expiry snapshot
@@ -917,8 +919,8 @@ durably stored, with `{eventId, sequence, sessionRef}` as output
 (+`sessionName` for create-session, `{"interrupted":true}` for interrupt).
 Quota admission and the Running/idle-wake session gate still apply; a session
 without an assigned `status.sessionID` requeues SessionNotRunning. Harness
-consumption of events (assistant/tool event production, checkpoints driving
-`Completed`) arrives with Phase 3.
+consumption of events (assistant/tool event production, checkpoints) arrives
+with Phase 3; a harness completes a session via `desiredState=Completed`.
 
 ## 12. Compatibility guarantees
 

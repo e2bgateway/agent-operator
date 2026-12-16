@@ -83,8 +83,7 @@ func newEventSessionFixture(t *testing.T, prefix, ip string) {
 }
 
 // Unit: the phase → event type mapping. Resuming is intermediate and emits
-// no event (the Running publish emits session.resumed); Pending/Completed
-// emit none either.
+// no event (the Running publish emits session.resumed); Pending emits none.
 func TestPhaseToEventType(t *testing.T) {
 	cases := []struct {
 		old, new, want string
@@ -100,7 +99,8 @@ func TestPhaseToEventType(t *testing.T) {
 		{agentv1alpha1.SessionPhaseRunning, agentv1alpha1.SessionPhaseFailed, events.TypeSessionFailed},
 		{agentv1alpha1.SessionPhaseRunning, agentv1alpha1.SessionPhaseExpired, events.TypeSessionExpired},
 		{agentv1alpha1.SessionPhaseFailed, agentv1alpha1.SessionPhaseRunning, events.TypeSessionStarted},
-		{agentv1alpha1.SessionPhaseRunning, agentv1alpha1.SessionPhaseCompleted, ""},
+		{agentv1alpha1.SessionPhaseRunning, agentv1alpha1.SessionPhaseCompleted, events.TypeSessionCompleted},
+		{agentv1alpha1.SessionPhasePaused, agentv1alpha1.SessionPhaseCompleted, events.TypeSessionCompleted},
 	}
 	for _, c := range cases {
 		require.Equal(t, c.want, phaseToEventType(c.old, c.new), "%s -> %s", c.old, c.new)

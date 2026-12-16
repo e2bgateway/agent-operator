@@ -27,6 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
+	"github.com/e2bgateway/agent-operator/pkg/events"
 )
 
 // Best-effort deletion of created objects at test end so
@@ -602,4 +603,24 @@ func TestEventSessionCancel(t *testing.T) {
 	eventually(t, 30*time.Second, func() bool {
 		return getSession(t, "cx-sess").Status.Phase == agentv1alpha1.SessionPhaseCancelled
 	})
+}
+
+// complete: desiredState=Completed drives the terminal Completed phase with
+// a session.completed event; a later desiredState=Running must not reopen it.
+func TestEventSessionDesiredStateCompleted(t *testing.T) {
+	skipWithoutEnvtest(t)
+	newEventSessionFixture(t, "cmp", "10.1.9.1")
+	live := getSession(t, "cmp-sess")
+	live.Spec.DesiredState = agentv1alpha1.DesiredStateCompleted
+	require.NoError(t, k8sClient.Update(ctx, live))
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, "cmp-sess").Status.Phase == agentv1alpha1.SessionPhaseCompleted
+	})
+	require.Contains(t, eventTypes(t, getSession(t, "cmp-sess")), events.TypeSessionCompleted)
+	// Terminal: a later desiredState=Running must NOT reopen it.
+	live = getSession(t, "cmp-sess")
+	live.Spec.DesiredState = agentv1alpha1.DesiredStateRunning
+	require.NoError(t, k8sClient.Update(ctx, live))
+	time.Sleep(2 * time.Second)
+	require.Equal(t, agentv1alpha1.SessionPhaseCompleted, getSession(t, "cmp-sess").Status.Phase)
 }

@@ -82,8 +82,8 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 	// publish appends the lifecycle event(s) BEFORE the status write and
 	// advances status.eventSequence/lastEventID. An append failure demotes
 	// the session to a recoverable Failed with EventStoreReady=False (30s
-	// requeue) — except for the terminal targets Cancelled/Expired, which
-	// are published best-effort with the failure carried by the condition
+	// requeue) — except for the terminal targets Cancelled/Completed/Expired,
+	// which are published best-effort with the failure carried by the condition
 	// (terminal exemption); the terminal short-circuit retries that
 	// append after store recovery (retryTerminalAppend). Events==nil skips
 	// the event path entirely (legacy behavior).
@@ -117,7 +117,7 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 			case appendErr != nil:
 				setEventStoreCond(metav1.ConditionFalse, "EventAppendFailed", appendErr.Error())
 				switch phase {
-				case agentv1alpha1.SessionPhaseCancelled, agentv1alpha1.SessionPhaseExpired:
+				case agentv1alpha1.SessionPhaseCancelled, agentv1alpha1.SessionPhaseCompleted, agentv1alpha1.SessionPhaseExpired:
 					// Terminal exemption: the target phase is published
 					// anyway — the event is best-effort and the condition
 					// carries the failure. Demoting a terminal transition to
@@ -149,6 +149,12 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 	// starved by quota admission or missing/degraded references.
 	if s.Spec.DesiredState == agentv1alpha1.DesiredStateCancelled {
 		return publish(agentv1alpha1.SessionPhaseCancelled, 0)
+	}
+
+	// Complete is terminal like Cancel: the declarative intent must not be
+	// starved by quota admission or missing/degraded references.
+	if s.Spec.DesiredState == agentv1alpha1.DesiredStateCompleted {
+		return publish(agentv1alpha1.SessionPhaseCompleted, 0)
 	}
 
 	// Resolve agent (for sessionDefaults) and environment up front so the
@@ -363,7 +369,7 @@ func (r *AgentSessionReconciler) retryTerminalAppend(ctx context.Context, s *age
 	}
 	et := phaseToEventType(s.Status.Phase, s.Status.Phase)
 	if et == "" {
-		return ctrl.Result{}, nil // Completed emits no lifecycle event
+		return ctrl.Result{}, nil // Pending/unknown phases emit no lifecycle event
 	}
 	var appendErr error
 	// Mirror publish's bootstrap: a store down since creation may have lost
@@ -442,9 +448,9 @@ func idleRequeue(s *agentv1alpha1.AgentSession, a *agentv1alpha1.ManagedAgent, e
 // phaseToEventType maps a phase transition to its lifecycle event type
 // Resuming is an intermediate state and deliberately emits no
 // event: the subsequent Running publish emits session.resumed, so a resume
-// waiting on its sandbox does not double-report. Pending and Completed emit
-// no lifecycle event either (admission/retention are not stream milestones;
-// session.created is appended separately by publish on the first pass).
+// waiting on its sandbox does not double-report. Pending emits no lifecycle
+// event either (admission is not a stream milestone; session.created is
+// appended separately by publish on the first pass).
 func phaseToEventType(oldPhase, newPhase string) string {
 	switch newPhase {
 	case agentv1alpha1.SessionPhaseRunning:
@@ -458,6 +464,8 @@ func phaseToEventType(oldPhase, newPhase string) string {
 		return events.TypeSessionPaused
 	case agentv1alpha1.SessionPhaseCancelled:
 		return events.TypeSessionCancelled
+	case agentv1alpha1.SessionPhaseCompleted:
+		return events.TypeSessionCompleted
 	case agentv1alpha1.SessionPhaseFailed:
 		return events.TypeSessionFailed
 	case agentv1alpha1.SessionPhaseExpired:

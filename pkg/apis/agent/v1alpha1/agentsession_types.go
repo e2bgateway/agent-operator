@@ -37,6 +37,7 @@ const (
 	DesiredStateRunning   = "Running"
 	DesiredStatePaused    = "Paused"
 	DesiredStateCancelled = "Cancelled"
+	DesiredStateCompleted = "Completed"
 
 	ConditionEnvironmentNotReady = "EnvironmentNotReady"
 	ConditionSessionNotRunning   = "SessionNotRunning"
@@ -68,8 +69,8 @@ type AgentSessionSpec struct {
 	// +optional
 	Execution *SessionExecution `json:"execution,omitempty"`
 	// desiredState is the declarative lifecycle control: Running (default),
-	// Paused, or Cancelled.
-	// +kubebuilder:validation:Enum=Running;Paused;Cancelled
+	// Paused, Cancelled, or Completed (terminal).
+	// +kubebuilder:validation:Enum=Running;Paused;Cancelled;Completed
 	// +kubebuilder:default=Running
 	// +optional
 	DesiredState string `json:"desiredState,omitempty"`

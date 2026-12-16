@@ -1340,11 +1340,12 @@ spec:
                 default: Running
                 description: |-
                   desiredState is the declarative lifecycle control: Running (default),
-                  Paused, or Cancelled.
+                  Paused, Cancelled, or Completed (terminal).
                 enum:
                 - Running
                 - Paused
                 - Cancelled
+                - Completed
                 type: string
               environmentRef:
                 description: |-
