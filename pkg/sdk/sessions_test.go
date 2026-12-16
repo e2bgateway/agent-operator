@@ -17,13 +17,16 @@ package sdk
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8stesting "k8s.io/client-go/testing"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
@@ -62,6 +65,27 @@ func TestWithExecution(t *testing.T) {
 	require.False(t, *got.Spec.Execution.AutoStart)
 	require.False(t, *got.Spec.Execution.Interruptible)
 	require.False(t, *got.Spec.Execution.Resumable)
+}
+
+func TestWithCallback(t *testing.T) {
+	kc := fake.NewSimpleClientset()
+	c := NewClientFromInterfaces(kc, "")
+	cb := &agentv1alpha1.SessionCallback{
+		URL:       "http://example/hook",
+		Events:    []string{"session.completed"},
+		SecretRef: &corev1.SecretKeySelector{Name: "cb-auth", Key: "token"},
+	}
+	sess, err := c.CreateSession(context.Background(), "default", "agent1", WithCallback(cb))
+	require.NoError(t, err)
+	require.Equal(t, cb, sess.Spec.Callback)
+
+	got, err := c.GetSession(context.Background(), "default", sess.Name)
+	require.NoError(t, err)
+	require.NotNil(t, got.Spec.Callback)
+	require.Equal(t, "http://example/hook", got.Spec.Callback.URL)
+	require.Equal(t, []string{"session.completed"}, got.Spec.Callback.Events)
+	require.Equal(t, "cb-auth", got.Spec.Callback.SecretRef.Name)
+	require.Equal(t, "token", got.Spec.Callback.SecretRef.Key)
 }
 
 func TestAppendMessageCreatesTask(t *testing.T) {
@@ -115,6 +139,36 @@ func TestCompleteSession(t *testing.T) {
 	sess, err := c.CompleteSession(context.Background(), "default", "sess1")
 	require.NoError(t, err)
 	require.Equal(t, agentv1alpha1.DesiredStateCompleted, sess.Spec.DesiredState)
+	got, err := c.GetSession(context.Background(), "default", "sess1")
+	require.NoError(t, err)
+	require.Equal(t, agentv1alpha1.DesiredStateCompleted, got.Spec.DesiredState)
+}
+
+// CompleteSession retries on a conflict: the first Update conflicts (the
+// session controller writes status concurrently), the re-Get + retry lands.
+func TestCompleteSessionConflictRetry(t *testing.T) {
+	kc := fake.NewSimpleClientset(&agentv1alpha1.AgentSession{
+		ObjectMeta: metav1.ObjectMeta{Name: "sess1", Namespace: "default"},
+		Spec: agentv1alpha1.AgentSessionSpec{
+			AgentRef:     corev1.LocalObjectReference{Name: "agent1"},
+			DesiredState: agentv1alpha1.DesiredStateRunning,
+		},
+	})
+	updates := 0
+	kc.PrependReactor("update", "agentsessions", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		updates++
+		if updates == 1 {
+			return true, nil, apierrors.NewConflict(
+				schema.GroupResource{Group: "agent.managed.io", Resource: "agentsessions"},
+				"sess1", errors.New("conflict"))
+		}
+		return false, nil, nil // fall through to the tracker on retry
+	})
+	c := NewClientFromInterfaces(kc, "")
+	sess, err := c.CompleteSession(context.Background(), "default", "sess1")
+	require.NoError(t, err)
+	require.Equal(t, agentv1alpha1.DesiredStateCompleted, sess.Spec.DesiredState)
+	require.GreaterOrEqual(t, updates, 2, "the conflict must trigger a retry")
 	got, err := c.GetSession(context.Background(), "default", "sess1")
 	require.NoError(t, err)
 	require.Equal(t, agentv1alpha1.DesiredStateCompleted, got.Spec.DesiredState)

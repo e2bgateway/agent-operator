@@ -74,11 +74,12 @@ event-mode), runtimeRef (overrides the agent's runtime for tasks bound to
 this session, §3), sandbox status, event pointers, token usage aggregation,
 expiryTime snapshot, EventStoreReady condition, cleanup finalizer,
 input.initialMessage (enqueued as user.message at first Running),
-execution.autoStart/interruptible/resumable gates (§4).
+execution.autoStart/interruptible/resumable gates (§4), callback
+(terminal-event POST, §4).
 
 Reserved: execution.mode (sync/asynchronous) and streamProtocol (PR2),
-retention, callback, status.lastCheckpointID, phase Pausing (counted by
-quota, never published).
+retention, status.lastCheckpointID, phase Pausing (counted by quota,
+never published).
 
 Legacy contract (unchanged): sessions without environmentRef/execution keep
 Active/Idle + ContextPath/BoundPod/LastActiveTime PVC continuity.
@@ -256,6 +257,16 @@ Binding rules (each pinned by envtest):
   Status pointers only advance. `input.initialMessage` is enqueued as
   `user.message` (key `initial:<UID>`) before the first Running publish;
   store failure retries via controller backoff without demoting the phase.
+- **Terminal callback** (`session_callback.go`): a true terminal transition
+  (Cancelled/Completed/Expired — Failed is recoverable, excluded) POSTs
+  `{sessionName, sessionId, phase, eventType, eventSequence, lastEventId}`
+  to `spec.callback.url` AFTER the status write. `events` empty delivers all
+  three terminal types; non-empty is a membership filter; empty `url` is a
+  no-op. Bearer token from `secretRef`; 10s timeout. Failure sets
+  CallbackFailed=True (best-effort, never changes the phase); the terminal
+  short-circuit re-POSTs on a 30s cadence while failing and clears the
+  condition on success. At-least-once: receivers dedupe by
+  sessionId+eventType.
 - **Watches**: ManagedAgent/AgentEnvironment changes map to referencing
   event-mode sessions, so reference loss is observed immediately;
   AgentRuntime changes re-reconcile sessions whose runtimeRef names the
@@ -454,7 +465,8 @@ Detailed scope, reserved-field inventory and declared limitations:
 
 - **Phase 3** — platform-harness (inline `spec.harness`), Anthropic model
   adapter, assistant/tool event production, checkpoint-driven wake/recovery,
-  session input/retention/callback behavior.
+  session retention behavior (initialMessage, execution gates and terminal
+  callback already landed).
 - **Phase 4** — capability tokens + Event API authentication, credential
   projection enforcement, MCP tunnel, tool audit/approval state machine,
   domain egress enforcement, sandboxes quota.

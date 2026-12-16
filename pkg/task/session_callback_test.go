@@ -1,0 +1,219 @@
+// Copyright e2bgateway
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package task
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
+	"github.com/e2bgateway/agent-operator/pkg/events"
+)
+
+// callbackPost captures one received callback request for test assertions.
+type callbackPost struct {
+	method string
+	path   string
+	auth   string
+	body   map[string]any
+}
+
+// newCallbackServer starts an httptest server recording every request into
+// posts and replying with the current value of code (tests flip 500→200).
+func newCallbackServer(t *testing.T, code *atomic.Int32, posts chan callbackPost) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		select {
+		case posts <- callbackPost{method: r.Method, path: r.URL.Path, auth: r.Header.Get("Authorization"), body: body}:
+		default:
+		}
+		w.WriteHeader(int(code.Load()))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// newCallbackSessionFixture provisions a Ready env + agent + event-mode
+// session carrying cb, driven to Running with a Ready sandbox.
+func newCallbackSessionFixture(t *testing.T, prefix, ip string, cb *agentv1alpha1.SessionCallback) {
+	t.Helper()
+	createEnvWithTemplate(t, prefix+"-env", prefix+"-tmpl")
+	createSessionAgent(t, prefix)
+	cleanupAgent(t, prefix+"-agent", "default")
+	cleanupSession(t, prefix+"-sess", "default")
+	s := &agentv1alpha1.AgentSession{
+		Name: prefix + "-sess", Namespace: "default",
+		Spec: agentv1alpha1.AgentSessionSpec{
+			AgentRef:       corev1.LocalObjectReference{Name: prefix + "-agent"},
+			EnvironmentRef: &corev1.LocalObjectReference{Name: prefix + "-env"},
+			Callback:       cb,
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, s))
+	driveSandboxReady(t, prefix+"-sess-sbx", "default", ip)
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, prefix+"-sess").Status.Phase == agentv1alpha1.SessionPhaseRunning
+	})
+}
+
+func callbackFailedCond(s *agentv1alpha1.AgentSession) *metav1.Condition {
+	return meta.FindStatusCondition(s.Status.Conditions, agentv1alpha1.ConditionCallbackFailed)
+}
+
+// Unit: the delivery filter — empty events matches any type (the hooks pass
+// only true terminals), non-empty is membership; nil callback / empty URL /
+// empty type deliver nothing.
+func TestSessionCallbackDelivers(t *testing.T) {
+	terminals := []string{events.TypeSessionCancelled, events.TypeSessionCompleted, events.TypeSessionExpired}
+	all := &agentv1alpha1.SessionCallback{URL: "http://example"}
+	for _, et := range terminals {
+		require.True(t, sessionCallbackDelivers(all, et), "empty events must deliver %s", et)
+	}
+	require.False(t, sessionCallbackDelivers(all, ""))
+	require.False(t, sessionCallbackDelivers(nil, events.TypeSessionCompleted))
+	require.False(t, sessionCallbackDelivers(&agentv1alpha1.SessionCallback{}, events.TypeSessionCompleted))
+	filtered := &agentv1alpha1.SessionCallback{URL: "http://example", Events: []string{events.TypeSessionCancelled}}
+	require.True(t, sessionCallbackDelivers(filtered, events.TypeSessionCancelled))
+	require.False(t, sessionCallbackDelivers(filtered, events.TypeSessionCompleted))
+}
+
+// Terminal POST: desiredState=Completed delivers ONE session.completed POST
+// with the bearer token and the exact body contract; steady-state reconciles
+// must not re-POST and CallbackFailed stays absent.
+func TestSessionCallbackPostsTerminalEvent(t *testing.T) {
+	skipWithoutEnvtest(t)
+	var code atomic.Int32
+	code.Store(http.StatusOK)
+	posts := make(chan callbackPost, 8)
+	srv := newCallbackServer(t, &code, posts)
+
+	secret := &corev1.Secret{
+		Name: "scb1-auth", Namespace: "default",
+		StringData: map[string]string{"token": "tok"},
+	}
+	require.NoError(t, k8sClient.Create(ctx, secret))
+	cleanupObject(t, secret)
+
+	newCallbackSessionFixture(t, "scb1", "10.1.11.1", &agentv1alpha1.SessionCallback{
+		URL:       srv.URL,
+		Events:    []string{events.TypeSessionCompleted},
+		SecretRef: &corev1.SecretKeySelector{Name: "scb1-auth", Key: "token"},
+	})
+	setDesiredState(t, "scb1-sess", agentv1alpha1.DesiredStateCompleted)
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, "scb1-sess").Status.Phase == agentv1alpha1.SessionPhaseCompleted
+	})
+
+	var post callbackPost
+	select {
+	case post = <-posts:
+	case <-time.After(10 * time.Second):
+		t.Fatal("terminal callback never received")
+	}
+	require.Equal(t, http.MethodPost, post.method)
+	require.Equal(t, "/", post.path)
+	require.Equal(t, "Bearer tok", post.auth)
+	live := getSession(t, "scb1-sess")
+	require.Equal(t, map[string]any{
+		"sessionName":   "scb1-sess",
+		"sessionId":     live.Status.SessionID,
+		"phase":         agentv1alpha1.SessionPhaseCompleted,
+		"eventType":     events.TypeSessionCompleted,
+		"eventSequence": float64(live.Status.EventSequence),
+		"lastEventId":   live.Status.LastEventID,
+	}, post.body)
+	require.Positive(t, live.Status.EventSequence)
+	require.NotEmpty(t, live.Status.LastEventID)
+	require.Nil(t, callbackFailedCond(live), "successful callback must not set CallbackFailed")
+
+	// Steady-state re-publishes (metadata wakes) must not re-POST.
+	for range 3 {
+		wakeSession(t, "scb1-sess", "default")
+		time.Sleep(300 * time.Millisecond)
+	}
+	select {
+	case extra := <-posts:
+		t.Fatalf("steady-state reconcile re-POSTed: %+v", extra)
+	default:
+	}
+}
+
+// Failure + retry: a 500 receiver sets CallbackFailed=True without changing
+// the terminal phase; once the receiver heals to 200 the 30s retry cadence
+// re-POSTs and clears the condition.
+func TestSessionCallbackRetryOnFailure(t *testing.T) {
+	skipWithoutEnvtest(t)
+	var code atomic.Int32
+	code.Store(http.StatusInternalServerError)
+	posts := make(chan callbackPost, 64)
+	srv := newCallbackServer(t, &code, posts)
+
+	newCallbackSessionFixture(t, "scb2", "10.1.11.2", &agentv1alpha1.SessionCallback{
+		URL:    srv.URL,
+		Events: []string{events.TypeSessionCompleted},
+	})
+	setDesiredState(t, "scb2-sess", agentv1alpha1.DesiredStateCompleted)
+	eventually(t, 30*time.Second, func() bool {
+		live := getSession(t, "scb2-sess")
+		cond := callbackFailedCond(live)
+		return live.Status.Phase == agentv1alpha1.SessionPhaseCompleted &&
+			cond != nil && cond.Status == metav1.ConditionTrue
+	})
+	require.Equal(t, agentv1alpha1.SessionPhaseCompleted, getSession(t, "scb2-sess").Status.Phase,
+		"callback failure must never change the phase")
+
+	code.Store(http.StatusOK)
+	eventually(t, 60*time.Second, func() bool {
+		return callbackFailedCond(getSession(t, "scb2-sess")) == nil
+	})
+	require.GreaterOrEqual(t, len(posts), 2, "the retry must re-POST after the receiver heals")
+}
+
+// Events filter: a callback subscribed only to session.cancelled receives
+// NO POST when the session completes, and no failure condition is set.
+func TestSessionCallbackEventsFilter(t *testing.T) {
+	skipWithoutEnvtest(t)
+	var code atomic.Int32
+	code.Store(http.StatusOK)
+	posts := make(chan callbackPost, 8)
+	srv := newCallbackServer(t, &code, posts)
+
+	newCallbackSessionFixture(t, "scb3", "10.1.11.3", &agentv1alpha1.SessionCallback{
+		URL:    srv.URL,
+		Events: []string{events.TypeSessionCancelled},
+	})
+	setDesiredState(t, "scb3-sess", agentv1alpha1.DesiredStateCompleted)
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, "scb3-sess").Status.Phase == agentv1alpha1.SessionPhaseCompleted
+	})
+	time.Sleep(2 * time.Second)
+	select {
+	case post := <-posts:
+		t.Fatalf("filtered callback must not POST session.completed: %+v", post)
+	default:
+	}
+	require.Nil(t, callbackFailedCond(getSession(t, "scb3-sess")))
+}

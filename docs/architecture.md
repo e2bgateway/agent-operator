@@ -410,7 +410,9 @@ Reconcile order and semantics (all verified in `session_lifecycle.go`):
 
 - The `agent.managed.io/session-cleanup` finalizer is added on first pass.
   Terminal phases short-circuit — except that a failed terminal lifecycle
-  append is retried there after store recovery (`retryTerminalAppend`).
+  append is retried there after store recovery (`retryTerminalAppend`), and
+  a failed terminal callback re-POSTs while `CallbackFailed=True`
+  (`retrySessionCallback`, 30s cadence).
 - **Cancel/Complete first**: `desiredState=Cancelled` publishes Cancelled
   and `desiredState=Completed` publishes Completed without agent/env
   resolution or quota — terminal intent is never starved.
@@ -459,6 +461,10 @@ Reconcile order and semantics (all verified in `session_lifecycle.go`):
   subsequent Running publish emits `session.resumed`. An intermediate
   publish's requeue merges into the pass's final result (smallest positive
   wins).
+- **Terminal callback** (`session_callback.go`): a true terminal transition
+  (Cancelled/Completed/Expired) POSTs the lifecycle event to `spec.callback`
+  after the status write — events filter, bearer secretRef, 10s timeout;
+  failure carries `CallbackFailed=True` with a 30s retry (§11).
 
 **Cleanup finalizer** (`session_cleanup.go`): on deletion, applies the
 environment's `lifecycle.cleanupPolicy` — `delete` (default) removes the
@@ -897,13 +903,12 @@ none. Append failure sets `EventStoreReady=False` and demotes the session to
 a recoverable Failed with a 30s retry until the store recovers — except for
 the terminal targets Cancelled/Completed/Expired, which are published
 best-effort with the failure carried by the condition (terminal exemption);
-the terminal short-circuit retries the
-failed append after store recovery (same idempotency key, dedupes) and flips
-EventStoreReady back to True. Status pointers only advance: a stale Get after
-an Append never regresses `eventSequence`/`lastEventID`. The expiry snapshot
-is refreshed from a live env before the Expired check (an extended
-maxLifetime is honored); the persisted snapshot remains the fallback after
-env deletion.
+the terminal short-circuit retries the failed append after store recovery
+(same idempotency key, dedupes) and flips EventStoreReady back to True.
+Status pointers only advance: a stale Get after an Append never regresses
+`eventSequence`/`lastEventID`. The expiry snapshot is refreshed from a live
+env before the Expired check (an extended maxLifetime is honored); the
+persisted snapshot remains the fallback after env deletion.
 
 `input.initialMessage` is enqueued once as `user.message` (idempotency key
 `initial:<UID>`, payload `{"message": ...}`) BEFORE the first Running
@@ -913,6 +918,19 @@ not a lifecycle event); AppendIfAbsent dedupes resume re-attempts. With
 `execution.autoStart=false` the post-sandbox publish is Paused (emitting
 `session.paused`) until first task activity; the pause is a real pause, not
 a suppressed start.
+
+`spec.callback` posts terminal lifecycle events (`session_callback.go`):
+after the status write of a true terminal transition (Cancelled/Completed/
+Expired — Failed is recoverable and excluded), the controller POSTs
+`{sessionName, sessionId, phase, eventType, eventSequence, lastEventId}` to
+`callback.url` (10s timeout, optional bearer token from `secretRef`).
+`callback.events` empty delivers all three terminal types; non-empty is a
+membership filter; an empty URL is a no-op. Steady-state re-publishes never
+re-POST (the hook guards on a phase change). Failure sets
+`CallbackFailed=True` on the session (best-effort, never changes the phase);
+the terminal short-circuit re-POSTs on a 30s cadence while the condition is
+True and clears it on success. Delivery is at-least-once — receivers dedupe
+by sessionId+eventType.
 
 ### Task session modes
 

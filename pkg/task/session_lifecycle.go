@@ -56,7 +56,13 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 		// retried here once the store recovers (the publish's 30s requeue
 		// lands in this short-circuit; without the retry it would be dead
 		// code and the terminal event lost forever).
-		return r.retryTerminalAppend(ctx, s)
+		res, err := r.retryTerminalAppend(ctx, s)
+		if err != nil || res.RequeueAfter > 0 {
+			return res, err
+		}
+		// A failed terminal callback is retried here on the 30s cadence
+		// while CallbackFailed=True (retryTerminalAppend stays append-only).
+		return r.retrySessionCallback(ctx, s)
 	}
 
 	setCond := func(condType, reason, msg string) {
@@ -141,6 +147,14 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 		}
 		if err := r.Client.Status().Update(ctx, s); err != nil {
 			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		// Terminal callback: POST once per true terminal transition, AFTER
+		// the status write; steady-state re-publishes never re-POST.
+		if oldPhase != phase {
+			switch phase {
+			case agentv1alpha1.SessionPhaseCancelled, agentv1alpha1.SessionPhaseCompleted, agentv1alpha1.SessionPhaseExpired:
+				r.doSessionCallback(ctx, s, phaseToEventType(oldPhase, phase))
+			}
 		}
 		after = mergeRequeue(after, pendingRequeue)
 		pendingRequeue = 0

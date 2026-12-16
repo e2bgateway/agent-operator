@@ -36,13 +36,14 @@ boundary.
   hardened (redaction + offload), but no component creates checkpoints from
   agent state, `status.lastCheckpointID` is never set, and
   `harness.recovery` (restart-from-checkpoint) is inert.
-- **Session retention/callback behavior**: `input.initialMessage` is now
-  enqueued as `user.message` at first Running (key `initial:<UID>`), and
+- **Session retention behavior**: `input.initialMessage` is now enqueued as
+  `user.message` at first Running (key `initial:<UID>`),
   `execution.autoStart`/`interruptible`/`resumable` are honored (table
-  below); `retention.eventRetentionSeconds`/`artifactRetentionSeconds` and
-  `callback` (terminal-event POST) are reserved; `execution.mode` (sync vs
-  asynchronous) and `streamProtocol` remain inert (PR2) — the presence of
-  `execution` opts a session into event-mode.
+  below), and `callback` posts terminal lifecycle events (terminal-only,
+  events filter, 30s retry — see §3);
+  `retention.eventRetentionSeconds`/`artifactRetentionSeconds` are reserved;
+  `execution.mode` (sync vs asynchronous) and `streamProtocol` remain inert
+  (PR2) — the presence of `execution` opts a session into event-mode.
 
 ### Phase 4 — security enforcement
 
@@ -99,7 +100,8 @@ additive.
 | `ManagedAgent.spec.model.provider` / `.parameters` | recorded + snapshotted; runtime config carries only the model name |
 | `ManagedAgent.spec.storage.retainOnDelete` | inert: the session PVC always carries a controller ownerReference and is garbage-collected with the agent |
 | `AgentSession.spec.execution.mode` / `.streamProtocol` | inert (PR2): presence of `execution` opts into event-mode, but mode (sync/asynchronous) and streamProtocol do not change behavior. The other sub-fields are honored: autoStart=false publishes Paused (session.paused) until first task activity; interruptible=false fails interrupt tasks terminally ("session is not interruptible"); resumable=false holds Paused until task activity in all configurations (explicit-resume wake disabled; pause or spec-change clears pre-pause activity) — wake-on-task still resumes |
-| `AgentSession.spec.retention`, `.callback` | reserved (Phase 3) |
+| `AgentSession.spec.retention` | reserved (Phase 3) |
+| `AgentSession.spec.callback` | implemented with limits: terminal-only POST (Cancelled/Completed/Expired; Failed is recoverable, excluded), events filter, bearer secretRef, 30s retry while CallbackFailed=True — at-least-once, receivers dedupe by sessionId+eventType (§3) |
 | `AgentSession.status.lastCheckpointID` | never set (no checkpoint producer) |
 | `AgentSession` phase `Pausing` | counted by quota aggregation but the state machine pauses directly (no intermediate publish) |
 | `AgentTask.spec.priority` | recorded, not used for ordering (Phase 5) |
@@ -186,6 +188,14 @@ Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
   content frames and the terminal response are aggregated into the task
   output; intermediate SSE deltas are not streamed into the event store
   (Phase 3 harness streaming).
+- **Session callback is at-least-once**: `spec.callback` POSTs once per true
+  terminal transition (Cancelled/Completed/Expired) after the status write;
+  a failed POST sets CallbackFailed=True and the terminal short-circuit
+  re-POSTs on a 30s cadence until it lands. A receiver that times out after
+  processing, or a retry racing a slow success, can deliver duplicates —
+  receivers dedupe by sessionId+eventType. The failure condition write is
+  best-effort (same boundary as the task callback): a lost condition update
+  drops the retry marker.
 
 ## 4. Open review minors
 
@@ -203,7 +213,9 @@ completed-history summary below. Still open:
 
 - **Phase 3 (in progress)**: `desiredState=Completed` drives the terminal
   `Completed` phase (client/harness-driven; `session.completed` event,
-  terminal exemption + append retry, excluded from `concurrentSessions`).
+  terminal exemption + append retry, excluded from `concurrentSessions`);
+  `spec.callback` posts terminal lifecycle events (terminal-only delivery,
+  events filter, bearer secretRef, CallbackFailed 30s retry).
 - **Phase 0/1 minors (10/10)**: CI bundle drift gate; example
   newline; CheckSessionQuota merged into CheckSessionAdmission (+1 concurrent
   slot semantics pinned); NP-delete ownerRef verification; ConditionReady

@@ -53,6 +53,14 @@ func WithExecution(exec *agentv1alpha1.SessionExecution) SessionOption {
 	}
 }
 
+// WithCallback sets the session's terminal-event callback (Cancelled /
+// Completed / Expired POST; empty Events delivers all three).
+func WithCallback(cb *agentv1alpha1.SessionCallback) SessionOption {
+	return func(s *agentv1alpha1.AgentSession) {
+		s.Spec.Callback = cb
+	}
+}
+
 // CreateSession creates an event-mode AgentSession (Execution presence opts
 // into the event lifecycle) named "<agentName>-<random>" for the given agent.
 func (c *Client) CreateSession(ctx context.Context, ns, agentName string, opts ...SessionOption) (*agentv1alpha1.AgentSession, error) {
