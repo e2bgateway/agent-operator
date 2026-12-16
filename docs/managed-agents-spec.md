@@ -75,11 +75,11 @@ this session, §3), sandbox status, event pointers, token usage aggregation,
 expiryTime snapshot, EventStoreReady condition, cleanup finalizer,
 input.initialMessage (enqueued as user.message at first Running),
 execution.autoStart/interruptible/resumable gates (§4), callback
-(terminal-event POST, §4).
+(terminal-event POST, §4), lifecycle checkpoints (status.lastCheckpointID, §4).
 
 Reserved: execution.mode (sync/asynchronous) and streamProtocol (PR2),
-retention, status.lastCheckpointID, phase Pausing (counted by quota,
-never published).
+retention, phase Pausing (counted by quota, never published). Harness
+conversation-state checkpoints (checkpointEveryTurns) remain PR2.
 
 Legacy contract (unchanged): sessions without environmentRef/execution keep
 Active/Idle + ContextPath/BoundPod/LastActiveTime PVC continuity.
@@ -267,6 +267,16 @@ Binding rules (each pinned by envtest):
   short-circuit re-POSTs on a 30s cadence while failing and clears the
   condition on success. At-least-once: receivers dedupe by
   sessionId+eventType.
+- **Lifecycle checkpoints** (`session_checkpoint.go`): a transition INTO
+  Paused or a true terminal (Cancelled/Completed/Expired) stores a checkpoint
+  anchoring event replay — `ckpt_<UID>_<phase>` (deterministic, latest-wins
+  upsert), Sequence = current `eventSequence`, State =
+  `{phase, lastEventId, sessionName}` — and sets `status.lastCheckpointID`.
+  A missing checkpoint retries on the 30s cadence in the terminal
+  short-circuit and on Paused steady-state re-publishes, independently of the
+  callback retry. Best-effort: failure never demotes the phase;
+  Events==nil/legacy skips it. Harness conversation-state checkpoints
+  (`checkpointEveryTurns`) remain PR2.
 - **Watches**: ManagedAgent/AgentEnvironment changes map to referencing
   event-mode sessions, so reference loss is observed immediately;
   AgentRuntime changes re-reconcile sessions whose runtimeRef names the

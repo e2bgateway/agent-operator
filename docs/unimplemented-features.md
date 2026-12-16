@@ -32,10 +32,12 @@ boundary.
   consuming user.message events and driving the session is Phase 3 —
   append-to-session still only stores the event, it never reaches the
   runtime.
-- **Checkpoint-driven wake/recovery**: checkpoint store/API exists and is
-  hardened (redaction + offload), but no component creates checkpoints from
-  agent state, `status.lastCheckpointID` is never set, and
-  `harness.recovery` (restart-from-checkpoint) is inert.
+- **Checkpoint-driven wake/recovery**: the session controller now produces
+  lifecycle checkpoints (event-stream anchors) on transitions into
+  Paused/Cancelled/Completed/Expired and sets `status.lastCheckpointID`
+  (best-effort, latest-wins — see §3). Harness conversation-state checkpoints
+  (`checkpointEveryTurns`) and `harness.recovery` (restart-from-checkpoint)
+  remain PR2: nothing yet snapshots agent conversation state.
 - **Session retention behavior**: `input.initialMessage` is now enqueued as
   `user.message` at first Running (key `initial:<UID>`),
   `execution.autoStart`/`interruptible`/`resumable` are honored (table
@@ -102,7 +104,7 @@ additive.
 | `AgentSession.spec.execution.mode` / `.streamProtocol` | inert (PR2): presence of `execution` opts into event-mode, but mode (sync/asynchronous) and streamProtocol do not change behavior. The other sub-fields are honored: autoStart=false publishes Paused (session.paused) until first task activity; interruptible=false fails interrupt tasks terminally ("session is not interruptible"); resumable=false holds Paused until task activity in all configurations (explicit-resume wake disabled; pause or spec-change clears pre-pause activity) — wake-on-task still resumes |
 | `AgentSession.spec.retention` | reserved (Phase 3) |
 | `AgentSession.spec.callback` | implemented with limits: terminal-only POST (Cancelled/Completed/Expired; Failed is recoverable, excluded), events filter, bearer secretRef, 30s retry while CallbackFailed=True — at-least-once, receivers dedupe by sessionId+eventType (§3) |
-| `AgentSession.status.lastCheckpointID` | never set (no checkpoint producer) |
+| `AgentSession.status.lastCheckpointID` | set by the session controller on Paused/terminal transitions (lifecycle checkpoint, deterministic `ckpt_<UID>_<phase>`, latest-wins); harness conversation-state checkpoints remain PR2 |
 | `AgentSession` phase `Pausing` | counted by quota aggregation but the state machine pauses directly (no intermediate publish) |
 | `AgentTask.spec.priority` | recorded, not used for ordering (Phase 5) |
 | `AgentTask.spec.execution.interrupt` | implemented with limits: appends `session.interrupted` + sets desiredState=Paused; there is no harness mid-run cancellation to perform (Phase 3); interrupting a Paused session is a no-op success; legacy sessions are refused; `execution.interruptible=false` sessions fail the interrupt task terminally |
@@ -196,6 +198,15 @@ Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
   receivers dedupe by sessionId+eventType. The failure condition write is
   best-effort (same boundary as the task callback): a lost condition update
   drops the retry marker.
+- **Lifecycle checkpoints are event-stream anchors, not conversation state**:
+  the session controller writes a checkpoint on transitions into
+  Paused/Cancelled/Completed/Expired and retries a missing one on the 30s
+  cadence (terminal short-circuit / Paused steady-state re-publishes). The ID
+  is deterministic (`ckpt_<UID>_<phase>`) so a re-attempt is an idempotent
+  latest-wins upsert; State carries `{phase, lastEventId, sessionName}` and
+  Sequence the current `eventSequence`. A failed write is best-effort (30s
+  requeue) and never demotes the phase. Harness conversation-state checkpoints
+  (`checkpointEveryTurns`) arrive with PR2.
 
 ## 4. Open review minors
 

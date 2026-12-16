@@ -932,6 +932,17 @@ the terminal short-circuit re-POSTs on a 30s cadence while the condition is
 True and clears it on success. Delivery is at-least-once — receivers dedupe
 by sessionId+eventType.
 
+Lifecycle checkpoints (`session_checkpoint.go`) anchor event replay: on a
+transition INTO Paused or a true terminal (Cancelled/Completed/Expired) the
+controller stores `Checkpoint{checkpointId: "ckpt_<UID>_<phase>", sequence:
+status.eventSequence, state: {phase, lastEventId, sessionName}}` via
+`CreateCheckpoint` (latest-wins upsert; the deterministic ID makes re-attempts
+idempotent) and sets `status.lastCheckpointID`. A missing checkpoint retries on
+the 30s cadence — in the terminal short-circuit and on Paused steady-state
+re-publishes — independently of the callback retry (both requeues merge).
+Failure is best-effort and never demotes the phase; Events==nil/legacy skips
+it. Harness conversation-state checkpoints (`checkpointEveryTurns`) remain PR2.
+
 ### Task session modes
 
 - `append-to-session` appends a `user.message` (idempotency key `task:<UID>`,

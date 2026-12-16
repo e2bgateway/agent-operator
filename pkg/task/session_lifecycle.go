@@ -58,11 +58,23 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 		// code and the terminal event lost forever).
 		res, err := r.retryTerminalAppend(ctx, s)
 		if err != nil || res.RequeueAfter > 0 {
+			// The callback/checkpoint retries below wait for the append to
+			// land: same store dependency, so they would fail too.
 			return res, err
 		}
 		// A failed terminal callback is retried here on the 30s cadence
 		// while CallbackFailed=True (retryTerminalAppend stays append-only).
-		return r.retrySessionCallback(ctx, s)
+		cbRes, cbErr := r.retrySessionCallback(ctx, s)
+		if cbErr != nil {
+			return cbRes, cbErr
+		}
+		// A checkpoint lost on the way in retries independently of the
+		// callback: merge both requeues so neither starves the other.
+		ckptRes, ckptErr := r.retrySessionCheckpoint(ctx, s)
+		if ckptErr != nil {
+			return ckptRes, ckptErr
+		}
+		return ctrl.Result{RequeueAfter: mergeRequeue(cbRes.RequeueAfter, ckptRes.RequeueAfter)}, nil
 	}
 
 	setCond := func(condType, reason, msg string) {
@@ -147,6 +159,22 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 		}
 		if err := r.Client.Status().Update(ctx, s); err != nil {
 			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		// Lifecycle checkpoint: anchor event replay on transitions INTO
+		// Paused or a true terminal, and on Paused steady-state re-publishes
+		// while the checkpoint is still missing (a failed transition attempt
+		// retries here; terminal steady states retry in the short-circuit).
+		// Switch on the PUBLISHED phase: an append failure may have demoted
+		// the target to Failed, which must not produce a checkpoint.
+		// Best-effort — failure never demotes the phase, only requeues.
+		switch s.Status.Phase {
+		case agentv1alpha1.SessionPhasePaused, agentv1alpha1.SessionPhaseCancelled,
+			agentv1alpha1.SessionPhaseCompleted, agentv1alpha1.SessionPhaseExpired:
+			if oldPhase != s.Status.Phase || (s.Status.Phase == agentv1alpha1.SessionPhasePaused && s.Status.LastCheckpointID == "") {
+				if err := r.ensureSessionCheckpoint(ctx, s); err != nil {
+					after = mergeRequeue(after, 30*time.Second)
+				}
+			}
 		}
 		// Terminal callback: POST once per true terminal transition, AFTER
 		// the status write; steady-state re-publishes never re-POST.
