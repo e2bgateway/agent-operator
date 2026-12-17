@@ -441,15 +441,11 @@ func TestEventSessionInitialMessageEnqueued(t *testing.T) {
 	require.JSONEq(t, `{"message":"hello harness"}`, string(found.Payload))
 	require.Equal(t, "initial:"+string(live.UID), found.IdempotencyKey)
 	// Pause/resume must not duplicate it.
-	live = getSession(t, "im-sess")
-	live.Spec.DesiredState = agentv1alpha1.DesiredStatePaused
-	require.NoError(t, k8sClient.Update(ctx, live))
+	setDesiredState(t, "im-sess", agentv1alpha1.DesiredStatePaused)
 	eventually(t, 30*time.Second, func() bool {
 		return getSession(t, "im-sess").Status.Phase == agentv1alpha1.SessionPhasePaused
 	})
-	live = getSession(t, "im-sess")
-	live.Spec.DesiredState = agentv1alpha1.DesiredStateRunning
-	require.NoError(t, k8sClient.Update(ctx, live))
+	setDesiredState(t, "im-sess", agentv1alpha1.DesiredStateRunning)
 	eventually(t, 30*time.Second, func() bool {
 		return getSession(t, "im-sess").Status.Phase == agentv1alpha1.SessionPhaseRunning
 	})
