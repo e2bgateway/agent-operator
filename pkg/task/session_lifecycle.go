@@ -66,16 +66,17 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 		// lands in this short-circuit; without the retry it would be dead
 		// code and the terminal event lost forever).
 		res, err := r.retryTerminalAppend(ctx, s)
-		if err != nil || res.RequeueAfter > 0 {
-			// The callback/checkpoint retries below wait for the append to
-			// land: same store dependency, so they would fail too.
-			return ctrl.Result{RequeueAfter: mergeRequeue(res.RequeueAfter, sweepAfter)}, err
-		}
-		// A failed terminal callback is retried here on the 30s cadence
-		// while CallbackFailed=True (retryTerminalAppend stays append-only).
+		// The callback needs only the committed terminal status, not the
+		// event store: retry it on the 30s cadence while CallbackFailed=True
+		// even when the append is still failing.
 		cbRes, cbErr := r.retrySessionCallback(ctx, s)
 		if cbErr != nil {
-			return ctrl.Result{RequeueAfter: mergeRequeue(cbRes.RequeueAfter, sweepAfter)}, cbErr
+			return ctrl.Result{RequeueAfter: mergeRequeue(mergeRequeue(res.RequeueAfter, cbRes.RequeueAfter), sweepAfter)}, cbErr
+		}
+		if err != nil || res.RequeueAfter > 0 {
+			// The checkpoint retry stays gated on the append landing: the
+			// checkpoint anchors the stream at the terminal sequence.
+			return ctrl.Result{RequeueAfter: mergeRequeue(mergeRequeue(res.RequeueAfter, cbRes.RequeueAfter), sweepAfter)}, err
 		}
 		// A checkpoint lost on the way in retries independently of the
 		// callback: merge all requeues so none starves the others.

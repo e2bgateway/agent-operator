@@ -409,3 +409,51 @@ func TestSessionCallbackEventsFilter(t *testing.T) {
 	}
 	require.Nil(t, callbackFailedCond(getSession(t, "scb3-sess")))
 }
+
+// Store-outage decoupling: a terminal session whose lifecycle append is still
+// failing (EventStoreReady=False) must retry its failed callback as soon as
+// the receiver heals — the callback needs only the committed terminal status,
+// not the event store. The append retry stays pending independently.
+func TestSessionCallbackRetryIndependentOfStoreRecovery(t *testing.T) {
+	skipWithoutEnvtest(t)
+	var code atomic.Int32
+	code.Store(http.StatusInternalServerError)
+	posts := make(chan callbackPost, 64)
+	srv := newCallbackServer(t, &code, posts)
+
+	newCallbackSessionFixture(t, "cbind", "10.1.11.9", &agentv1alpha1.SessionCallback{
+		URL:    srv.URL,
+		Events: []string{events.TypeSessionCancelled},
+	})
+	suiteEventStore.failAppend.Store(true)
+	t.Cleanup(func() { suiteEventStore.failAppend.Store(false) })
+
+	// Cancel while the store is down: the terminal exemption commits
+	// Cancelled with EventStoreReady=False; the first POST fails (500).
+	setDesiredState(t, "cbind-sess", agentv1alpha1.DesiredStateCancelled)
+	eventually(t, 30*time.Second, func() bool {
+		live := getSession(t, "cbind-sess")
+		cond := eventStoreReadyCond(live)
+		cb := callbackFailedCond(live)
+		return live.Status.Phase == agentv1alpha1.SessionPhaseCancelled &&
+			cond != nil && cond.Status == metav1.ConditionFalse &&
+			cb != nil && cb.Status == metav1.ConditionTrue
+	})
+	eventually(t, 30*time.Second, func() bool { return len(posts) >= 1 })
+
+	// Heal ONLY the receiver: the callback retry must not wait out the
+	// unrelated EventStore outage (metadata wake drives the retry pass).
+	code.Store(http.StatusOK)
+	wakeObject(t, &agentv1alpha1.AgentSession{Name: "cbind-sess", Namespace: "default"})
+	eventually(t, 40*time.Second, func() bool {
+		live := getSession(t, "cbind-sess")
+		cond := eventStoreReadyCond(live)
+		return callbackFailedCond(live) == nil &&
+			live.Status.Phase == agentv1alpha1.SessionPhaseCancelled &&
+			cond != nil && cond.Status == metav1.ConditionFalse
+	})
+	require.GreaterOrEqual(t, len(posts), 2, "the retry must re-POST while the append is still failing")
+	live := getSession(t, "cbind-sess")
+	require.Equal(t, metav1.ConditionFalse, eventStoreReadyCond(live).Status,
+		"the append retry must still be pending after the callback clears")
+}
