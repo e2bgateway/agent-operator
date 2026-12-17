@@ -17,6 +17,8 @@ package events
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"log"
 	"os"
@@ -271,6 +273,115 @@ func TestPostgresSubscribeReadErrorLogged(t *testing.T) {
 	}
 }
 
+// lookupHookConnector wraps lib/pq connections so a test hook runs before
+// every query — forcing a retention delete into the INSERT→lookup window
+// deterministically instead of racing goroutines.
+type lookupHookConnector struct {
+	dsn  string
+	hook func(query string)
+}
+
+func (c lookupHookConnector) Connect(context.Context) (driver.Conn, error) {
+	conn, err := pq.Driver{}.Open(c.dsn)
+	if err != nil {
+		return nil, err
+	}
+	return &lookupHookConn{Conn: conn, hook: c.hook}, nil
+}
+
+func (c lookupHookConnector) Driver() driver.Driver { return pq.Driver{} }
+
+type lookupHookConn struct {
+	driver.Conn
+	hook func(query string)
+}
+
+func (c *lookupHookConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	c.hook(query)
+	return c.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
+}
+
+// TestPostgresAppendIfAbsentRetentionRace forces a concurrent DeleteOlderThan
+// between the ON CONFLICT DO NOTHING insert and the existing-ID lookup: the
+// freed idempotency key must let the retry insert fresh instead of surfacing
+// sql.ErrNoRows.
+func TestPostgresAppendIfAbsentRetentionRace(t *testing.T) {
+	store := openPostgresForTest(t)
+	ctx := t.Context()
+	s1 := sessionPrefix(t) + "race"
+	id1, err := store.AppendIfAbsent(ctx, s1, "race-key", Event{
+		Type: TypeUserMessage, Timestamp: time.Now().Add(-time.Hour),
+	})
+	require.NoError(t, err)
+
+	var deleted bool
+	hook := func(query string) {
+		if !strings.Contains(query, "SELECT event_id FROM agent_events") || deleted {
+			return
+		}
+		deleted = true
+		n, err := store.DeleteOlderThan(ctx, s1, time.Now())
+		require.NoError(t, err)
+		require.Equal(t, int64(1), n)
+	}
+	raceDB := sql.OpenDB(lookupHookConnector{dsn: store.dsn, hook: hook})
+	t.Cleanup(func() { _ = raceDB.Close() })
+	raceStore := &PostgresStore{db: raceDB, dsn: store.dsn}
+
+	id2, err := raceStore.AppendIfAbsent(ctx, s1, "race-key", Event{Type: TypeUserMessage})
+	require.NoError(t, err, "the freed key must insert fresh, not surface ErrNoRows")
+	require.NotEqual(t, id1, id2, "the retry inserts a fresh event")
+	evs, err := store.Read(ctx, s1, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, evs, 1)
+	require.Equal(t, id2, evs[0].EventID)
+	require.Equal(t, int64(2), evs[0].Sequence, "sequences are never reused")
+}
+
+// TestPostgresAppendIfAbsentRetentionRaceSecondMiss pins the retry bound: the
+// key is re-taken between attempts and deleted again, so the second lookup
+// miss returns the error instead of looping.
+func TestPostgresAppendIfAbsentRetentionRaceSecondMiss(t *testing.T) {
+	store := openPostgresForTest(t)
+	ctx := t.Context()
+	s1 := sessionPrefix(t) + "race2"
+	_, err := store.AppendIfAbsent(ctx, s1, "race-key", Event{
+		Type: TypeUserMessage, Timestamp: time.Now().Add(-time.Hour),
+	})
+	require.NoError(t, err)
+
+	inserts, lookups := 0, 0
+	hook := func(query string) {
+		switch {
+		case strings.Contains(query, "INSERT INTO agent_events"):
+			inserts++
+			if inserts == 2 {
+				// Re-take the key with a raw insert: the advisory lock is
+				// held by the racing transaction, so AppendIfAbsent would
+				// deadlock against it.
+				_, err := store.db.ExecContext(ctx, `INSERT INTO agent_events
+					(session_id, sequence, event_id, type, ts, idempotency_key)
+					VALUES ($1,$2,$3,$4,$5,$6)`,
+					s1, 999, "evt_retake", TypeUserMessage, time.Now(), "race-key")
+				require.NoError(t, err)
+			}
+		case strings.Contains(query, "SELECT event_id FROM agent_events"):
+			lookups++
+			_, err := store.DeleteOlderThan(ctx, s1, time.Now().Add(time.Second))
+			require.NoError(t, err)
+		}
+	}
+	raceDB := sql.OpenDB(lookupHookConnector{dsn: store.dsn, hook: hook})
+	t.Cleanup(func() { _ = raceDB.Close() })
+	raceStore := &PostgresStore{db: raceDB, dsn: store.dsn}
+
+	_, err = raceStore.AppendIfAbsent(ctx, s1, "race-key", Event{Type: TypeUserMessage})
+	require.Error(t, err, "a second lookup miss must surface the error")
+	require.Contains(t, err.Error(), "lookup existing event for idempotency key")
+	require.Equal(t, 2, inserts, "the insert+lookup is retried exactly once")
+	require.Equal(t, 2, lookups)
+}
+
 // TestWithStatementTimeout is a pure (no-DB) unit test proving the DSN gets a
 // server-side statement_timeout in both lib/pq forms, and that an explicit
 // caller value is preserved. lib/pq forwards statement_timeout as a startup
@@ -301,4 +412,44 @@ func TestWithStatementTimeout(t *testing.T) {
 			require.Equal(t, tc.Want, withStatementTimeout(tc.DSN))
 		})
 	}
+}
+
+// TestPostgresUpgradeSequenceBackfill: an upgraded store has events but an
+// empty agent_event_sequences table; OpenPostgres must backfill the missing
+// high-water marks so retention deleting the tail before any new insert
+// cannot reuse delivered sequences.
+func TestPostgresUpgradeSequenceBackfill(t *testing.T) {
+	store := openPostgresForTest(t)
+	ctx := t.Context()
+	session, err := randomID("backfill_")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = store.db.ExecContext(ctx, `DELETE FROM agent_events WHERE session_id=$1`, session)
+		_, _ = store.db.ExecContext(ctx, `DELETE FROM agent_event_sequences WHERE session_id=$1`, session)
+	})
+
+	// Raw-insert pre-upgrade rows: no agent_event_sequences mark exists.
+	old := time.Now().UTC().Add(-time.Hour)
+	_, err = store.db.ExecContext(ctx, `INSERT INTO agent_events
+		(session_id, sequence, event_id, type, ts, payload, visibility, redacted)
+		VALUES ($1,1,$2,'user.message',$3,'{}','user',FALSE),
+		       ($1,2,$4,'user.message',$3,'{}','user',FALSE)`,
+		session, session+"-1", old, session+"-2")
+	require.NoError(t, err)
+
+	// Re-open: the idempotent migrate must backfill the missing mark.
+	upgraded, err := OpenPostgres(os.Getenv("EVENTS_POSTGRES_DSN"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, upgraded.Close()) })
+
+	// Retention deletes the whole tail before any new insert.
+	n, err := upgraded.DeleteOlderThan(ctx, session, time.Now())
+	require.NoError(t, err)
+	require.Equal(t, int64(2), n)
+
+	id, err := upgraded.Append(ctx, session, Event{Type: TypeUserMessage})
+	require.NoError(t, err)
+	ev, err := upgraded.Get(ctx, session, id)
+	require.NoError(t, err)
+	assert.Greater(t, ev.Sequence, int64(2), "sequences must not be reused after upgrade + tail retention")
 }

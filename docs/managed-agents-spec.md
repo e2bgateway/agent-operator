@@ -69,15 +69,21 @@ network.allowedDomains (egress gateway).
 ### AgentSession
 
 Implemented: dual-track lifecycle (§4 below), desiredState
-Running/Paused/Cancelled, environmentRef, execution (presence opts into
+Running/Paused/Cancelled/Completed, environmentRef, execution (presence opts into
 event-mode), runtimeRef (overrides the agent's runtime for tasks bound to
 this session, §3), sandbox status, event pointers, token usage aggregation,
-expiryTime snapshot, EventStoreReady condition, cleanup finalizer.
+expiryTime snapshot, EventStoreReady/CheckpointReady conditions, cleanup
+finalizer,
+input.initialMessage (enqueued as user.message at first Running),
+execution.autoStart/interruptible/resumable gates (§4), callback
+(terminal-event POST, §4), lifecycle checkpoints (status.lastCheckpointID, §4),
+retention.eventRetentionSeconds (per-pass DeleteOlderThan sweep,
+architecture §11).
 
-Reserved: input.initialMessage (recorded, not enqueued),
-execution sub-fields (mode sync/asynchronous, streamProtocol, interruptible,
-resumable, autoStart), retention, callback, status.lastCheckpointID, phases
-Completed (harness-driven) and Pausing (counted by quota, never published).
+Reserved: execution.mode (sync/asynchronous) and streamProtocol (PR2),
+retention.artifactRetentionSeconds (no artifact enumeration), phase Pausing
+(counted by quota, never published). Harness conversation-state checkpoints
+(checkpointEveryTurns) remain PR2.
 
 Legacy contract (unchanged): sessions without environmentRef/execution keep
 Active/Idle + ContextPath/BoundPod/LastActiveTime PVC continuity.
@@ -182,7 +188,7 @@ harness-only shape (no runtime image) is a Phase 3 additive change.
 Source: `pkg/task/session_lifecycle.go`, `session_controller.go`,
 `session_cleanup.go`. Event-mode is opted into by `environmentRef` or
 `execution` (`IsEventMode()`); `spec.desiredState` (Running default / Paused /
-Cancelled) is the declarative control.
+Cancelled / Completed) is the declarative control.
 
 ```
   create ─► Pending ─► Starting ─► Running
@@ -198,7 +204,7 @@ Cancelled) is the declarative control.
 
   terminal: Cancelled (desiredState=Cancelled, bypasses all gates)
             Expired (status.expiryTime passed)
-            Completed (reserved — harness-driven, Phase 3)
+            Completed (desiredState=Completed, terminal)
 ```
 
 Binding rules (each pinned by envtest):
@@ -214,16 +220,36 @@ Binding rules (each pinned by envtest):
   (re-gating would let competing sessions demote each other forever). The
   check adds one concurrent slot for the not-yet-counted caller;
   `hard.sessions` compares `used > hard` (the caller object already exists).
-- **Cancel is terminal and never starved** — it runs before any resolution
-  or quota. **Pause keeps the sandbox** and is reachable regardless of env
-  readiness.
+- **Cancel/Complete are terminal and never starved** —
+  `desiredState=Cancelled/Completed` publishes the terminal phase before any
+  resolution or quota. **Pause keeps the sandbox** and is reachable
+  regardless of env readiness.
 - **Idle wake**: idle auto-pause resolves session spec > agent
   sessionDefaults > env lifecycle and applies on every Running path. An
   idle-paused session (Paused, desiredState still Running) wakes on task
-  dispatch (the task controller refreshes lastActiveTime); leaving Paused —
-  wake or explicit resume — resets lastActiveTime so a stale timestamp
-  cannot immediately re-pause. Resuming is persisted but emits no event; the
+  dispatch (the task controller refreshes lastActiveTime and bumps
+  status.activityRevision, conflict-retried on both the touch and the
+  usage-aggregation paths; a replacement session with a different UID
+  receives neither tokens nor activity); the transition INTO Paused records
+  status.pauseActivityRevision (= activityRevision) plus status.lastPauseTime
+  — only activity strictly after the boundary counts as fresh (pre-pause
+  activity never wakes a held session). The revision counter orders
+  same-second touches (metav1.Time truncates to whole seconds); a nil
+  revision boundary (pre-upgrade Paused) falls back to the timestamp
+  comparison, and a nil timestamp boundary counts any unexpired activity as
+  fresh until the next INTO-Paused records it; leaving Paused — wake or
+  explicit resume — resets lastActiveTime so a stale timestamp cannot
+  immediately re-pause. Resuming is persisted but emits no event; the
   following Running publish emits `session.resumed`.
+- **Execution gates** (nil Execution/field defaults true):
+  `autoStart=false` publishes Paused (emitting `session.paused`) instead of
+  Running while lastActiveTime is nil — the first task activity wakes the
+  session; `resumable=false` holds Paused until task activity in ALL
+  configurations (explicit-resume wake disabled; pre-pause activity stays
+  at or below pauseActivityRevision, so it cannot count as fresh; post-pause
+  activity survives re-publishes and wakes) — wake-on-task still resumes;
+  `interruptible=false` fails interrupt tasks terminally (TaskFailed
+  "session is not interruptible", §7).
 - **Expiry snapshot**: `status.expiryTime` = creationTimestamp +
   env lifecycle.maxLifetimeSeconds, refreshed from a live env BEFORE the
   Expired check (extensions honored); the snapshot survives env deletion.
@@ -240,8 +266,41 @@ Binding rules (each pinned by envtest):
 - **Event integration**: lifecycle events are appended BEFORE the status
   write on every phase change (§5); append failure → EventStoreReady=False +
   recoverable Failed (30s retry), with a terminal exemption for
-  Cancelled/Expired (published best-effort, retried after store recovery).
-  Status pointers only advance.
+  Cancelled/Completed/Expired (published best-effort, retried after store
+  recovery).
+  Status pointers only advance. `input.initialMessage` is enqueued as
+  `user.message` (key `initial:<UID>`) before the first Running publish;
+  store failure retries via controller backoff without demoting the phase.
+  Enqueue is once per session: `status.initialMessageEnqueuedTime` marks
+  completion and survives retention (a later pause/resume never
+  re-enqueues).
+- **Terminal callback** (`session_callback.go`): a true terminal transition
+  (Cancelled/Completed/Expired — Failed is recoverable, excluded) POSTs
+  `{sessionName, sessionId, phase, eventType, eventSequence, lastEventId}`
+  to `spec.callback.url` AFTER the status write. `events` empty delivers all
+  three terminal types; non-empty is a membership filter; empty `url` is a
+  no-op. Bearer token from `secretRef` (https required; downgrade redirects
+  refused); 10s timeout. The terminal commit carries CallbackFailed=True
+  reason CallbackPending (crash-window marker; success persists the clear).
+  Failure sets
+  CallbackFailed=True (best-effort, never changes the phase); the terminal
+  short-circuit re-POSTs on a 30s cadence while failing and clears the
+  condition on success — independently of the append retry (the callback
+  needs only the committed terminal status, not the event store).
+  At-least-once: receivers dedupe by sessionId+eventType.
+- **Lifecycle checkpoints** (`session_checkpoint.go`): a transition INTO
+  Paused or a true terminal (Cancelled/Completed/Expired) stores a checkpoint
+  anchoring event replay — `ckpt_<UID>_<phase>` (deterministic, latest-wins
+  upsert), Sequence = current `eventSequence`, State =
+  `{phase, lastEventId, sessionName}` — and sets `status.lastCheckpointID`.
+  The phase commit carries CheckpointReady=False reason CheckpointPending
+  (crash-window marker; success flips True). A missing, pending or failed
+  checkpoint (`CheckpointReady=False`) retries on the 30s
+  cadence in the terminal short-circuit (gated on the terminal append
+  landing, which anchors the stream) and on Paused steady-state
+  re-publishes. Best-effort: failure never demotes the phase;
+  Events==nil/legacy skips it. Harness conversation-state checkpoints
+  (`checkpointEveryTurns`) remain PR2.
 - **Watches**: ManagedAgent/AgentEnvironment changes map to referencing
   event-mode sessions, so reference loss is observed immediately;
   AgentRuntime changes re-reconcile sessions whose runtimeRef names the
@@ -266,36 +325,58 @@ Source: `pkg/events` (model `event.go`, contract `store.go`, adapters
   produced on runtimeRef task success when the runtime still resolves
   (§3, best-effort post-success); assistant.thinking/tool/harness
   production is Phase 3.
-- **Contract**: seven methods — Append, AppendIfAbsent, Read, Get,
-  CreateCheckpoint, GetCheckpoint, Subscribe. Sequences monotonic per session
-  from 1; a non-empty idempotencyKey makes Append idempotent too (hit →
-  existing EventID); caller-set EventID reuse → ErrDuplicateEventID; Read
-  defaults 100 / caps 1000; Get → ErrEventNotFound; checkpoints latest-wins,
-  absent → (nil,nil); Subscribe buffered 64, replay-then-live, skip-on-full
-  (backfill via Read/afterSequence), closed on ctx.Done. One shared contract
-  suite exercises every adapter.
+- **Contract**: eight methods — Append, AppendIfAbsent, Read, Get,
+  CreateCheckpoint, GetCheckpoint, Subscribe, DeleteOlderThan. Sequences
+  monotonic per session from 1; a non-empty idempotencyKey makes Append
+  idempotent too (hit → existing EventID); caller-set EventID reuse →
+  ErrDuplicateEventID; Read defaults 100 / caps 1000; Get → ErrEventNotFound;
+  checkpoints latest-wins, absent → (nil,nil); Subscribe buffered 64,
+  replay-then-live, skip-on-full (backfill via Read/afterSequence), closed on
+  ctx.Done. DeleteOlderThan(cutoff) deletes events with Timestamp strictly
+  older than cutoff (visibility-agnostic) and returns the count; sequences
+  are never reused or renumbered, checkpoints and live subscribers are
+  untouched, and a repeat call returns 0. One shared contract suite
+  exercises every adapter.
 - **Backends**: memory (in-process, O(1) indexed, dev/e2e, volatile) and
   postgres (lib/pq; advisory-locked sequence assignment, ON CONFLICT
-  idempotency, unique event_id index, 40001 retry ≤3; LISTEN/NOTIFY wake +
+  idempotency with a once-retried retention-race lookup miss, unique event_id
+  index, 40001 retry ≤3; OpenPostgres idempotently backfills missing
+  sequence high-water marks from MAX(sequence) so upgraded streams survive
+  tail retention without sequence reuse — the backfill covers head-only
+  upgrades; rollout: before enabling retention, stop pre-upgrade writers
+  and verify the floor covers their final writes (a merge-base writer
+  ignores the floor and can reuse acknowledged sequences after pruning;
+  restarting the head cannot repair that); LISTEN/NOTIFY wake +
   500ms fallback poll + drain-until-short-page; 1ms batch delivery grace then
   skip-on-full; pool 10/5/5m; server-side statement_timeout 30s unless
   caller-set; TIMESTAMPTZ microsecond precision). Factory: `NewStore(backend,
   dsn)`, unknown backend rejected, postgres requires a DSN.
 - **Idempotency keys in use**: session lifecycle `<UID>:<phase>:<seq>`;
-  append-to-session `task:<UID>`; interrupt `interrupt:<UID>`. Retried
-  reconciles dedupe in the store.
+  append-to-session `task:<UID>`; initialMessage `initial:<UID>`; interrupt
+  `interrupt:<UID>`. Retried reconciles dedupe in the store. Dedup evidence
+  is subject to retention: a keyed append retried after its event aged out
+  appends fresh.
 - **Redaction + offload** (LimitingStore, wraps either backend): sensitive
   keys (api_key/token/secret/password/authorization, case-insensitive),
   Bearer tokens and `sk-` style keys → `[REDACTED]` before storage; payloads
   over 32 KiB (default) offloaded to an ObjectStore under
-  `<escaped session>/<escaped eventID>` (checkpoints: `<session>/chk/<id>`)
+  `<escaped session>/<escaped eventID>/<nonce>` (fresh hex(8-byte) nonce per
+  offload — retention cleanup never deletes a reused EventID's live object;
+  EventID "chk" reserved; caller-set IDs with empty/`.`/`..` path segments
+  rejected; checkpoints: `<session>/chk/<id>`)
   and stored as `{"$ref","size"}` stubs; idempotency-hit orphans cleaned;
+  an ownership pre-check (inner.Get) gates every offload — a live row under
+  the ID skips it, and a checkpoint offload is refused while a pre-upgrade
+  EventID-"chk" row owns the flat `<session>/chk` object, so filesystem
+  legacy-file removal only ever hits orphans;
   filesystem adapter writes atomically (temp+rename) and validates keys
   against traversal. Checkpoint State takes the same path.
 - **Stream keys**: `<k8s-namespace>/<sessionID>` where sessionID is
   `sess_<UID>` (assigned on first publish). Controllers compose the
   namespace (`sessionStreamKey`); HTTPStore splits on the first `/` into
-  `?namespace=` so streams never collapse across namespaces.
+  `?namespace=` so streams never collapse across namespaces. HTTPStore reads
+  and streams with `visibility=all` (trusted internal client, unfiltered
+  contract; the public API/SDK default stays `user`).
 - **SSE resume**: backlog drained via paged Read, then live Subscribe;
   server-side gap self-heal backfills skipped sequences; frames carry
   `id: <sequence>`; 15s `: ping` heartbeats; clients resume with
@@ -311,9 +392,10 @@ Served by `cmd/event-api` (flags: --bind-address :8082, --store-backend,
 
 ```
 POST /v1/sessions/{session}/events            → 201 {eventId, sequence}
-GET  /v1/sessions/{session}/events            ?afterSequence=&limit= → {events}
-GET  /v1/sessions/{session}/events/{eventId}  → Event | 404
-GET  /v1/sessions/{session}/stream            ?afterSequence= → SSE
+GET  /v1/sessions/{session}/events            ?afterSequence=&limit=&visibility= → {events}
+DELETE /v1/sessions/{session}/events          ?before=RFC3339 (required) → 200 {deleted}
+GET  /v1/sessions/{session}/events/{eventId}  → Event | 404 (unfiltered)
+GET  /v1/sessions/{session}/stream            ?afterSequence=&visibility= → SSE
 POST /v1/sessions/{session}/checkpoint        → 201 stored checkpoint
 GET  /v1/sessions/{session}/checkpoint        → Checkpoint | 404
 GET  /healthz
@@ -326,10 +408,24 @@ GET  /healthz
 - Append body: {type, payload?, idempotencyKey?, producer?, correlationId?,
   visibility?, eventId?}; server assigns sequence/timestamp; idempotent retry
   returns the original event; eventId reuse → 409; bodies capped 8 MiB (413);
-  negative query values → 400; types extensible (non-empty, no whitespace).
+  negative query values → 400; missing/invalid `before` on DELETE → 400;
+  types extensible (non-empty, no whitespace).
+- Reads/streams filter by `?visibility=user|internal|all` (default `user`;
+  unknown → 400) at the API boundary — the store contract stays unfiltered.
+  List pages filter after Read (may be shorter than limit; the additive
+  `nextAfterSequence` cursor — last raw fetched sequence, omitted on an
+  empty raw page — advances past fully-filtered pages); SSE skips
+  non-matching frames (delivered ids may gap; the id line is authoritative).
+  Get by ID is intentionally unfiltered. No internal events are produced yet
+  (harness, PR2); this is a read filter, not access control (Phase 4).
+  The SDK's ReadEvents inherits the user-only default and drops the cursor:
+  filtered backfill must use ReadPage (nextAfterSequence) or
+  WithVisibility(all).
 - Stateless: no Kubernetes API access, no session-existence checks — unknown
   sessions create streams on demand.
 - No authentication until Phase 4; the ingress NetworkPolicy is the boundary.
+  The DELETE events route is a destructive surface under that same NP-only
+  boundary until Phase 4 capability tokens.
 
 The broader platform REST API of the original Managed Agents spec (/v1/sessions CRUD as a
 Kubernetes-fronting platform API) is NOT implemented; the Kubernetes API
@@ -344,8 +440,8 @@ Source: `pkg/task/session_mode.go`, `controller.go`; CEL on AgentTaskSpec.
 | --- | --- | --- |
 | `legacy` (default) | runtime dispatch: gates → sandbox → submit → poll → callback/finalizer; POST /tasks without runtimeRef, protocol adapter with it (§3) | — |
 | `append-to-session` | append `user.message` (payload = opaque input, correlationId = task name) to the session stream; Succeeded once durably stored; output {eventId, sequence, sessionRef} | requires sessionRef |
-| `create-session` | provision `<task>-sess` (no ownerRef; task label + agentRef validated on reuse; >63-char names truncated + fnv hash; env from task > agent default; initialMessage from input.message), then append as above; output adds sessionName | must NOT set sessionRef |
-| `interrupt: true` | append `session.interrupted` + set desiredState=Paused (conflict-retried); output {interrupted: true}; Running/Paused gate (Paused → no-op success); legacy session refused ("session is not event-mode") | requires sessionRef and non-legacy mode |
+| `create-session` | provision `<task>-sess` (no ownerRef; task label + agentRef validated on reuse; >63-char names truncated + fnv hash; env from task > agent default; initialMessage from input.message), then append as above; the session controller also enqueues initialMessage at first Running (`initial:<UID>`) — both user.message events exist, consumers dedupe semantically (harness, Phase 3); output adds sessionName | must NOT set sessionRef |
+| `interrupt: true` | append `session.interrupted` + set desiredState=Paused (conflict-retried); output {interrupted: true}; Running/Paused gate (Paused → no-op success); legacy session refused ("session is not event-mode"); session `execution.interruptible=false` → terminal TaskFailed ("session is not interruptible") regardless of retry budget, no event/pause; pause update guards: UID mismatch requeues, live non-interruptible refuses, terminal desiredState skips the pause | requires sessionRef and non-legacy mode |
 
 Session-mode activation requires a configured event store AND a non-legacy
 mode; with `--event-api-disabled` the task falls back to legacy dispatch.
@@ -440,7 +536,8 @@ Detailed scope, reserved-field inventory and declared limitations:
 
 - **Phase 3** — platform-harness (inline `spec.harness`), Anthropic model
   adapter, assistant/tool event production, checkpoint-driven wake/recovery,
-  `Completed` phase, session input/retention/callback behavior.
+  session retention behavior (initialMessage, execution gates, terminal
+  callback and the eventRetentionSeconds sweep already landed).
 - **Phase 4** — capability tokens + Event API authentication, credential
   projection enforcement, MCP tunnel, tool audit/approval state machine,
   domain egress enforcement, sandboxes quota.

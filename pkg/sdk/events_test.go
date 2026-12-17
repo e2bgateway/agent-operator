@@ -108,6 +108,162 @@ func TestReadEventsAndStream(t *testing.T) {
 	require.Empty(t, errs)
 }
 
+// TestReadEventsVisibility pins the SDK visibility plumbing against a fake
+// applying the documented server filter: the default omits the param (server
+// default user hides internal), WithVisibility sets it, and invalid values
+// pass through to the server's 400.
+func TestReadEventsVisibility(t *testing.T) {
+	userEv := testEvent
+	userEv.Visibility = "user"
+	internalEv := testEvent
+	internalEv.EventID = "evt_2"
+	internalEv.Sequence = 2
+	internalEv.Visibility = "internal"
+	queries := make(chan url.Values, 4)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/sessions/{session}/events", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		queries <- q
+		vis := q.Get("visibility")
+		if vis == "" {
+			vis = "user"
+		}
+		if vis != "user" && vis != "internal" && vis != "all" {
+			writeTestJSON(w, http.StatusBadRequest, map[string]string{"error": "visibility must be user, internal or all"})
+			return
+		}
+		var out []Event
+		for _, ev := range []Event{userEv, internalEv} {
+			if vis == "all" || ev.Visibility == vis {
+				out = append(out, ev)
+			}
+		}
+		writeTestJSON(w, http.StatusOK, map[string]any{"events": out})
+	})
+	srv := newFakeEventAPI(t, mux)
+	c := NewClientFromInterfaces(fake.NewSimpleClientset(), srv.URL)
+
+	evs, err := c.ReadEvents(context.Background(), "default", "s1", 0, 100)
+	require.NoError(t, err)
+	require.Len(t, evs, 1)
+	require.Equal(t, "evt_1", evs[0].EventID)
+	q := <-queries
+	_, ok := q["visibility"]
+	require.False(t, ok, "default ReadEvents must omit the visibility param")
+
+	evs, err = c.ReadEvents(context.Background(), "default", "s1", 0, 100, WithVisibility("all"))
+	require.NoError(t, err)
+	require.Len(t, evs, 2)
+	q = <-queries
+	require.Equal(t, "all", q.Get("visibility"))
+
+	evs, err = c.ReadEvents(context.Background(), "default", "s1", 0, 100, WithVisibility("internal"))
+	require.NoError(t, err)
+	require.Len(t, evs, 1)
+	require.Equal(t, "evt_2", evs[0].EventID)
+	q = <-queries
+	require.Equal(t, "internal", q.Get("visibility"))
+
+	_, err = c.ReadEvents(context.Background(), "default", "s1", 0, 100, WithVisibility("bogus"))
+	require.ErrorContains(t, err, "visibility must be user, internal or all")
+	<-queries
+}
+
+// TestReadPageCursor pins ReadPage's raw-page cursor: a fully-filtered page
+// keeps nextAfterSequence for resuming, an empty raw page yields 0, events
+// decode alongside the cursor, and ReadOptions pass through unchanged.
+func TestReadPageCursor(t *testing.T) {
+	queries := make(chan url.Values, 4)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/sessions/{session}/events", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		queries <- q
+		switch q.Get("afterSequence") {
+		case "0":
+			// Fully-filtered raw page: no visible events, cursor advances.
+			writeTestJSON(w, http.StatusOK, map[string]any{"events": []Event{}, "nextAfterSequence": 7})
+		case "7":
+			writeTestJSON(w, http.StatusOK, map[string]any{"events": []Event{testEvent}, "nextAfterSequence": 9})
+		default:
+			// End of stream: empty raw page, server omits the cursor.
+			writeTestJSON(w, http.StatusOK, map[string]any{"events": []Event{}})
+		}
+	})
+	srv := newFakeEventAPI(t, mux)
+	c := NewClientFromInterfaces(fake.NewSimpleClientset(), srv.URL)
+
+	page, err := c.ReadPage(context.Background(), "default", "s1", 0, 100, WithVisibility("all"))
+	require.NoError(t, err)
+	require.Empty(t, page.Events)
+	require.Equal(t, int64(7), page.NextAfterSequence, "a fully-filtered page must keep the raw cursor")
+	q := <-queries
+	require.Equal(t, "default", q.Get("namespace"))
+	require.Equal(t, "0", q.Get("afterSequence"))
+	require.Equal(t, "100", q.Get("limit"))
+	require.Equal(t, "all", q.Get("visibility"))
+
+	page, err = c.ReadPage(context.Background(), "default", "s1", page.NextAfterSequence, 100)
+	require.NoError(t, err)
+	require.Len(t, page.Events, 1)
+	require.Equal(t, "evt_1", page.Events[0].EventID)
+	require.Equal(t, int64(9), page.NextAfterSequence)
+	q = <-queries
+	require.Equal(t, "7", q.Get("afterSequence"))
+	_, ok := q["visibility"]
+	require.False(t, ok, "default ReadPage must omit the visibility param")
+
+	page, err = c.ReadPage(context.Background(), "default", "s1", page.NextAfterSequence, 100)
+	require.NoError(t, err)
+	require.Empty(t, page.Events)
+	require.Zero(t, page.NextAfterSequence, "an omitted cursor must decode as 0 (end of stream)")
+	q = <-queries
+	require.Equal(t, "9", q.Get("afterSequence"))
+}
+
+// TestStreamEventsVisibilityOption: the default stream omits the visibility
+// param (server default user); WithStreamVisibility sets it on the request.
+func TestStreamEventsVisibilityOption(t *testing.T) {
+	queries := make(chan url.Values, 2)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/sessions/{session}/stream", func(w http.ResponseWriter, r *http.Request) {
+		queries <- r.URL.Query()
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		data, _ := json.Marshal(testEvent)
+		_, _ = fmt.Fprintf(w, "id: 1\ndata: %s\n\n", data)
+		flusher.Flush()
+		<-r.Context().Done()
+	})
+	srv := newFakeEventAPI(t, mux)
+	c := NewClientFromInterfaces(fake.NewSimpleClientset(), srv.URL)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	evCh, errCh := c.StreamEvents(ctx, "default", "s1", 0)
+	<-evCh
+	q := <-queries
+	_, ok := q["visibility"]
+	require.False(t, ok, "default StreamEvents must omit the visibility param")
+	cancel()
+	for range evCh {
+	}
+	for range errCh {
+	}
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	evCh2, errCh2 := c.StreamEvents(ctx2, "default", "s1", 0, WithStreamVisibility("all"))
+	<-evCh2
+	q = <-queries
+	require.Equal(t, "all", q.Get("visibility"))
+	cancel2()
+	for range evCh2 {
+	}
+	for range errCh2 {
+	}
+}
+
 func TestStreamMultilineDataAndReconnect(t *testing.T) {
 	var mu sync.Mutex
 	conns := 0
@@ -151,6 +307,118 @@ func TestStreamMultilineDataAndReconnect(t *testing.T) {
 	// The reconnect resumes after the last observed sequence.
 	q := <-resume
 	require.Equal(t, "1", q.Get("afterSequence"))
+	cancel()
+	for range evCh {
+	}
+	for range errCh {
+	}
+}
+
+// A 4xx stream response is permanent: the error is reported once, both
+// channels close, and no reconnect is attempted.
+func TestStream4xxTerminal(t *testing.T) {
+	var mu sync.Mutex
+	reqs := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/sessions/{session}/stream", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reqs++
+		mu.Unlock()
+		writeTestJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid visibility"})
+	})
+	srv := newFakeEventAPI(t, mux)
+	c := NewClientFromInterfaces(fake.NewSimpleClientset(), srv.URL)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	evCh, errCh := c.StreamEvents(ctx, "default", "s1", 0, WithStreamVisibility("bogus"))
+	select {
+	case err := <-errCh:
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "400")
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for the terminal stream error")
+	}
+	select {
+	case _, ok := <-evCh:
+		require.False(t, ok, "event channel must close on a terminal error")
+	case <-time.After(3 * time.Second):
+		t.Fatal("event channel did not close after the terminal error")
+	}
+	for range errCh {
+		t.Fatal("a terminal error must be reported exactly once")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, 1, reqs, "a 4xx must not be retried")
+}
+
+// A terminal (4xx) error must be observable even when the error buffer is
+// full of unread transient reports: the stream drains buffered errors to
+// make room instead of dropping the terminal report and closing silently.
+func TestStreamTerminalErrorFullBuffer(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/sessions/{session}/stream", func(w http.ResponseWriter, r *http.Request) {
+		writeTestJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid visibility"})
+	})
+	srv := newFakeEventAPI(t, mux)
+	c := NewClientFromInterfaces(fake.NewSimpleClientset(), srv.URL)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch := make(chan Event, streamBuffer)
+	errCh := make(chan error, streamBuffer)
+	for range streamBuffer {
+		errCh <- errors.New("transient")
+	}
+	c.stream(ctx, "default", "s1", 0, "", ch, errCh)
+	found := false
+	for len(errCh) > 0 {
+		if err := <-errCh; strings.Contains(err.Error(), "400") {
+			found = true
+		}
+	}
+	require.True(t, found, "the terminal error must be delivered even with a full error buffer")
+}
+
+// A 5xx stream response keeps the existing reconnect backoff: the error is
+// reported and the next connection delivers events.
+func TestStream5xxReconnects(t *testing.T) {
+	var mu sync.Mutex
+	reqs := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/sessions/{session}/stream", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reqs++
+		n := reqs
+		mu.Unlock()
+		if n == 1 {
+			writeTestJSON(w, http.StatusInternalServerError, map[string]string{"error": "boom"})
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		data, _ := json.Marshal(testEvent)
+		_, _ = fmt.Fprintf(w, "id: 1\ndata: %s\n\n", data)
+		flusher.Flush()
+		<-r.Context().Done()
+	})
+	srv := newFakeEventAPI(t, mux)
+	c := NewClientFromInterfaces(fake.NewSimpleClientset(), srv.URL)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	evCh, errCh := c.StreamEvents(ctx, "default", "s1", 0)
+	select {
+	case err := <-errCh:
+		require.Contains(t, err.Error(), "500")
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for the 500 report")
+	}
+	select {
+	case ev := <-evCh:
+		require.Equal(t, "evt_1", ev.EventID)
+	case <-time.After(5 * time.Second):
+		t.Fatal("5xx must keep reconnecting")
+	}
 	cancel()
 	for range evCh {
 	}

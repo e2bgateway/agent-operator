@@ -97,7 +97,8 @@ type HTTPStore struct {
 	client  *http.Client
 
 	// UnaryTimeout bounds each unary call (Append/AppendIfAbsent/Read/Get/
-	// CreateCheckpoint/GetCheckpoint) independently of the caller's context.
+	// CreateCheckpoint/GetCheckpoint/DeleteOlderThan) independently of the
+	// caller's context.
 	// Defaults to DefaultUnaryTimeout; set <=0 to disable (caller ctx only).
 	// It does NOT apply to Subscribe, whose SSE stream is long-lived.
 	UnaryTimeout time.Duration
@@ -173,6 +174,9 @@ func (s *HTTPStore) Read(ctx context.Context, sessionID string, afterSequence in
 	q := url.Values{}
 	q.Set("afterSequence", strconv.FormatInt(max(afterSequence, 0), 10))
 	q.Set("limit", strconv.Itoa(max(limit, 0)))
+	// The operator is a trusted internal client: preserve the unfiltered
+	// EventStore contract instead of the API's user-only default.
+	q.Set("visibility", visibilityAll)
 	code, data, err := s.do(ctx, http.MethodGet, s.sessionURL(sessionID, "events", q), nil)
 	if err != nil {
 		return nil, fmt.Errorf("read session %q events: %w", sessionID, err)
@@ -247,6 +251,29 @@ func (s *HTTPStore) GetCheckpoint(ctx context.Context, sessionID string) (*Check
 	}
 }
 
+// DeleteOlderThan implements EventStore over DELETE events?before=<RFC3339>.
+// The cutoff is sent with nanosecond precision (still valid RFC3339) so the
+// strictly-older-than boundary survives the round trip.
+func (s *HTTPStore) DeleteOlderThan(ctx context.Context, sessionID string, cutoff time.Time) (int64, error) {
+	q := url.Values{}
+	q.Set("before", cutoff.UTC().Format(time.RFC3339Nano))
+	code, data, err := s.do(ctx, http.MethodDelete, s.sessionURL(sessionID, "events", q), nil)
+	if err != nil {
+		return 0, fmt.Errorf("delete events older than %s in session %q: %w", cutoff.Format(time.RFC3339Nano), sessionID, err)
+	}
+	if code != http.StatusOK {
+		return 0, fmt.Errorf("delete events older than %s in session %q: status %d: %s",
+			cutoff.Format(time.RFC3339Nano), sessionID, code, apiErrorMessage(data))
+	}
+	var out struct {
+		Deleted int64 `json:"deleted"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return 0, fmt.Errorf("decode delete response for session %q: %w", sessionID, err)
+	}
+	return out.Deleted, nil
+}
+
 // Subscribe implements EventStore over SSE. The returned channel is buffered
 // (64); deliveries to a full buffer are skipped (consumers recover via Read),
 // and the channel is closed when ctx is done. The server replays the backlog
@@ -292,6 +319,8 @@ func (s *HTTPStore) streamOnce(ctx context.Context, sessionID string, after int6
 	gotFrame := false
 	q := url.Values{}
 	q.Set("afterSequence", strconv.FormatInt(after, 10))
+	// Unfiltered operator stream (same stance as Read).
+	q.Set("visibility", visibilityAll)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.sessionURL(sessionID, "stream", q), nil)
 	if err != nil {
 		return last, gotFrame

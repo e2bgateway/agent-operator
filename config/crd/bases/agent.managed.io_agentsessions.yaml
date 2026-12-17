@@ -104,11 +104,12 @@ spec:
                 default: Running
                 description: |-
                   desiredState is the declarative lifecycle control: Running (default),
-                  Paused, or Cancelled.
+                  Paused, Cancelled, or Completed (terminal).
                 enum:
                 - Running
                 - Paused
                 - Cancelled
+                - Completed
                 type: string
               environmentRef:
                 description: |-
@@ -208,6 +209,12 @@ spec:
           status:
             description: status reports the observed session state.
             properties:
+              activityRevision:
+                description: |-
+                  activityRevision counts successful task activity touches; metav1.Time
+                  truncates to whole seconds, so the counter orders same-second activity.
+                format: int64
+                type: integer
               boundPod:
                 description: boundPod is the soft-affinity Pod tasks prefer; any Pod
                   can resume from the shared PVC.
@@ -288,20 +295,41 @@ spec:
                   referenced AgentEnvironment is deleted.
                 format: date-time
                 type: string
+              initialMessageEnqueuedTime:
+                description: |-
+                  initialMessageEnqueuedTime is when input.initialMessage was enqueued;
+                  non-nil means done (the marker survives event retention).
+                format: date-time
+                type: string
               lastActiveTime:
                 description: lastActiveTime is the last observed task activity in
                   this session.
                 format: date-time
                 type: string
               lastCheckpointID:
-                description: lastCheckpointID points at the most recent harness checkpoint.
+                description: |-
+                  lastCheckpointID points at the most recent session lifecycle checkpoint
+                  (Paused/terminal transitions); harness checkpoints arrive with PR2.
                 type: string
               lastEventID:
                 description: lastEventID points at the most recent event in the event
                   store.
                 type: string
+              lastPauseTime:
+                description: |-
+                  lastPauseTime is when the session entered Paused; only activity after
+                  this instant counts as fresh for wake-on-task (timestamp fallback when
+                  pauseActivityRevision is unset).
+                format: date-time
+                type: string
               observedGeneration:
                 description: observedGeneration is the spec generation last reconciled.
+                format: int64
+                type: integer
+              pauseActivityRevision:
+                description: |-
+                  pauseActivityRevision is the activityRevision recorded on transition
+                  INTO Paused; only a higher revision counts as fresh. nil = pre-upgrade.
                 format: int64
                 type: integer
               phase:

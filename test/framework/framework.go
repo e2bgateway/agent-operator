@@ -394,8 +394,8 @@ func (f *Framework) CreateEnvironment(ctx context.Context, name, templateName st
 
 // CreateEventSession creates an event-mode AgentSession (environmentRef +
 // execution opt it into the event-driven lifecycle; legacy sessions use
-// CreateSession).
-func (f *Framework) CreateEventSession(ctx context.Context, name, agentName, envName string) error {
+// CreateSession). Optional mutators adjust the spec before create.
+func (f *Framework) CreateEventSession(ctx context.Context, name, agentName, envName string, mutate ...func(*agentv1alpha1.AgentSession)) error {
 	s := &agentv1alpha1.AgentSession{
 		Name: name, Namespace: f.Namespace,
 		Spec: agentv1alpha1.AgentSessionSpec{
@@ -403,6 +403,9 @@ func (f *Framework) CreateEventSession(ctx context.Context, name, agentName, env
 			EnvironmentRef: &corev1.LocalObjectReference{Name: envName},
 			Execution:      &agentv1alpha1.SessionExecution{},
 		},
+	}
+	for _, m := range mutate {
+		m(s)
 	}
 	err := f.Client.Create(ctx, s)
 	if apierrors.IsAlreadyExists(err) {
@@ -446,7 +449,7 @@ func (f *Framework) WaitForSessionPhase(ctx context.Context, name, phase string,
 	return &out, nil
 }
 
-// SetSessionDesiredState updates spec.desiredState (Running/Paused/Cancelled).
+// SetSessionDesiredState updates spec.desiredState (Running/Paused/Cancelled/Completed).
 func (f *Framework) SetSessionDesiredState(ctx context.Context, name, state string) error {
 	var s agentv1alpha1.AgentSession
 	if err := f.Client.Get(ctx, types.NamespacedName{Name: name, Namespace: f.Namespace}, &s); err != nil {

@@ -233,6 +233,9 @@ func TestRunningTaskAgentDeleted(t *testing.T) {
 	// envtest has no garbage collector: delete the pod manually to mirror
 	// the ownerReference cascade that happens in a real cluster.
 	require.NoError(t, k8sClient.Delete(ctx, pod))
+	// The task controller watches neither pods nor agents: wake the poll now
+	// instead of waiting out the 5s pollInterval requeue.
+	wakeObject(t, &agentv1alpha1.AgentTask{Name: "task-orphan", Namespace: "default"})
 
 	eventually(t, 30*time.Second, func() bool {
 		phase := taskPhase(t, "task-orphan")

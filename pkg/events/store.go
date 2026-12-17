@@ -17,6 +17,7 @@ package events
 import (
 	"context"
 	"errors"
+	"time"
 )
 
 // ErrEventNotFound is returned by Get when no event matches the session/event ID.
@@ -58,4 +59,9 @@ type EventStore interface {
 	// than the buffer may be partially dropped, and consumers backfill via
 	// Read/afterSequence.
 	Subscribe(ctx context.Context, sessionID string, afterSequence int64) (<-chan Event, error)
+	// DeleteOlderThan deletes events with Timestamp strictly older than
+	// cutoff and returns the count. Sequences are never reused or renumbered:
+	// Read skips the gaps, checkpoints are untouched, and deletion applies to
+	// all events regardless of visibility.
+	DeleteOlderThan(ctx context.Context, sessionID string, cutoff time.Time) (deleted int64, err error)
 }

@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -31,9 +32,9 @@ func TestMemoryStoreContract(t *testing.T) {
 	testStoreContract(t, NewMemoryStore())
 }
 
-// TestMemoryStoreReadSequenceBoundaries: Read slices the dense sequence
-// directly, so boundary inputs (after == len, after > len, negative after,
-// oversized limit, unknown session) must stay correct.
+// TestMemoryStoreReadSequenceBoundaries: Read locates the first sequence
+// greater than after, so boundary inputs (after == last, after > last,
+// negative after, oversized limit, unknown session) must stay correct.
 func TestMemoryStoreReadSequenceBoundaries(t *testing.T) {
 	s := NewMemoryStore()
 	ctx := context.Background()
@@ -105,4 +106,55 @@ func TestMemoryStoreGetByIDIndex(t *testing.T) {
 	got, err = s.Get(ctx, "s1", ids[0])
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"i":0}`, string(got.Payload))
+}
+
+// TestMemoryStoreDeleteOlderThan: retention is visibility-agnostic, live
+// subscribers keep receiving after a delete, and Read stays correct across
+// the sequence gaps deletion leaves.
+func TestMemoryStoreDeleteOlderThan(t *testing.T) {
+	s := NewMemoryStore()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	base := time.Now().UTC().Truncate(time.Second).Add(-3 * time.Hour)
+
+	ch, err := s.Subscribe(ctx, "s1", 0)
+	require.NoError(t, err)
+
+	oldInternal, err := s.Append(ctx, "s1", Event{Type: TypeUserMessage, Visibility: VisibilityInternal, Timestamp: base})
+	require.NoError(t, err)
+	_, err = s.Append(ctx, "s1", Event{Type: TypeUserMessage, Timestamp: base.Add(time.Second)})
+	require.NoError(t, err)
+	newInternal, err := s.Append(ctx, "s1", Event{Type: TypeUserMessage, Visibility: VisibilityInternal, Timestamp: base.Add(2 * time.Second)})
+	require.NoError(t, err)
+	for range 3 {
+		recvEvent(t, ch) // drain the replay
+	}
+
+	deleted, err := s.DeleteOlderThan(ctx, "s1", base.Add(1500*time.Millisecond))
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), deleted, "retention applies to internal events too")
+	_, err = s.Get(ctx, "s1", oldInternal)
+	require.ErrorIs(t, err, ErrEventNotFound)
+	got, err := s.Read(ctx, "s1", 0, 0)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, newInternal, got[0].EventID)
+	assert.Equal(t, int64(3), got[0].Sequence)
+
+	// The live channel is unaffected: appends after the delete still deliver.
+	id, err := s.Append(ctx, "s1", Event{Type: TypeUserMessage})
+	require.NoError(t, err)
+	ev := recvEvent(t, ch)
+	assert.Equal(t, id, ev.EventID)
+	assert.Equal(t, int64(4), ev.Sequence)
+
+	// Emptying the log leaves Read correct for every boundary input.
+	deleted, err = s.DeleteOlderThan(ctx, "s1", time.Now().UTC().Add(time.Hour))
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), deleted)
+	for _, after := range []int64{-1, 0, 4, 1 << 40} {
+		got, err = s.Read(ctx, "s1", after, 0)
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	}
 }

@@ -157,3 +157,20 @@ func TestFilesystemObjectStoreConcurrentPutNoTornReads(t *testing.T) {
 	require.Len(t, entries, 1, "only the object file may remain, no temp files")
 	assert.Equal(t, "evt_blob", entries[0].Name())
 }
+
+// TestFilesystemObjectStorePutOverLegacyFlatFile: a legacy flat object (a
+// FILE at <session>/<eventID>) must not block a nonce-keyed Put that needs a
+// DIRECTORY at that path — the legacy file is removed as part of the write.
+func TestFilesystemObjectStorePutOverLegacyFlatFile(t *testing.T) {
+	root := t.TempDir()
+	s := NewFilesystemObjectStore(root)
+	ctx := context.Background()
+	require.NoError(t, s.Put(ctx, "s1/evt_legacy", []byte("legacy-flat")))
+	require.NoError(t, s.Put(ctx, "s1/evt_legacy/0123456789abcdef", []byte("fresh")))
+	raw, err := s.Get(ctx, "s1/evt_legacy/0123456789abcdef")
+	require.NoError(t, err)
+	assert.Equal(t, "fresh", string(raw))
+	fi, err := os.Stat(filepath.Join(root, "s1", "evt_legacy"))
+	require.NoError(t, err)
+	assert.True(t, fi.IsDir(), "the legacy flat file must be replaced by the nonce key's directory")
+}

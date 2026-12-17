@@ -15,13 +15,16 @@
 package task
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 	"github.com/e2bgateway/agent-operator/pkg/events"
@@ -83,8 +86,7 @@ func newEventSessionFixture(t *testing.T, prefix, ip string) {
 }
 
 // Unit: the phase → event type mapping. Resuming is intermediate and emits
-// no event (the Running publish emits session.resumed); Pending/Completed
-// emit none either.
+// no event (the Running publish emits session.resumed); Pending emits none.
 func TestPhaseToEventType(t *testing.T) {
 	cases := []struct {
 		old, new, want string
@@ -100,7 +102,8 @@ func TestPhaseToEventType(t *testing.T) {
 		{agentv1alpha1.SessionPhaseRunning, agentv1alpha1.SessionPhaseFailed, events.TypeSessionFailed},
 		{agentv1alpha1.SessionPhaseRunning, agentv1alpha1.SessionPhaseExpired, events.TypeSessionExpired},
 		{agentv1alpha1.SessionPhaseFailed, agentv1alpha1.SessionPhaseRunning, events.TypeSessionStarted},
-		{agentv1alpha1.SessionPhaseRunning, agentv1alpha1.SessionPhaseCompleted, ""},
+		{agentv1alpha1.SessionPhaseRunning, agentv1alpha1.SessionPhaseCompleted, events.TypeSessionCompleted},
+		{agentv1alpha1.SessionPhasePaused, agentv1alpha1.SessionPhaseCompleted, events.TypeSessionCompleted},
 	}
 	for _, c := range cases {
 		require.Equal(t, c.want, phaseToEventType(c.old, c.new), "%s -> %s", c.old, c.new)
@@ -253,8 +256,9 @@ func TestEventSessionEventStoreFailureRecovery(t *testing.T) {
 }
 
 // Recovery test split: the store heals but the spec is UNCHANGED
-// — the session must recover autonomously via the 30s failure requeue, with
-// no spec flip to force a reconcile. The heal+flip variant stays covered by
+// — the session must recover autonomously with no spec flip to force a
+// reconcile (a metadata-only wake triggers the retry pass; the 30s failure
+// requeue is the fallback). The heal+flip variant stays covered by
 // TestEventSessionEventStoreFailureRecovery above.
 func TestEventSessionEventStoreRecoveryWithoutSpecChange(t *testing.T) {
 	skipWithoutEnvtest(t)
@@ -271,9 +275,11 @@ func TestEventSessionEventStoreRecoveryWithoutSpecChange(t *testing.T) {
 			cond != nil && cond.Status == metav1.ConditionFalse
 	})
 
-	// Heal the store and DO NOT touch the spec: the 30s requeue must drive
-	// the recovery on its own (tolerate ~35-40s).
+	// Heal the store and DO NOT touch the spec: a metadata-only wake drives
+	// the recovery reconcile immediately (generation unchanged; the 30s
+	// failure requeue remains the fallback).
 	suiteEventStore.failAppend.Store(false)
+	wakeObject(t, &agentv1alpha1.AgentSession{Name: "evrs-sess", Namespace: "default"})
 	eventually(t, 40*time.Second, func() bool {
 		live := getSession(t, "evrs-sess")
 		cond := eventStoreReadyCond(live)
@@ -306,9 +312,11 @@ func TestEventSessionTerminalAppendRetriedAfterStoreRecovery(t *testing.T) {
 			cond != nil && cond.Status == metav1.ConditionFalse
 	})
 
-	// Heal the store and DO NOT touch the spec: the 30s requeue must retry
-	// the terminal append on its own (tolerate ~35-40s).
+	// Heal the store and DO NOT touch the spec: a metadata-only wake drives
+	// the terminal-append retry immediately (generation unchanged; the 30s
+	// failure requeue remains the fallback).
 	suiteEventStore.failAppend.Store(false)
+	wakeObject(t, &agentv1alpha1.AgentSession{Name: "tars-sess", Namespace: "default"})
 	eventually(t, 40*time.Second, func() bool {
 		live := getSession(t, "tars-sess")
 		cond := eventStoreReadyCond(live)
@@ -381,6 +389,8 @@ func TestEventSessionUsageAggregation(t *testing.T) {
 		require.NoError(t, k8sClient.Create(ctx, task))
 		eventually(t, 30*time.Second, func() bool { return taskPhase(t, name) == agentv1alpha1.TaskPhaseRunning })
 		f.complete(name, pkgruntime.TaskStatus{Phase: pkgruntime.TaskSucceeded, Usage: &usage})
+		// Wake the poll so the completion is observed without the 5s requeue.
+		wakeObject(t, &agentv1alpha1.AgentTask{Name: name, Namespace: "default"})
 		eventually(t, 30*time.Second, func() bool { return taskPhase(t, name) == agentv1alpha1.TaskPhaseSucceeded })
 	}
 	runTask("evu-task1", pkgruntime.Usage{InputTokens: 11, OutputTokens: 7})
@@ -395,4 +405,87 @@ func TestEventSessionUsageAggregation(t *testing.T) {
 	})
 	// Session stays Running: usage touches must not disturb the lifecycle.
 	require.Equal(t, agentv1alpha1.SessionPhaseRunning, getSession(t, "evu-sess").Status.Phase)
+}
+
+// input.initialMessage is enqueued once as user.message (key initial:<UID>)
+// at session start; pause/resume must not duplicate it.
+func TestEventSessionInitialMessageEnqueued(t *testing.T) {
+	skipWithoutEnvtest(t)
+	createEnvWithTemplate(t, "im-env", "im-tmpl")
+	createSessionAgent(t, "im")
+	cleanupAgent(t, "im-agent", "default")
+	cleanupSession(t, "im-sess", "default")
+	s := &agentv1alpha1.AgentSession{
+		Name: "im-sess", Namespace: "default",
+		Spec: agentv1alpha1.AgentSessionSpec{
+			AgentRef:       corev1.LocalObjectReference{Name: "im-agent"},
+			EnvironmentRef: &corev1.LocalObjectReference{Name: "im-env"},
+			Input:          &agentv1alpha1.SessionInput{InitialMessage: "hello harness"},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, s))
+	driveSandboxReady(t, "im-sess-sbx", "default", "10.1.9.2")
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, "im-sess").Status.Phase == agentv1alpha1.SessionPhaseRunning
+	})
+	live := getSession(t, "im-sess")
+	evs, err := suiteEvents.Read(ctx, sessionStreamKey(live), 0, 1000)
+	require.NoError(t, err)
+	var found *events.Event
+	for i := range evs {
+		if evs[i].Type == events.TypeUserMessage {
+			found = &evs[i]
+		}
+	}
+	require.NotNil(t, found, "initialMessage must be enqueued as user.message")
+	require.JSONEq(t, `{"message":"hello harness"}`, string(found.Payload))
+	require.Equal(t, "initial:"+string(live.UID), found.IdempotencyKey)
+	// Pause/resume must not duplicate it.
+	setDesiredState(t, "im-sess", agentv1alpha1.DesiredStatePaused)
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, "im-sess").Status.Phase == agentv1alpha1.SessionPhasePaused
+	})
+	setDesiredState(t, "im-sess", agentv1alpha1.DesiredStateRunning)
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, "im-sess").Status.Phase == agentv1alpha1.SessionPhaseRunning
+	})
+	require.Equal(t, 1, countType(eventTypes(t, getSession(t, "im-sess")), events.TypeUserMessage))
+}
+
+// Control: a session without spec.input produces zero user.message events.
+func TestEventSessionNoInputNoUserMessage(t *testing.T) {
+	skipWithoutEnvtest(t)
+	newEventSessionFixture(t, "imn", "10.1.9.3")
+	require.Equal(t, 0, countType(eventTypes(t, getSession(t, "imn-sess")), events.TypeUserMessage))
+}
+
+// No-sandbox Running path, first pass: the enqueue must land under the
+// composed stream key even though publish has not assigned status.sessionID
+// yet (the helper bootstraps it exactly as publish does).
+func TestInitialMessageNoSandboxFirstPass(t *testing.T) {
+	s := hardeningSession("imns-sess", "")
+	s.Status.SessionID = ""
+	s.Spec.Input = &agentv1alpha1.SessionInput{InitialMessage: "hello"}
+	env := hardeningReadyEnv("imns-sess-env")
+	env.Spec.Sandbox = nil // no-sandbox Running path
+	sch := hardeningScheme(t)
+	c := fake.NewClientBuilder().WithScheme(sch).
+		WithObjects(s, hardeningAgent("imns-sess-agent"), env).
+		WithStatusSubresource(s).Build()
+	store := events.NewMemoryStore()
+	r := &AgentSessionReconciler{Client: c, Scheme: sch, Events: store}
+	require.NoError(t, reconcileSession(t, r, s.Name))
+	var live agentv1alpha1.AgentSession
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: s.Name, Namespace: "default"}, &live))
+	require.Equal(t, agentv1alpha1.SessionPhaseRunning, live.Status.Phase)
+	evs, err := store.Read(context.Background(), sessionStreamKey(&live), 0, 100)
+	require.NoError(t, err)
+	var found *events.Event
+	for i := range evs {
+		if evs[i].Type == events.TypeUserMessage {
+			found = &evs[i]
+		}
+	}
+	require.NotNil(t, found, "initialMessage must land under the composed stream key")
+	require.Equal(t, "initial:"+string(live.UID), found.IdempotencyKey)
 }

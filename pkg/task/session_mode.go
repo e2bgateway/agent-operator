@@ -153,9 +153,8 @@ func (r *AgentTaskReconciler) reconcileSessionMode(ctx context.Context, t *agent
 }
 
 // interruptSession appends session.interrupted and pauses the session.
-// Gate: the session must be Running or Paused — interrupting an already
-// paused session is a no-op success (the pause is re-asserted). Any other
-// phase (Starting/terminal/legacy) requeues SessionNotRunning.
+// Gate: Running or Paused (already-paused → no-op success); other phases
+// requeue SessionNotRunning. interruptible=false fails the task terminally.
 func (r *AgentTaskReconciler) interruptSession(ctx context.Context, t *agentv1alpha1.AgentTask, sess *agentv1alpha1.AgentSession) (ctrl.Result, error) {
 	if sess == nil {
 		return r.conditionRequeue(ctx, t, agentv1alpha1.ConditionSessionNotFound, "session not found", missingRequeue)
@@ -165,6 +164,12 @@ func (r *AgentTaskReconciler) interruptSession(ctx context.Context, t *agentv1al
 		// interrupt — this is not a phase-based refusal.
 		return r.conditionRequeue(ctx, t, agentv1alpha1.ConditionSessionNotRunning,
 			"session is not event-mode", notReadyRequeue)
+	}
+	if !executionInterruptible(sess) {
+		// Terminal refusal regardless of the retry budget: no event, no pause.
+		t.Status.Attempts++
+		meta.RemoveStatusCondition(&t.Status.Conditions, agentv1alpha1.ConditionSessionNotRunning)
+		return r.finishTask(ctx, t, nil, agentv1alpha1.TaskPhaseFailed, agentv1alpha1.ConditionTaskFailed, "session is not interruptible")
 	}
 	if sess.Status.SessionID == "" ||
 		(sess.Status.Phase != agentv1alpha1.SessionPhaseRunning && sess.Status.Phase != agentv1alpha1.SessionPhasePaused) {
@@ -182,20 +187,40 @@ func (r *AgentTaskReconciler) interruptSession(ctx context.Context, t *agentv1al
 	}
 	// Declarative pause: the session controller owns the phase transition.
 	// Conflicts re-read and retry; a persistent conflict requeues via error.
+	// Guards on the re-read object: a replaced session is never paused, a
+	// live non-interruptible session refuses terminally, and the owner's
+	// terminal desiredState wins over the pause.
 	if sess.Spec.DesiredState != agentv1alpha1.DesiredStatePaused {
 		nn := types.NamespacedName{Name: sess.Name, Namespace: sess.Namespace}
+		var refusal bool
 		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			var cur agentv1alpha1.AgentSession
 			if err := r.Client.Get(ctx, nn, &cur); err != nil {
 				return err
 			}
-			if cur.Spec.DesiredState == agentv1alpha1.DesiredStatePaused {
+			if cur.UID != sess.UID {
+				return fmt.Errorf("session %s was replaced since the interrupt event; requeue", sess.Name)
+			}
+			if !executionInterruptible(&cur) {
+				refusal = true
+				return nil
+			}
+			switch cur.Spec.DesiredState {
+			case agentv1alpha1.DesiredStateCompleted, agentv1alpha1.DesiredStateCancelled:
+				return nil // owner's terminal intent wins; skip the pause
+			case agentv1alpha1.DesiredStatePaused:
 				return nil
 			}
 			cur.Spec.DesiredState = agentv1alpha1.DesiredStatePaused
 			return r.Client.Update(ctx, &cur)
 		}); err != nil {
 			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		if refusal {
+			// Count the attempt once, outside the conflict retry loop.
+			t.Status.Attempts++
+			meta.RemoveStatusCondition(&t.Status.Conditions, agentv1alpha1.ConditionSessionNotRunning)
+			return r.finishTask(ctx, t, nil, agentv1alpha1.TaskPhaseFailed, agentv1alpha1.ConditionTaskFailed, "session is not interruptible")
 		}
 	}
 	return r.succeedSessionTask(ctx, t, sess, map[string]any{"interrupted": true})

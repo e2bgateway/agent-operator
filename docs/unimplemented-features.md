@@ -32,20 +32,28 @@ boundary.
   consuming user.message events and driving the session is Phase 3 —
   append-to-session still only stores the event, it never reaches the
   runtime.
-- **Checkpoint-driven wake/recovery**: checkpoint store/API exists and is
-  hardened (redaction + offload), but no component creates checkpoints from
-  agent state, `status.lastCheckpointID` is never set, and
-  `harness.recovery` (restart-from-checkpoint) is inert.
-- **`Completed` session phase**: reserved terminal phase; only a harness can
-  drive a session to Completed. The constant exists and the terminal
-  short-circuit handles it, but no transition produces it today.
-- **Session input/retention/callback behavior**: `input.initialMessage` is
-  recorded (create-session fills it) but never enqueued as an event;
-  `retention.eventRetentionSeconds`/`artifactRetentionSeconds` and
-  `callback` (terminal-event POST) are reserved; `execution` sub-fields
-  (mode sync vs asynchronous, streamProtocol, interruptible, resumable,
-  autoStart) do not change behavior — only the presence of `execution` opts
-  a session into event-mode.
+- **Checkpoint-driven wake/recovery**: the session controller now produces
+  lifecycle checkpoints (event-stream anchors) on transitions into
+  Paused/Cancelled/Completed/Expired and sets `status.lastCheckpointID`
+  (best-effort, latest-wins — see §3). Harness conversation-state checkpoints
+  (`checkpointEveryTurns`) and `harness.recovery` (restart-from-checkpoint)
+  remain PR2: nothing yet snapshots agent conversation state.
+- **Session retention behavior**: `input.initialMessage` is now enqueued as
+  `user.message` at first Running (key `initial:<UID>`),
+  `execution.autoStart`/`interruptible`/`resumable` are honored (table
+  below), and `callback` posts terminal lifecycle events (terminal-only,
+  events filter, 30s retry — see §3);
+  `retention.eventRetentionSeconds` is enforced on top of the store-level
+  retention contract (`DeleteOlderThan` on every EventStore adapter +
+  `DELETE /v1/sessions/{session}/events?before=`; sequences never reused,
+  offloaded objects deleted with their events): the session controller
+  sweeps on every event-mode pass — terminal short-circuits included — at
+  clamp(retention/4, 10s, 5min); sweep failure logs + 30s retry, never
+  demotes the phase, and status pointers are never rewritten.
+  `artifactRetentionSeconds` stays reserved (independent window, no artifact
+  enumeration); `execution.mode` (sync vs asynchronous) and `streamProtocol`
+  remain inert (PR2) — the presence of `execution` opts a session into
+  event-mode.
 
 ### Phase 4 — security enforcement
 
@@ -101,13 +109,13 @@ additive.
 | Conditions `HarnessReady` / `EnvironmentReady` / `ToolsReady` / `PolicyAccepted` | constants declared, never set |
 | `ManagedAgent.spec.model.provider` / `.parameters` | recorded + snapshotted; runtime config carries only the model name |
 | `ManagedAgent.spec.storage.retainOnDelete` | inert: the session PVC always carries a controller ownerReference and is garbage-collected with the agent |
-| `AgentSession.spec.input.initialMessage` | recorded (create-session fills it from the task input) but never enqueued into the event stream |
-| `AgentSession.spec.execution` sub-fields | presence opts into event-mode; mode/streamProtocol/interruptible/resumable/autoStart do not change behavior |
-| `AgentSession.spec.retention`, `.callback` | reserved (Phase 3) |
-| `AgentSession.status.lastCheckpointID` | never set (no checkpoint producer) |
-| `AgentSession` phase `Completed`, `Pausing` | Completed is harness-driven (Phase 3); Pausing is counted by quota aggregation but the state machine pauses directly (no intermediate publish) |
+| `AgentSession.spec.execution.mode` / `.streamProtocol` | inert (PR2): presence of `execution` opts into event-mode, but mode (sync/asynchronous) and streamProtocol do not change behavior. The other sub-fields are honored: autoStart=false publishes Paused (session.paused) until first task activity; interruptible=false fails interrupt tasks terminally ("session is not interruptible"); resumable=false holds Paused until task activity in all configurations (explicit-resume wake disabled; pause or spec-change clears pre-pause activity) — wake-on-task still resumes |
+| `AgentSession.spec.retention` | `eventRetentionSeconds` enforced: per-pass `DeleteOlderThan` sweep on event-mode sessions (cadence clamp(retention/4, 10s, 5min), terminal short-circuits included; failure logs + 30s retry, never demotes the phase, status pointers never rewritten); legacy sessions never swept; `artifactRetentionSeconds` reserved (independent window, no artifact enumeration) |
+| `AgentSession.spec.callback` | implemented with limits: terminal-only POST (Cancelled/Completed/Expired; Failed is recoverable, excluded), events filter, bearer secretRef, 30s retry while CallbackFailed=True — at-least-once, receivers dedupe by sessionId+eventType (§3) |
+| `AgentSession.status.lastCheckpointID` | set by the session controller on Paused/terminal transitions (lifecycle checkpoint, deterministic `ckpt_<UID>_<phase>`, latest-wins); harness conversation-state checkpoints remain PR2 |
+| `AgentSession` phase `Pausing` | counted by quota aggregation but the state machine pauses directly (no intermediate publish) |
 | `AgentTask.spec.priority` | recorded, not used for ordering (Phase 5) |
-| `AgentTask.spec.execution.interrupt` | implemented with limits: appends `session.interrupted` + sets desiredState=Paused; there is no harness mid-run cancellation to perform (Phase 3); interrupting a Paused session is a no-op success; legacy sessions are refused |
+| `AgentTask.spec.execution.interrupt` | implemented with limits: appends `session.interrupted` + sets desiredState=Paused; there is no harness mid-run cancellation to perform (Phase 3); interrupting a Paused session is a no-op success; legacy sessions are refused; `execution.interruptible=false` sessions fail the interrupt task terminally |
 | `AgentTool.spec.version` | recorded/snapshotted only |
 | `AgentTool.spec.capability` (scopes/network/credentials) | recorded, not enforced (Phase 4) |
 | `AgentTool.spec.execution` | defaults validate; toolserver does not consume it (Phase 4) |
@@ -190,6 +198,53 @@ Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
   content frames and the terminal response are aggregated into the task
   output; intermediate SSE deltas are not streamed into the event store
   (Phase 3 harness streaming).
+- **Idempotency-key dedup evidence is subject to retention**: dedup relies on
+  the stored event's key — a keyed append retried after its event aged out of
+  the retention window appends fresh (lifecycle, task, interrupt keys).
+  initialMessage is exempt once its `status.initialMessageEnqueuedTime`
+  marker commits (the marker survives retention): an interrupted pass
+  before the commit can re-deliver if retention removed the row — a
+  declared window.
+- **Legacy chk-prefix objects are a manual-inventory residual**: pre-upgrade
+  EventID-"chk" event rows are excluded from offload-ref cleanup (their refs
+  reach the checkpoint namespace) — retention deletes the rows but the
+  objects persist until manually inventoried.
+- **Session callback is at-least-once**: `spec.callback` POSTs once per true
+  terminal transition (Cancelled/Completed/Expired) after the status write;
+  the terminal commit carries CallbackFailed=True reason CallbackPending, so
+  an interrupted pass still retries (30s cadence). Receivers dedupe by
+  sessionId+eventType — a retry racing a slow success can deliver duplicates.
+  Post-commit condition writes are best-effort: a lost clear re-POSTs (dedupe
+  covers it). secretRef requires https; downgrade redirects are refused.
+- **Lifecycle checkpoints are event-stream anchors, not conversation state**:
+  the session controller writes a checkpoint on transitions into
+  Paused/Cancelled/Completed/Expired and retries a missing or failed one
+  (`CheckpointReady=False`) on the 30s cadence (terminal short-circuit /
+  Paused steady-state re-publishes). The ID
+  is deterministic (`ckpt_<UID>_<phase>`) so a re-attempt is an idempotent
+  latest-wins upsert; State carries `{phase, lastEventId, sessionName}` and
+  Sequence the current `eventSequence`. A failed write is best-effort (30s
+  requeue) and never demotes the phase. Harness conversation-state checkpoints
+  (`checkpointEveryTurns`) arrive with PR2.
+- **A lost best-effort activity touch delays wake-on-task**: wake-on-task
+  compares lastActiveTime against the pause boundary (lastPauseTime), so
+  pre-pause activity never wakes a held non-resumable session and post-pause
+  touches survive re-publishes. The touch is conflict-retried (bounded
+  re-read + re-apply); only after the retries exhaust does it stay
+  best-effort — the session stays Paused until the next task re-touches,
+  self-healing, never a stuck state.
+- **Event visibility is a read filter, not access control**: reads and streams
+  take `?visibility=user|internal|all` (default `user` hides internal events;
+  unknown values → 400). Filtering lives in the API handlers — list pages may
+  be shorter than limit (the additive `nextAfterSequence` cursor advances
+  past fully-filtered pages), SSE delivered ids may gap — and Get by ID stays
+  intentionally unfiltered (direct reference). No producer emits internal
+  events yet (harness, PR2), so the default changes no observable behavior
+  today. Authentication/authorization remains Phase 4.
+- **The DELETE events route is a destructive surface under the NP-only
+  boundary**: `DELETE /v1/sessions/{session}/events?before=` deletes stored
+  events with no authentication until Phase 4 capability tokens; the ingress
+  NetworkPolicy is the only gate.
 
 ## 4. Open review minors
 
@@ -205,6 +260,13 @@ completed-history summary below. Still open:
 
 ### Completed history (summary)
 
+- **Phase 3 (in progress)**: `desiredState=Completed` drives the terminal
+  `Completed` phase (client/harness-driven; `session.completed` event,
+  terminal exemption + append retry, excluded from `concurrentSessions`);
+  `spec.callback` posts terminal lifecycle events (terminal-only delivery,
+  events filter, bearer secretRef, CallbackFailed 30s retry); Event API
+  reads/streams filter by visibility (default user-only, Get-by-ID
+  unfiltered — see limitations above).
 - **Phase 0/1 minors (10/10)**: CI bundle drift gate; example
   newline; CheckSessionQuota merged into CheckSessionAdmission (+1 concurrent
   slot semantics pinned); NP-delete ownerRef verification; ConditionReady

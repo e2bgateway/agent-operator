@@ -22,6 +22,8 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
@@ -156,10 +158,13 @@ func TestTaskAppendToSessionIdempotent(t *testing.T) {
 	sess := getSession(t, "tmi-sess")
 	require.Len(t, userMessages(t, sess), 1)
 
-	// Direct re-reconciles of the terminal task.
+	// Direct re-reconciles of the terminal task. Conflict-tolerant: the
+	// shared manager's reconcilers race the terminal finalizer removal.
 	for range 3 {
-		_, err := r.Reconcile(ctx, ctrl.Request{Name: "tmi-task", Namespace: "default"})
-		require.NoError(t, err)
+		require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			_, err := r.Reconcile(ctx, ctrl.Request{Name: "tmi-task", Namespace: "default"})
+			return err
+		}))
 	}
 	// Spec touches force fresh manager passes too.
 	for i := range 3 {
@@ -225,9 +230,21 @@ func TestTaskCreateSession(t *testing.T) {
 	require.NotEmpty(t, out["eventId"])
 	require.Positive(t, out["sequence"])
 
+	// Both user.message events exist: the task's full input (task:<taskUID>)
+	// and the session controller's initialMessage enqueue (initial:<sessUID>);
+	// consumers dedupe semantically (harness, Phase 3).
 	msgs := userMessages(t, sess)
-	require.Len(t, msgs, 1)
-	require.JSONEq(t, `{"message":"hello world","extra":1}`, string(msgs[0].Payload))
+	require.Len(t, msgs, 2)
+	byKey := map[string]events.Event{}
+	for _, m := range msgs {
+		byKey[m.IdempotencyKey] = m
+	}
+	taskMsg, ok := byKey["task:"+string(live.UID)]
+	require.True(t, ok, "task:<UID> user.message missing")
+	require.JSONEq(t, `{"message":"hello world","extra":1}`, string(taskMsg.Payload))
+	initialMsg, ok := byKey["initial:"+string(sess.UID)]
+	require.True(t, ok, "initial:<UID> user.message missing")
+	require.JSONEq(t, `{"message":"hello world"}`, string(initialMsg.Payload))
 	_, submitted := f.submitted("tmc-task")
 	require.False(t, submitted)
 
@@ -288,6 +305,67 @@ func TestTaskInterrupt(t *testing.T) {
 	require.NoError(t, k8sClient.Create(ctx, task2))
 	eventually(t, 30*time.Second, func() bool { return taskPhase(t, "tmt-int2") == agentv1alpha1.TaskPhaseSucceeded })
 	require.Equal(t, agentv1alpha1.DesiredStatePaused, getSession(t, "tmt-sess").Spec.DesiredState)
+}
+
+// execution.interruptible=false: an interrupt task fails terminally with
+// TaskFailed "session is not interruptible"; the session stays Running and
+// no interrupt event is appended.
+func TestEventSessionNotInterruptible(t *testing.T) {
+	skipWithoutEnvtest(t)
+	createEnvWithTemplate(t, "nin-env", "nin-tmpl")
+	createReadyAgent(t, "nin-agent")
+	cleanupAgent(t, "nin-agent", "default")
+	cleanupSession(t, "nin-sess", "default")
+	s := &agentv1alpha1.AgentSession{
+		Name: "nin-sess", Namespace: "default",
+		Spec: agentv1alpha1.AgentSessionSpec{
+			AgentRef:       corev1.LocalObjectReference{Name: "nin-agent"},
+			EnvironmentRef: &corev1.LocalObjectReference{Name: "nin-env"},
+			Execution:      &agentv1alpha1.SessionExecution{Interruptible: new(false)},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, s))
+	driveSandboxReady(t, "nin-sess-sbx", "default", "10.1.10.2")
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, "nin-sess").Status.Phase == agentv1alpha1.SessionPhaseRunning
+	})
+	r, _ := newModeRuntime(t)
+
+	cleanupTask(t, "nin-int", "default")
+	task := newTask("nin-int", "nin-agent")
+	task.Spec.SessionRef = &corev1.LocalObjectReference{Name: "nin-sess"}
+	task.Spec.Execution = &agentv1alpha1.TaskExecution{Mode: "append-to-session", Interrupt: new(true)}
+	require.NoError(t, k8sClient.Create(ctx, task))
+	eventually(t, 30*time.Second, func() bool { return taskPhase(t, "nin-int") == agentv1alpha1.TaskPhaseFailed })
+
+	live := getTaskObj(t, "nin-int")
+	require.Equal(t, int32(1), live.Status.Attempts)
+	require.NotNil(t, live.Status.CompletionTime)
+	cond := meta.FindStatusCondition(live.Status.Conditions, agentv1alpha1.ConditionTaskFailed)
+	require.NotNil(t, cond, "TaskFailed condition must be set")
+	require.Contains(t, cond.Message, "not interruptible")
+
+	sess := getSession(t, "nin-sess")
+	require.Equal(t, agentv1alpha1.SessionPhaseRunning, sess.Status.Phase)
+	require.Equal(t, agentv1alpha1.DesiredStateRunning, sess.Spec.DesiredState)
+	evTypes := eventTypes(t, sess)
+	require.Zero(t, countType(evTypes, events.TypeSessionInterrupted), "types: %v", evTypes)
+	require.Zero(t, countType(evTypes, events.TypeSessionPaused), "types: %v", evTypes)
+	require.Empty(t, userMessages(t, sess))
+
+	// A previously requeued task must not keep SessionNotRunning alongside
+	// the terminal refusal. Plant the stale condition and re-run the refusal
+	// directly (the manager short-circuits terminal tasks).
+	pokeStatus(t, getTaskObj(t, "nin-int"), func(tt *agentv1alpha1.AgentTask) {
+		meta.SetStatusCondition(&tt.Status.Conditions, metav1.Condition{
+			Type: agentv1alpha1.ConditionSessionNotRunning, Status: metav1.ConditionTrue,
+			Reason: "Stale", Message: "session phase is Starting",
+		})
+	})
+	_, err := r.interruptSession(ctx, getTaskObj(t, "nin-int"), getSession(t, "nin-sess"))
+	require.NoError(t, err)
+	require.False(t, hasCondition(getTaskObj(t, "nin-int"), agentv1alpha1.ConditionSessionNotRunning),
+		"terminal refusal must clear a stale SessionNotRunning condition")
 }
 
 // Acceptance 5: an explicitly Paused session refuses append-to-session with

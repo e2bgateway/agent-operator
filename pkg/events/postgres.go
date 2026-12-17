@@ -36,7 +36,8 @@ import (
 // Append to leave a committed event, even under concurrency.
 // agent_events_notify_trg fires pg_notify('agent_events', session_id) on every
 // INSERT so Subscribe can wake on notifications instead of waiting for the
-// fallback poll tick.
+// fallback poll tick. agent_event_sequences holds the per-session sequence
+// high-water mark so retention deletes never cause sequence reuse.
 const postgresDDL = `
 CREATE TABLE IF NOT EXISTS agent_events (
   session_id TEXT NOT NULL, sequence BIGINT NOT NULL, event_id TEXT NOT NULL,
@@ -48,6 +49,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS agent_events_event_id ON agent_events(session_
 CREATE TABLE IF NOT EXISTS agent_checkpoints (
   session_id TEXT PRIMARY KEY, checkpoint_id TEXT NOT NULL, sequence BIGINT NOT NULL,
   state JSONB, created_at TIMESTAMPTZ NOT NULL);
+CREATE TABLE IF NOT EXISTS agent_event_sequences (
+  session_id TEXT PRIMARY KEY, last_sequence BIGINT NOT NULL);
 CREATE OR REPLACE FUNCTION agent_events_notify() RETURNS trigger AS $$
 BEGIN PERFORM pg_notify('agent_events', NEW.session_id); RETURN NEW; END
 $$ LANGUAGE plpgsql;
@@ -163,6 +166,15 @@ func OpenPostgres(dsn string) (*PostgresStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate postgres schema: %w", err)
 	}
+	// Upgrade backfill (idempotent): pre-table streams have no high-water mark;
+	// without it, tail retention before the first insert would reuse sequences.
+	if _, err := db.ExecContext(ctx, `INSERT INTO agent_event_sequences (session_id, last_sequence)
+		SELECT session_id, MAX(sequence) FROM agent_events
+		WHERE session_id NOT IN (SELECT session_id FROM agent_event_sequences)
+		GROUP BY session_id ON CONFLICT (session_id) DO NOTHING`); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("backfill sequence high-water marks: %w", err)
+	}
 	return &PostgresStore{db: db, dsn: effectiveDSN}, nil
 }
 
@@ -182,7 +194,8 @@ func (s *PostgresStore) Append(ctx context.Context, sessionID string, event Even
 	return s.insertEvent(ctx, ev, ev.IdempotencyKey != "")
 }
 
-// AppendIfAbsent implements EventStore.
+// AppendIfAbsent implements EventStore. A concurrent retention delete freeing
+// the key mid-append is retried once: the retry inserts a fresh event.
 func (s *PostgresStore) AppendIfAbsent(ctx context.Context, sessionID, idempotencyKey string, event Event) (string, error) {
 	event.IdempotencyKey = idempotencyKey
 	ev, err := prepareEvent(sessionID, event)
@@ -195,7 +208,8 @@ func (s *PostgresStore) AppendIfAbsent(ctx context.Context, sessionID, idempoten
 // insertEvent runs the append transaction, retrying serialization failures
 // (SQLSTATE 40001) up to serializationRetries times. With idempotent set, the
 // INSERT uses ON CONFLICT (session_id, idempotency_key) DO NOTHING and falls
-// back to selecting the existing event's ID.
+// back to selecting the existing event's ID; a lookup miss caused by a
+// concurrent retention delete retries the insert+lookup once.
 func (s *PostgresStore) insertEvent(ctx context.Context, ev Event, idempotent bool) (string, error) {
 	var id string
 	err := s.retrySerialization(ctx, func() error {
@@ -206,42 +220,67 @@ func (s *PostgresStore) insertEvent(ctx context.Context, ev Event, idempotent bo
 			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, ev.SessionID); err != nil {
 				return fmt.Errorf("lock session %q: %w", ev.SessionID, err)
 			}
-			var seq int64
-			if err := tx.QueryRowContext(ctx,
-				`SELECT COALESCE(MAX(sequence),0)+1 FROM agent_events WHERE session_id=$1`, ev.SessionID,
-			).Scan(&seq); err != nil {
-				return fmt.Errorf("next sequence for session %q: %w", ev.SessionID, err)
-			}
-			ev.Sequence = seq
-
-			query := `INSERT INTO agent_events
-				(session_id, sequence, event_id, type, ts, producer, correlation_id, idempotency_key, payload, visibility, redacted)
-				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`
-			if idempotent {
-				query += ` ON CONFLICT (session_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING`
-			}
-			query += ` RETURNING event_id`
-
-			err := tx.QueryRowContext(ctx, query,
-				ev.SessionID, ev.Sequence, ev.EventID, ev.Type, ev.Timestamp,
-				nullIfEmpty(ev.Producer), nullIfEmpty(ev.CorrelationID), nullIfEmpty(ev.IdempotencyKey),
-				jsonParam(ev.Payload), ev.Visibility, ev.Redaction.Applied,
-			).Scan(&id)
-			switch {
-			case errors.Is(err, sql.ErrNoRows):
-				// ON CONFLICT DO NOTHING: the key already exists, return the
-				// existing event's ID without appending a duplicate.
+			for attempt := 0; ; attempt++ {
+				// The high-water mark keeps sequences monotonic across retention:
+				// MAX(sequence) alone would reuse sequences once DeleteOlderThan
+				// removes the newest events.
+				var seq int64
 				if err := tx.QueryRowContext(ctx,
-					`SELECT event_id FROM agent_events WHERE session_id=$1 AND idempotency_key=$2`,
-					ev.SessionID, ev.IdempotencyKey,
-				).Scan(&id); err != nil {
-					return fmt.Errorf("lookup existing event for idempotency key: %w", err)
+					`SELECT GREATEST(COALESCE(MAX(sequence),0),
+						COALESCE((SELECT last_sequence FROM agent_event_sequences WHERE session_id=$1),0))+1
+					FROM agent_events WHERE session_id=$1`, ev.SessionID,
+				).Scan(&seq); err != nil {
+					return fmt.Errorf("next sequence for session %q: %w", ev.SessionID, err)
+				}
+				ev.Sequence = seq
+
+				query := `INSERT INTO agent_events
+					(session_id, sequence, event_id, type, ts, producer, correlation_id, idempotency_key, payload, visibility, redacted)
+					VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`
+				if idempotent {
+					query += ` ON CONFLICT (session_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING`
+				}
+				query += ` RETURNING event_id`
+
+				err := tx.QueryRowContext(ctx, query,
+					ev.SessionID, ev.Sequence, ev.EventID, ev.Type, ev.Timestamp,
+					nullIfEmpty(ev.Producer), nullIfEmpty(ev.CorrelationID), nullIfEmpty(ev.IdempotencyKey),
+					jsonParam(ev.Payload), ev.Visibility, ev.Redaction.Applied,
+				).Scan(&id)
+				switch {
+				case errors.Is(err, sql.ErrNoRows):
+					// ON CONFLICT DO NOTHING: the key already exists, return the
+					// existing event's ID without appending a duplicate.
+					lookupErr := tx.QueryRowContext(ctx,
+						`SELECT event_id FROM agent_events WHERE session_id=$1 AND idempotency_key=$2`,
+						ev.SessionID, ev.IdempotencyKey,
+					).Scan(&id)
+					if errors.Is(lookupErr, sql.ErrNoRows) {
+						// A concurrent DeleteOlderThan committed between the
+						// INSERT and this lookup, freeing the idempotency key:
+						// retry the insert+lookup once (the retry inserts fresh
+						// under the released key). A second miss is an error.
+						if idempotent && attempt == 0 {
+							continue
+						}
+						return fmt.Errorf("lookup existing event for idempotency key: %w", lookupErr)
+					}
+					if lookupErr != nil {
+						return fmt.Errorf("lookup existing event for idempotency key: %w", lookupErr)
+					}
+					return nil
+				case err != nil:
+					return mapDuplicateError(ev, err)
+				}
+				// Committed insert only: an idempotency hit must not advance the
+				// high-water mark past sequences that were never stored.
+				if _, err := tx.ExecContext(ctx, `INSERT INTO agent_event_sequences (session_id, last_sequence)
+					VALUES ($1,$2) ON CONFLICT (session_id) DO UPDATE SET last_sequence=EXCLUDED.last_sequence`,
+					ev.SessionID, ev.Sequence); err != nil {
+					return fmt.Errorf("advance sequence high-water for session %q: %w", ev.SessionID, err)
 				}
 				return nil
-			case err != nil:
-				return mapDuplicateError(ev, err)
 			}
-			return nil
 		})
 	})
 	if err != nil {
@@ -291,6 +330,20 @@ func (s *PostgresStore) Get(ctx context.Context, sessionID, eventID string) (Eve
 		return Event{}, fmt.Errorf("get event %q in session %q: %w", eventID, sessionID, err)
 	}
 	return ev, nil
+}
+
+// DeleteOlderThan implements EventStore. Checkpoints and the sequence
+// high-water mark are untouched, so later appends never reuse sequences.
+func (s *PostgresStore) DeleteOlderThan(ctx context.Context, sessionID string, cutoff time.Time) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM agent_events WHERE session_id=$1 AND ts < $2`, sessionID, cutoff)
+	if err != nil {
+		return 0, fmt.Errorf("delete events older than %s for session %q: %w", cutoff.Format(time.RFC3339Nano), sessionID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("count deleted events for session %q: %w", sessionID, err)
+	}
+	return n, nil
 }
 
 // CreateCheckpoint implements EventStore (upsert, latest wins).

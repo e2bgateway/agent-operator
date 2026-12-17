@@ -33,6 +33,10 @@ import (
 // ErrEventNotFound is returned by GetEvent when the event does not exist (404).
 var ErrEventNotFound = errors.New("event not found")
 
+// errStreamTerminal marks a permanent (4xx) stream failure: reconnecting
+// cannot succeed, so stream reports it and stops.
+var errStreamTerminal = errors.New("terminal stream error")
+
 const (
 	// streamBuffer sizes the StreamEvents channels; deliveries to a full
 	// event buffer are skipped (backfill via ReadEvents).
@@ -59,7 +63,8 @@ type appendEventRequest struct {
 }
 
 // AppendEvent appends ev to the session's event stream. A non-empty
-// IdempotencyKey makes the append idempotent server-side.
+// IdempotencyKey dedupes only within retention (an expired key appends fresh).
+// At-least-once: a freed-and-reused eventId can return a replacement's sequence.
 func (c *Client) AppendEvent(ctx context.Context, ns, session string, ev Event) (AppendResult, error) {
 	body := appendEventRequest{
 		EventID:        ev.EventID,
@@ -87,26 +92,42 @@ func (c *Client) AppendEvent(ctx context.Context, ns, session string, ev Event) 
 	return AppendResult{EventID: out.EventID, Sequence: out.Sequence}, nil
 }
 
-// ReadEvents lists events after afterSequence (limit <= 0 uses the server
-// default of 100, capped at 1000). Negative parameters are clamped to 0.
-func (c *Client) ReadEvents(ctx context.Context, ns, session string, afterSequence int64, limit int) ([]Event, error) {
+// ReadEvents lists events after afterSequence (limit <= 0 → default 100, cap
+// 1000, negatives clamped). It inherits the user-only default and drops the
+// cursor: filtered backfill needs ReadPage (nextAfterSequence) or WithVisibility(all).
+func (c *Client) ReadEvents(ctx context.Context, ns, session string, afterSequence int64, limit int, opts ...ReadOption) ([]Event, error) {
+	page, err := c.ReadPage(ctx, ns, session, afterSequence, limit, opts...)
+	return page.Events, err
+}
+
+// ReadPage reads one page and exposes nextAfterSequence for pagination
+// past fully-filtered pages. ReadEvents stays unchanged.
+func (c *Client) ReadPage(ctx context.Context, ns, session string, afterSequence int64, limit int, opts ...ReadOption) (EventPage, error) {
+	var o readOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
 	q := url.Values{}
 	q.Set("afterSequence", strconv.FormatInt(max(afterSequence, 0), 10))
 	q.Set("limit", strconv.Itoa(max(limit, 0)))
+	if o.visibility != "" {
+		q.Set("visibility", o.visibility)
+	}
 	code, data, err := c.do(ctx, http.MethodGet, c.sessionURL(ns, session, "events", q), nil)
 	if err != nil {
-		return nil, fmt.Errorf("read session %q events: %w", session, err)
+		return EventPage{}, fmt.Errorf("read session %q events: %w", session, err)
 	}
 	if code != http.StatusOK {
-		return nil, fmt.Errorf("read session %q events: status %d: %s", session, code, apiErrorMessage(data))
+		return EventPage{}, fmt.Errorf("read session %q events: status %d: %s", session, code, apiErrorMessage(data))
 	}
 	var out struct {
-		Events []Event `json:"events"`
+		Events            []Event `json:"events"`
+		NextAfterSequence int64   `json:"nextAfterSequence"`
 	}
 	if err := json.Unmarshal(data, &out); err != nil {
-		return nil, fmt.Errorf("decode session %q events: %w", session, err)
+		return EventPage{}, fmt.Errorf("decode session %q events: %w", session, err)
 	}
-	return out.Events, nil
+	return EventPage{Events: out.Events, NextAfterSequence: out.NextAfterSequence}, nil
 }
 
 // GetEvent fetches one event by ID; a missing event yields ErrEventNotFound.
@@ -135,8 +156,16 @@ func (c *Client) GetEvent(ctx context.Context, ns, session, eventID string) (Eve
 // full buffer are skipped — backfill via ReadEvents. Dropped connections are
 // re-established with exponential backoff (250ms→5s, half-jitter), resuming
 // after the last observed sequence; connection failures are reported
-// non-blockingly on the error channel. Both channels close when ctx is done.
-func (c *Client) StreamEvents(ctx context.Context, ns, session string, afterSequence int64) (<-chan Event, <-chan error) {
+// non-blockingly on the error channel. Both channels close when ctx is done
+// or on a permanent (4xx) stream failure, which is reported once and never
+// retried; a terminal report is delivered even with a full error buffer
+// (buffered transient reports are drained to make room). Visibility defaults
+// to the server's user-only filter; see WithStreamVisibility.
+func (c *Client) StreamEvents(ctx context.Context, ns, session string, afterSequence int64, opts ...StreamOption) (<-chan Event, <-chan error) {
+	var o streamOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
 	ch := make(chan Event, streamBuffer)
 	errCh := make(chan error, streamBuffer)
 	go func() {
@@ -146,7 +175,7 @@ func (c *Client) StreamEvents(ctx context.Context, ns, session string, afterSequ
 			errCh <- errors.New("no Event API URL configured (use WithEventAPIURL)")
 			return
 		}
-		c.stream(ctx, ns, session, max(afterSequence, 0), ch, errCh)
+		c.stream(ctx, ns, session, max(afterSequence, 0), o.visibility, ch, errCh)
 	}()
 	return ch, errCh
 }
@@ -190,15 +219,34 @@ func (c *Client) GetCheckpoint(ctx context.Context, ns, session string) (*Checkp
 }
 
 // stream maintains the SSE connection until ctx is done, reconnecting with
-// the last observed sequence after drops.
-func (c *Client) stream(ctx context.Context, ns, session string, after int64, ch chan Event, errCh chan error) {
+// the last observed sequence after drops. A permanent (4xx) failure stops the
+// loop after reporting the error. visibility ("" = server default) is sent on
+// every connection, including reconnects.
+func (c *Client) stream(ctx context.Context, ns, session string, after int64, visibility string, ch chan Event, errCh chan error) {
 	last := after
 	var bo reconnectBackoff
 	for ctx.Err() == nil {
 		var gotFrame bool
 		var err error
-		last, gotFrame, err = c.streamOnce(ctx, ns, session, last, ch)
+		last, gotFrame, err = c.streamOnce(ctx, ns, session, last, visibility, ch)
 		if err != nil && ctx.Err() == nil {
+			if errors.Is(err, errStreamTerminal) {
+				// A terminal error must be observable even when the buffer is
+				// full of unread transient reports: drain one buffered error
+				// per retry (bounded by the buffer size) to make room.
+				for range streamBuffer {
+					select {
+					case errCh <- err:
+						return // permanent failure: StreamEvents' defers close both channels
+					default:
+					}
+					select {
+					case <-errCh:
+					default:
+					}
+				}
+				return
+			}
 			select {
 			case errCh <- err:
 			default:
@@ -218,11 +266,14 @@ func (c *Client) stream(ctx context.Context, ns, session string, after int64, ch
 // streamOnce consumes one SSE connection, returning the last observed
 // sequence (including skipped deliveries), whether any frame was observed
 // (data or heartbeat), and any connection-level error.
-func (c *Client) streamOnce(ctx context.Context, ns, session string, after int64, ch chan Event) (int64, bool, error) {
+func (c *Client) streamOnce(ctx context.Context, ns, session string, after int64, visibility string, ch chan Event) (int64, bool, error) {
 	last := after
 	gotFrame := false
 	q := url.Values{}
 	q.Set("afterSequence", strconv.FormatInt(after, 10))
+	if visibility != "" {
+		q.Set("visibility", visibility)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.sessionURL(ns, session, "stream", q), nil)
 	if err != nil {
 		return last, gotFrame, err
@@ -234,6 +285,10 @@ func (c *Client) streamOnce(ctx context.Context, ns, session string, after int64
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, maxFrameBytes))
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+			return last, gotFrame, fmt.Errorf("%w: stream session %q: status %d: %s",
+				errStreamTerminal, session, resp.StatusCode, apiErrorMessage(data))
+		}
 		return last, gotFrame, fmt.Errorf("stream session %q: status %d: %s", session, resp.StatusCode, apiErrorMessage(data))
 	}
 

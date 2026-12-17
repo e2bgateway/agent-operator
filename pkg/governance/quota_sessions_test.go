@@ -62,6 +62,25 @@ func sessionQuota(sessions, concurrent int64) *agentv1alpha1.AgentQuota {
 	}
 }
 
+// Regression: terminal phases (Completed/Cancelled/Expired) never count
+// toward concurrentSessions — only Starting/Running/Pausing/Resuming do.
+func TestAggregateUsageConcurrentSessionsExcludesTerminals(t *testing.T) {
+	objs := []client.Object{eventSession("live")}
+	for name, phase := range map[string]string{
+		"done":      agentv1alpha1.SessionPhaseCompleted,
+		"cancelled": agentv1alpha1.SessionPhaseCancelled,
+		"expired":   agentv1alpha1.SessionPhaseExpired,
+	} {
+		s := eventSession(name)
+		s.Status.Phase = phase
+		objs = append(objs, s)
+	}
+	used, err := aggregateUsage(context.Background(), sessionQuotaClient(t, objs...), "ns")
+	require.NoError(t, err)
+	require.Equal(t, int64(1), used.ConcurrentSessions)
+	require.Equal(t, int64(4), used.Sessions)
+}
+
 // CheckSessionAdmission gates a not-yet-admitted session: aggregateUsage does
 // not count the caller in the concurrent tally, so admission adds one slot
 // (used.ConcurrentSessions + 1 > hard denies). hard.Sessions already counts

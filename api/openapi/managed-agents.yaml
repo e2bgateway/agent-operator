@@ -56,7 +56,11 @@ paths:
         are redacted (sensitive keys / bearer / sk- style secrets) and
         payloads larger than the inline limit (default 32 KiB) are offloaded
         to object storage and stored as {"$ref","size"} stubs. Request bodies
-        are capped at 8 MiB (413 above).
+        are capped at 8 MiB (413 above). The 201 body is read back via Get
+        after Append: if retention frees a caller-set eventId between the
+        two calls and the ID is reused, the response can describe the
+        replacement's sequence — clients needing exact-identity
+        acknowledgments must treat append as at-least-once.
       requestBody:
         required: true
         content:
@@ -89,8 +93,16 @@ paths:
     get:
       operationId: listEvents
       summary: List events after a sequence number (replay)
+      description: >-
+        Events are filtered by visibility after the store Read page, so a
+        page may contain fewer than limit events. Resume with afterSequence
+        set to nextAfterSequence (the last raw fetched sequence, omitted
+        when the raw page is empty) to advance past fully-filtered pages;
+        resuming after the last received sequence remains valid for
+        short-but-nonempty pages. Get by ID is not filtered.
       parameters:
         - $ref: "#/components/parameters/AfterSequence"
+        - $ref: "#/components/parameters/Visibility"
         - name: limit
           in: query
           description: >-
@@ -107,6 +119,30 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/EventList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    delete:
+      operationId: deleteEventsOlderThan
+      summary: Delete events strictly older than a timestamp (retention)
+      description: >-
+        Deletes events with timestamp strictly older than before, regardless
+        of visibility, and returns the deleted count. Sequences are never
+        reused or renumbered: reads skip the gaps and later appends continue
+        after the last assigned sequence. Checkpoints are untouched. Replay
+        older than the cutoff returns nothing. Offloaded payload objects are
+        deleted with their events (best-effort). Idempotent: a second call
+        with the same before returns 0.
+      parameters:
+        - $ref: "#/components/parameters/Before"
+      responses:
+        "200":
+          description: retention applied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteResponse"
         "400":
           $ref: "#/components/responses/BadRequest"
         "500":
@@ -151,9 +187,12 @@ paths:
         disconnects. Each frame is "id: <sequence>" followed by
         "data: <Event JSON>"; clients resume with afterSequence set to the
         last received id and backfill gaps via GET events. The connection
-        stays open — no terminating response body.
+        stays open — no terminating response body. Events not matching the
+        visibility filter are skipped, so delivered id values may gap; the
+        id line remains the authoritative resume point.
       parameters:
         - $ref: "#/components/parameters/AfterSequence"
+        - $ref: "#/components/parameters/Visibility"
       responses:
         "200":
           description: SSE stream opened
@@ -238,9 +277,36 @@ components:
         type: integer
         format: int64
         default: 0
+    Before:
+      name: before
+      in: query
+      required: true
+      description: >-
+        RFC3339 timestamp; events strictly older than this are deleted.
+        Missing or invalid values are rejected with 400.
+      schema:
+        type: string
+        format: date-time
+    Visibility:
+      name: visibility
+      in: query
+      description: >-
+        visibility filter for reads and streams: "user" (default) hides
+        internal events, "internal" returns only internal events, "all"
+        returns both. Filtering is applied after the store Read page, so a
+        page may contain fewer than limit events; pagination advances via
+        the response's nextAfterSequence cursor. On the SSE stream,
+        non-matching events are skipped and delivered id values may gap
+        (the id line stays authoritative).
+        GET by ID is intentionally unfiltered. Unknown values are rejected
+        with 400.
+      schema:
+        type: string
+        enum: [user, internal, all]
+        default: user
   responses:
     BadRequest:
-      description: invalid JSON body, event type, visibility, namespace or query parameter
+      description: invalid JSON body, event type, visibility, namespace, before or query parameter
       content:
         application/json:
           schema:
@@ -272,7 +338,10 @@ components:
           description: arbitrary JSON; redacted and possibly offloaded server-side (see Event.payload).
         idempotencyKey:
           type: string
-          description: non-empty keys make the append idempotent (AppendIfAbsent semantics).
+          description: >-
+            non-empty keys make the append idempotent (AppendIfAbsent
+            semantics). Dedup evidence is retention-bounded: a keyed append
+            retried after its row expired submits fresh work.
         producer:
           type: string
         correlationId:
@@ -302,7 +371,9 @@ components:
         sequence:
           type: integer
           format: int64
-          description: per-stream monotonically increasing, server-assigned.
+          description: >-
+            per-stream monotonically increasing, server-assigned; never
+            reused. Retention deletes may leave gaps.
         type:
           type: string
         timestamp:
@@ -341,6 +412,22 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/Event"
+        nextAfterSequence:
+          type: integer
+          format: int64
+          description: >-
+            last raw fetched sequence (before visibility filtering); resume
+            with afterSequence set to this value to advance past
+            fully-filtered pages. Omitted when the raw page is empty
+            (end of stream).
+    DeleteResponse:
+      type: object
+      required: [deleted]
+      properties:
+        deleted:
+          type: integer
+          format: int64
+          description: number of events deleted (0 on an idempotent repeat).
     Checkpoint:
       type: object
       properties:

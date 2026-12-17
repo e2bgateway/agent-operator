@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -29,6 +30,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 	"github.com/e2bgateway/agent-operator/pkg/environment"
@@ -52,11 +54,37 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 	}
 	switch s.Status.Phase {
 	case agentv1alpha1.SessionPhaseCancelled, agentv1alpha1.SessionPhaseCompleted, agentv1alpha1.SessionPhaseExpired:
+		// Terminal sessions keep their retention window: the sweep runs on
+		// every pass, even while the retries below are pending. Its requeue
+		// merges into every exit (smallest positive wins).
+		sweepAfter, sweepErr := r.sweepRetention(ctx, s)
+		if sweepErr != nil {
+			log.FromContext(ctx).Error(sweepErr, "retention sweep failed", "session", s.Name)
+		}
 		// Terminal — but a lifecycle append that failed on the way in gets
 		// retried here once the store recovers (the publish's 30s requeue
 		// lands in this short-circuit; without the retry it would be dead
 		// code and the terminal event lost forever).
-		return r.retryTerminalAppend(ctx, s)
+		res, err := r.retryTerminalAppend(ctx, s)
+		// The callback needs only the committed terminal status, not the
+		// event store: retry it on the 30s cadence while CallbackFailed=True
+		// even when the append is still failing.
+		cbRes, cbErr := r.retrySessionCallback(ctx, s)
+		if cbErr != nil {
+			return ctrl.Result{RequeueAfter: mergeRequeue(mergeRequeue(res.RequeueAfter, cbRes.RequeueAfter), sweepAfter)}, cbErr
+		}
+		if err != nil || res.RequeueAfter > 0 {
+			// The checkpoint retry stays gated on the append landing: the
+			// checkpoint anchors the stream at the terminal sequence.
+			return ctrl.Result{RequeueAfter: mergeRequeue(mergeRequeue(res.RequeueAfter, cbRes.RequeueAfter), sweepAfter)}, err
+		}
+		// A checkpoint lost on the way in retries independently of the
+		// callback: merge all requeues so none starves the others.
+		ckptRes, ckptErr := r.retrySessionCheckpoint(ctx, s)
+		if ckptErr != nil {
+			return ctrl.Result{RequeueAfter: mergeRequeue(ckptRes.RequeueAfter, sweepAfter)}, ckptErr
+		}
+		return ctrl.Result{RequeueAfter: mergeRequeue(mergeRequeue(cbRes.RequeueAfter, ckptRes.RequeueAfter), sweepAfter)}, nil
 	}
 
 	setCond := func(condType, reason, msg string) {
@@ -74,6 +102,14 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 	// pendingRequeue carries an intermediate publish's requeue (the Resuming
 	// wake) into the pass's final result — smallest positive wins.
 	var pendingRequeue time.Duration
+	// Retention sweep on every event-mode pass (terminal passes sweep in the
+	// short-circuit above). Failure is best-effort: log + 30s retry, never a
+	// phase demotion. The requeue rides pendingRequeue into the final publish.
+	sweepAfter, sweepErr := r.sweepRetention(ctx, s)
+	if sweepErr != nil {
+		log.FromContext(ctx).Error(sweepErr, "retention sweep failed", "session", s.Name)
+	}
+	pendingRequeue = mergeRequeue(pendingRequeue, sweepAfter)
 	// publish persists a phase for this pass. Intermediate states (e.g.
 	// Resuming) may be published before the pass's final phase so they are
 	// observable even if the pass is interrupted.
@@ -82,8 +118,8 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 	// publish appends the lifecycle event(s) BEFORE the status write and
 	// advances status.eventSequence/lastEventID. An append failure demotes
 	// the session to a recoverable Failed with EventStoreReady=False (30s
-	// requeue) — except for the terminal targets Cancelled/Expired, which
-	// are published best-effort with the failure carried by the condition
+	// requeue) — except for the terminal targets Cancelled/Completed/Expired,
+	// which are published best-effort with the failure carried by the condition
 	// (terminal exemption); the terminal short-circuit retries that
 	// append after store recovery (retryTerminalAppend). Events==nil skips
 	// the event path entirely (legacy behavior).
@@ -92,9 +128,16 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 		s.Status.Phase = phase
 		s.Status.ObservedGeneration = s.Generation
 		s.Status.ContextPath = SessionDirRoot + "/" + s.Name
-		// SessionID must be assigned before any append: it keys the stream.
-		if s.Status.SessionID == "" {
-			s.Status.SessionID = "sess_" + string(s.UID)
+		ensureSessionID(s)
+		// Pause boundary: only activity after this instant counts as fresh for
+		// wake-on-task; pre-pause activity never wakes a held session. The
+		// revision counter is the durable boundary (metav1.Time truncates to
+		// whole seconds); LastPauseTime stays as the pre-upgrade fallback.
+		if oldPhase != agentv1alpha1.SessionPhasePaused && phase == agentv1alpha1.SessionPhasePaused {
+			now := metav1.Now()
+			s.Status.LastPauseTime = &now
+			rev := s.Status.ActivityRevision
+			s.Status.PauseActivityRevision = &rev
 		}
 		if r.Events != nil && oldPhase != phase {
 			var appendErr error
@@ -117,7 +160,7 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 			case appendErr != nil:
 				setEventStoreCond(metav1.ConditionFalse, "EventAppendFailed", appendErr.Error())
 				switch phase {
-				case agentv1alpha1.SessionPhaseCancelled, agentv1alpha1.SessionPhaseExpired:
+				case agentv1alpha1.SessionPhaseCancelled, agentv1alpha1.SessionPhaseCompleted, agentv1alpha1.SessionPhaseExpired:
 					// Terminal exemption: the target phase is published
 					// anyway — the event is best-effort and the condition
 					// carries the failure. Demoting a terminal transition to
@@ -137,8 +180,62 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 				setEventStoreCond(metav1.ConditionTrue, "EventStoreReady", "lifecycle events appended")
 			}
 		}
+		// Crash-window marker: persist CallbackPending WITH the terminal
+		// phase so an interrupted pass (status committed, POST never sent)
+		// is recovered by the terminal short-circuit's callback retry.
+		if oldPhase != phase && sessionCallbackDelivers(s.Spec.Callback, phaseToEventType(oldPhase, phase)) {
+			switch phase {
+			case agentv1alpha1.SessionPhaseCancelled, agentv1alpha1.SessionPhaseCompleted, agentv1alpha1.SessionPhaseExpired:
+				meta.SetStatusCondition(&s.Status.Conditions, metav1.Condition{
+					Type: agentv1alpha1.ConditionCallbackFailed, Status: metav1.ConditionTrue,
+					Reason: "CallbackPending", Message: "terminal callback pending delivery",
+					ObservedGeneration: s.Generation, LastTransitionTime: metav1.Now(),
+				})
+			}
+		}
+		// Crash-window marker: persist CheckpointPending WITH the phase commit
+		// whenever a checkpoint is due (transition INTO Paused/terminal), so a
+		// crash before checkpoint creation cannot leave a stale pointer +
+		// True condition that skips checkpointPending forever. Switch on the
+		// PUBLISHED phase (a demoted Failed pass produces no checkpoint).
+		if r.Events != nil && oldPhase != s.Status.Phase {
+			switch s.Status.Phase {
+			case agentv1alpha1.SessionPhasePaused, agentv1alpha1.SessionPhaseCancelled,
+				agentv1alpha1.SessionPhaseCompleted, agentv1alpha1.SessionPhaseExpired:
+				meta.SetStatusCondition(&s.Status.Conditions, metav1.Condition{
+					Type: agentv1alpha1.ConditionCheckpointReady, Status: metav1.ConditionFalse,
+					Reason: "CheckpointPending", Message: "lifecycle checkpoint pending",
+					ObservedGeneration: s.Generation, LastTransitionTime: metav1.Now(),
+				})
+			}
+		}
 		if err := r.Client.Status().Update(ctx, s); err != nil {
 			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		// Lifecycle checkpoint: anchor event replay on transitions INTO
+		// Paused or a true terminal, and on Paused steady-state re-publishes
+		// while the checkpoint is still missing or failed (a failed transition
+		// attempt retries here; terminal steady states retry in the
+		// short-circuit). Switch on the PUBLISHED phase: an append failure may
+		// have demoted the target to Failed, which must not produce a
+		// checkpoint. Best-effort — failure never demotes the phase, only
+		// requeues.
+		switch s.Status.Phase {
+		case agentv1alpha1.SessionPhasePaused, agentv1alpha1.SessionPhaseCancelled,
+			agentv1alpha1.SessionPhaseCompleted, agentv1alpha1.SessionPhaseExpired:
+			if oldPhase != s.Status.Phase || (s.Status.Phase == agentv1alpha1.SessionPhasePaused && checkpointPending(s)) {
+				if err := r.ensureSessionCheckpoint(ctx, s); err != nil {
+					after = mergeRequeue(after, 30*time.Second)
+				}
+			}
+		}
+		// Terminal callback: POST once per true terminal transition, AFTER
+		// the status write; steady-state re-publishes never re-POST.
+		if oldPhase != phase {
+			switch phase {
+			case agentv1alpha1.SessionPhaseCancelled, agentv1alpha1.SessionPhaseCompleted, agentv1alpha1.SessionPhaseExpired:
+				r.doSessionCallback(ctx, s, phaseToEventType(oldPhase, phase))
+			}
 		}
 		after = mergeRequeue(after, pendingRequeue)
 		pendingRequeue = 0
@@ -149,6 +246,12 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 	// starved by quota admission or missing/degraded references.
 	if s.Spec.DesiredState == agentv1alpha1.DesiredStateCancelled {
 		return publish(agentv1alpha1.SessionPhaseCancelled, 0)
+	}
+
+	// Complete is terminal like Cancel: the declarative intent must not be
+	// starved by quota admission or missing/degraded references.
+	if s.Spec.DesiredState == agentv1alpha1.DesiredStateCompleted {
+		return publish(agentv1alpha1.SessionPhaseCompleted, 0)
 	}
 
 	// Resolve agent (for sessionDefaults) and environment up front so the
@@ -251,13 +354,22 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 	// it); otherwise the pause's own status write would wake it instantly.
 	waking := false
 	if s.Status.Phase == agentv1alpha1.SessionPhasePaused {
-		freshActivity := s.Status.LastActiveTime != nil && !idleExpired(s, &a, &env)
-		explicitResume := s.Generation > s.Status.ObservedGeneration
+		// Fresh activity is strictly post-pause (pre-pause activity never wakes
+		// a held session): the durable revision counter decides when set, with
+		// the timestamp-after-boundary fallback for pre-upgrade sessions.
+		freshActivity := s.Status.LastActiveTime != nil && activityAfterPause(s) &&
+			!idleExpired(s, &a, &env)
+		explicitResume := s.Generation > s.Status.ObservedGeneration && executionResumable(s)
 		if freshActivity || explicitResume {
 			now := metav1.Now()
 			s.Status.LastActiveTime = &now
 			waking = true
 		}
+	}
+	// A non-resumable session holds Paused until task activity: neither the
+	// generation-bump wake nor the Running fall-through may resume it.
+	if s.Status.Phase == agentv1alpha1.SessionPhasePaused && !waking && !executionResumable(s) {
+		return publish(agentv1alpha1.SessionPhasePaused, 0)
 	}
 	if env.Status.Phase != agentv1alpha1.PhaseReady {
 		setCond(agentv1alpha1.ConditionEnvironmentNotReady, "EnvironmentNotReady", "environment phase is "+env.Status.Phase)
@@ -293,6 +405,14 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 		// No sandbox gate (no env sandbox, or sandbox-unaware registration):
 		// the same idle deadline semantics as the sandbox path apply.
 		if idleExpired(s, &a, &env) {
+			return publish(agentv1alpha1.SessionPhasePaused, 0)
+		}
+		// Store failure → controller backoff retry; the phase is not demoted
+		// (initialMessage is not a lifecycle event).
+		if err := r.enqueueInitialMessage(ctx, s); err != nil {
+			return ctrl.Result{}, err
+		}
+		if !executionAutoStart(s) && s.Status.LastActiveTime == nil {
 			return publish(agentv1alpha1.SessionPhasePaused, 0)
 		}
 		return publish(agentv1alpha1.SessionPhaseRunning, idleRequeue(s, &a, &env))
@@ -340,7 +460,48 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 	if idleExpired(s, &a, &env) {
 		return publish(agentv1alpha1.SessionPhasePaused, 0)
 	}
+	// Store failure → controller backoff retry; the phase is not demoted
+	// (initialMessage is not a lifecycle event).
+	if err := r.enqueueInitialMessage(ctx, s); err != nil {
+		return ctrl.Result{}, err
+	}
+	if !executionAutoStart(s) && s.Status.LastActiveTime == nil {
+		return publish(agentv1alpha1.SessionPhasePaused, 0)
+	}
 	return publish(agentv1alpha1.SessionPhaseRunning, idleRequeue(s, &a, &env))
+}
+
+// activityAfterPause reports whether activity is strictly post-pause. The
+// revision counter decides when the pause boundary revision is set (same-
+// second touches); a nil boundary falls back to the timestamp comparison.
+func activityAfterPause(s *agentv1alpha1.AgentSession) bool {
+	if s.Status.PauseActivityRevision != nil {
+		return s.Status.ActivityRevision > *s.Status.PauseActivityRevision
+	}
+	return s.Status.LastPauseTime == nil || s.Status.LastActiveTime.After(s.Status.LastPauseTime.Time)
+}
+
+// executionAutoStart reports spec.execution.autoStart (default true).
+func executionAutoStart(s *agentv1alpha1.AgentSession) bool {
+	return s.Spec.Execution == nil || s.Spec.Execution.AutoStart == nil || *s.Spec.Execution.AutoStart
+}
+
+// executionResumable reports spec.execution.resumable (default true).
+func executionResumable(s *agentv1alpha1.AgentSession) bool {
+	return s.Spec.Execution == nil || s.Spec.Execution.Resumable == nil || *s.Spec.Execution.Resumable
+}
+
+// executionInterruptible reports spec.execution.interruptible (default true).
+func executionInterruptible(s *agentv1alpha1.AgentSession) bool {
+	return s.Spec.Execution == nil || s.Spec.Execution.Interruptible == nil || *s.Spec.Execution.Interruptible
+}
+
+// ensureSessionID assigns status.sessionID before any append: it keys the
+// stream. Shared by publish and enqueueInitialMessage.
+func ensureSessionID(s *agentv1alpha1.AgentSession) {
+	if s.Status.SessionID == "" {
+		s.Status.SessionID = "sess_" + string(s.UID)
+	}
 }
 
 // retryTerminalAppend gives a terminal session whose lifecycle append failed
@@ -350,9 +511,10 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 // event lost forever. The idempotency keys are unchanged from the failed pass
 // (pointers only advance on success), so a retry dedupes any append that
 // actually landed. On success the condition flips to True, the pointers
-// advance (monotonic guard), and the session stops requeueing; on failure the
-// condition stays False and the 30s cadence continues. Events==nil or a
-// True/absent condition keeps the plain terminal short-circuit.
+// advance (monotonic guard), the checkpoint anchor is refreshed, and the
+// session stops requeueing; on failure the condition stays False and the 30s
+// cadence continues. Events==nil or a True/absent condition keeps the plain
+// terminal short-circuit.
 func (r *AgentSessionReconciler) retryTerminalAppend(ctx context.Context, s *agentv1alpha1.AgentSession) (ctrl.Result, error) {
 	if r.Events == nil {
 		return ctrl.Result{}, nil
@@ -363,7 +525,7 @@ func (r *AgentSessionReconciler) retryTerminalAppend(ctx context.Context, s *age
 	}
 	et := phaseToEventType(s.Status.Phase, s.Status.Phase)
 	if et == "" {
-		return ctrl.Result{}, nil // Completed emits no lifecycle event
+		return ctrl.Result{}, nil // Pending/unknown phases emit no lifecycle event
 	}
 	var appendErr error
 	// Mirror publish's bootstrap: a store down since creation may have lost
@@ -386,7 +548,30 @@ func (r *AgentSessionReconciler) retryTerminalAppend(ctx context.Context, s *age
 	if err := r.Client.Status().Update(ctx, s); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	// The failed pass may have checkpointed at the pre-terminal sequence;
+	// refresh the anchor latest-wins now that the pointers advanced.
+	// Best-effort: failure marks CheckpointReady=False for the 30s retry.
+	if err := r.ensureSessionCheckpoint(ctx, s); err != nil {
+		log.FromContext(ctx).Error(err, "terminal checkpoint refresh failed", "session", s.Name)
+	}
 	return ctrl.Result{}, nil
+}
+
+// sweepRetention deletes events older than spec.retention.eventRetentionSeconds
+// and returns the next sweep requeue, clamp(retention/4, 10s, 5min); 0 means no
+// sweep configured. Failure returns a 30s retry — callers log, never demote.
+func (r *AgentSessionReconciler) sweepRetention(ctx context.Context, s *agentv1alpha1.AgentSession) (time.Duration, error) {
+	if r.Events == nil || s.Spec.Retention == nil || s.Spec.Retention.EventRetentionSeconds == nil || s.Status.SessionID == "" {
+		return 0, nil
+	}
+	// Clamp BEFORE the Duration conversion: absurd values overflow negative
+	// and would delete everything; clamped they keep events ~forever.
+	seconds := min(*s.Spec.Retention.EventRetentionSeconds, math.MaxInt64/int64(time.Second))
+	retention := time.Duration(seconds) * time.Second
+	if _, err := r.Events.DeleteOlderThan(ctx, sessionStreamKey(s), time.Now().Add(-retention)); err != nil {
+		return 30 * time.Second, err
+	}
+	return min(max(retention/4, 10*time.Second), 5*time.Minute), nil
 }
 
 // sessionAdmitted reports whether the session passed quota admission and
@@ -442,9 +627,9 @@ func idleRequeue(s *agentv1alpha1.AgentSession, a *agentv1alpha1.ManagedAgent, e
 // phaseToEventType maps a phase transition to its lifecycle event type
 // Resuming is an intermediate state and deliberately emits no
 // event: the subsequent Running publish emits session.resumed, so a resume
-// waiting on its sandbox does not double-report. Pending and Completed emit
-// no lifecycle event either (admission/retention are not stream milestones;
-// session.created is appended separately by publish on the first pass).
+// waiting on its sandbox does not double-report. Pending emits no lifecycle
+// event either (admission is not a stream milestone; session.created is
+// appended separately by publish on the first pass).
 func phaseToEventType(oldPhase, newPhase string) string {
 	switch newPhase {
 	case agentv1alpha1.SessionPhaseRunning:
@@ -458,6 +643,8 @@ func phaseToEventType(oldPhase, newPhase string) string {
 		return events.TypeSessionPaused
 	case agentv1alpha1.SessionPhaseCancelled:
 		return events.TypeSessionCancelled
+	case agentv1alpha1.SessionPhaseCompleted:
+		return events.TypeSessionCompleted
 	case agentv1alpha1.SessionPhaseFailed:
 		return events.TypeSessionFailed
 	case agentv1alpha1.SessionPhaseExpired:
@@ -491,27 +678,61 @@ func (r *AgentSessionReconciler) appendLifecycleEvent(ctx context.Context, s *ag
 	if err != nil {
 		return err
 	}
-	eventID, err := r.Events.AppendIfAbsent(ctx, sessionStreamKey(s), key, events.Event{
+	return r.appendSessionEvent(ctx, s, key, events.Event{
 		Type:     eventType,
 		Producer: "agent-operator",
 		Payload:  payload,
 	})
+}
+
+// appendSessionEvent appends ev under key and advances the status pointers
+// to the stored event. Pointers only advance: a stale Get (e.g. read lag
+// returning an older event) must never regress EventSequence/LastEventID.
+func (r *AgentSessionReconciler) appendSessionEvent(ctx context.Context, s *agentv1alpha1.AgentSession, key string, ev events.Event) error {
+	eventID, err := r.Events.AppendIfAbsent(ctx, sessionStreamKey(s), key, ev)
 	if err != nil {
 		return err
 	}
 	// Append only returns the EventID; fetch the stored event for its
 	// authoritative sequence (store contract).
-	ev, err := r.Events.Get(ctx, sessionStreamKey(s), eventID)
+	stored, err := r.Events.Get(ctx, sessionStreamKey(s), eventID)
 	if err != nil {
 		return err
 	}
-	// Pointers only advance: a stale Get (e.g. read lag returning an
-	// older event) must never regress EventSequence/LastEventID. From empty
-	// pointers the first fetched event always assigns.
-	if ev.Sequence > s.Status.EventSequence || (s.Status.EventSequence == 0 && s.Status.LastEventID == "") {
-		s.Status.EventSequence = ev.Sequence
-		s.Status.LastEventID = ev.EventID
+	// From empty pointers the first fetched event always assigns.
+	if stored.Sequence > s.Status.EventSequence || (s.Status.EventSequence == 0 && s.Status.LastEventID == "") {
+		s.Status.EventSequence = stored.Sequence
+		s.Status.LastEventID = stored.EventID
 	}
+	return nil
+}
+
+// enqueueInitialMessage stores spec.input.initialMessage once per session as
+// user.message (key initial:<UID>); the status marker is the durable
+// once-guard — it survives retention, so pause/resume never re-enqueues.
+func (r *AgentSessionReconciler) enqueueInitialMessage(ctx context.Context, s *agentv1alpha1.AgentSession) error {
+	if r.Events == nil || s.Spec.Input == nil || s.Spec.Input.InitialMessage == "" ||
+		s.Status.Phase == agentv1alpha1.SessionPhaseRunning ||
+		s.Status.InitialMessageEnqueuedTime != nil {
+		return nil
+	}
+	// SessionID keys the stream; bootstrap it exactly as publish does so a
+	// first-pass no-sandbox Running publish enqueues under the right key.
+	ensureSessionID(s)
+	payload, err := json.Marshal(map[string]string{"message": s.Spec.Input.InitialMessage})
+	if err != nil {
+		return err
+	}
+	if err := r.appendSessionEvent(ctx, s, "initial:"+string(s.UID), events.Event{
+		Type:     events.TypeUserMessage,
+		Producer: "agent-operator",
+		Payload:  payload,
+	}); err != nil {
+		return err
+	}
+	// Persisted by the following publish status write.
+	now := metav1.Now()
+	s.Status.InitialMessageEnqueuedTime = &now
 	return nil
 }
 

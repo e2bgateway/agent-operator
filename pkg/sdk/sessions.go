@@ -27,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/util/retry"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 )
@@ -41,6 +42,30 @@ type SessionOption func(*agentv1alpha1.AgentSession)
 func WithInitialMessage(text string) SessionOption {
 	return func(s *agentv1alpha1.AgentSession) {
 		s.Spec.Input = &agentv1alpha1.SessionInput{InitialMessage: text}
+	}
+}
+
+// WithExecution sets the session's execution behavior block (autoStart /
+// interruptible / resumable gates; presence opts into event-mode).
+func WithExecution(exec *agentv1alpha1.SessionExecution) SessionOption {
+	return func(s *agentv1alpha1.AgentSession) {
+		s.Spec.Execution = exec
+	}
+}
+
+// WithCallback sets the session's terminal-event callback (Cancelled /
+// Completed / Expired POST; empty Events delivers all three).
+func WithCallback(cb *agentv1alpha1.SessionCallback) SessionOption {
+	return func(s *agentv1alpha1.AgentSession) {
+		s.Spec.Callback = cb
+	}
+}
+
+// WithRetention sets the session's retention windows (eventRetentionSeconds
+// is enforced by the controller's sweep; artifactRetentionSeconds reserved).
+func WithRetention(ret *agentv1alpha1.SessionRetention) SessionOption {
+	return func(s *agentv1alpha1.AgentSession) {
+		s.Spec.Retention = ret
 	}
 }
 
@@ -67,6 +92,22 @@ func (c *Client) CreateSession(ctx context.Context, ns, agentName string, opts .
 // GetSession fetches an AgentSession by name.
 func (c *Client) GetSession(ctx context.Context, ns, name string) (*agentv1alpha1.AgentSession, error) {
 	return c.kube.AgentV1alpha1().AgentSessions(ns).Get(ctx, name, metav1.GetOptions{})
+}
+
+// CompleteSession declaratively completes a session (desiredState=Completed).
+// The session controller publishes the terminal Completed phase.
+func (c *Client) CompleteSession(ctx context.Context, ns, name string) (*agentv1alpha1.AgentSession, error) {
+	var out *agentv1alpha1.AgentSession
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		sess, err := c.GetSession(ctx, ns, name)
+		if err != nil {
+			return err
+		}
+		sess.Spec.DesiredState = agentv1alpha1.DesiredStateCompleted
+		out, err = c.kube.AgentV1alpha1().AgentSessions(ns).Update(ctx, sess, metav1.UpdateOptions{})
+		return err
+	})
+	return out, err
 }
 
 // AppendMessage enqueues text on a session as an append-to-session AgentTask

@@ -58,6 +58,12 @@ func NewFilesystemObjectStore(rootDir string) *FilesystemObjectStore {
 // Put implements ObjectStore. The write is atomic: data goes to a temp file
 // in the destination directory and is renamed into place, so concurrent
 // readers see either the old or the new complete object, never a torn one.
+// Legacy migration: a FILE at the parent path (e.g. "<session>/<eventID>"
+// blocking "<session>/<eventID>/<nonce>") is removed before the directory is
+// created. The caller owns that decision: LimitingStore checks row ownership
+// first and only lets Put run when no live row owns the flat key, so the
+// removed file is always an orphan. Direct ObjectStore callers must apply
+// the same ownership check.
 func (s *FilesystemObjectStore) Put(ctx context.Context, key string, data []byte) error {
 	path, err := s.path(key)
 	if err != nil {
@@ -67,6 +73,11 @@ func (s *FilesystemObjectStore) Put(ctx context.Context, key string, data []byte
 		return fmt.Errorf("put object %q: %w", key, err)
 	}
 	dir := filepath.Dir(path)
+	if fi, err := os.Stat(dir); err == nil && !fi.IsDir() {
+		if err := os.Remove(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("put object %q: remove legacy flat object: %w", key, err)
+		}
+	}
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return fmt.Errorf("put object %q: %w", key, err)
 	}
