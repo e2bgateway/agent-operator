@@ -17,6 +17,7 @@ package task
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -28,6 +29,8 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 	"github.com/e2bgateway/agent-operator/pkg/events"
@@ -408,6 +411,75 @@ func TestSessionCallbackEventsFilter(t *testing.T) {
 	default:
 	}
 	require.Nil(t, callbackFailedCond(getSession(t, "scb3-sess")))
+}
+
+// Append-status failure isolation: retryTerminalAppend advances the in-memory
+// object (pointers, EventStoreReady=True) and then fails its status write; the
+// callback retry must NOT run on that error — its own status write could
+// persist the mutated status, skipping append recovery and the checkpoint
+// refresh. The next pass recovers the append, refreshes the checkpoint, and
+// only then delivers the callback.
+func TestTerminalAppendStatusWriteFailureSkipsCallback(t *testing.T) {
+	var code atomic.Int32
+	code.Store(http.StatusOK)
+	posts := make(chan callbackPost, 8)
+	srv := newCallbackServer(t, &code, posts)
+
+	s := hardeningSession("tascb-sess", agentv1alpha1.SessionPhaseCompleted)
+	s.Spec.Callback = &agentv1alpha1.SessionCallback{URL: srv.URL}
+	s.Status.EventSequence = 3
+	s.Status.LastEventID = "ev3"
+	s.Status.LastCheckpointID = "ckpt_" + string(s.UID) + "_Paused"
+	meta.SetStatusCondition(&s.Status.Conditions, metav1.Condition{
+		Type: agentv1alpha1.ConditionEventStoreReady, Status: metav1.ConditionFalse,
+		Reason: "EventAppendFailed", Message: "store down on the way in", LastTransitionTime: metav1.Now(),
+	})
+	meta.SetStatusCondition(&s.Status.Conditions, metav1.Condition{
+		Type: agentv1alpha1.ConditionCallbackFailed, Status: metav1.ConditionTrue,
+		Reason: "CallbackPending", Message: "terminal callback pending delivery", LastTransitionTime: metav1.Now(),
+	})
+	mem := events.NewMemoryStore()
+	for _, ty := range []string{events.TypeSessionCreated, events.TypeSandboxProvisioning, events.TypeSessionStarted} {
+		_, err := mem.Append(context.Background(), sessionStreamKey(s), events.Event{Type: ty, Producer: "agent-operator"})
+		require.NoError(t, err)
+	}
+	require.NoError(t, mem.CreateCheckpoint(context.Background(), sessionStreamKey(s), events.Checkpoint{
+		CheckpointID: s.Status.LastCheckpointID, Sequence: 3, State: []byte(`{"phase":"Paused"}`),
+	}))
+	c := g4SessionClient(t, s, hardeningAgent("tascb-sess-agent"), hardeningReadyEnv("tascb-sess-env"))
+	var failOnce atomic.Bool
+	failOnce.Store(true)
+	ic := interceptor.NewClient(c, interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, inner client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if _, ok := obj.(*agentv1alpha1.AgentSession); ok && subResourceName == "status" && failOnce.Load() {
+				failOnce.Store(false)
+				return errors.New("status write failed after the append landed")
+			}
+			return inner.Status().Update(ctx, obj, opts...)
+		},
+	})
+	r := &AgentSessionReconciler{Client: ic, Scheme: hardeningScheme(t), Events: mem}
+	require.Error(t, reconcileSession(t, r, s.Name), "the append-status write fails")
+	require.Empty(t, posts, "the callback retry must not run on the append-status error")
+	live := g4GetSession(t, c, s.Name)
+	require.Equal(t, metav1.ConditionFalse, eventStoreReadyCond(live).Status, "the mutated status must not be persisted")
+	require.Equal(t, int64(3), live.Status.EventSequence, "the persisted pointers must not advance")
+	cp, err := mem.GetCheckpoint(context.Background(), sessionStreamKey(live))
+	require.NoError(t, err)
+	require.Equal(t, int64(3), cp.Sequence, "the checkpoint refresh must still be pending")
+
+	// Next pass: the append retry dedupes, the pointers advance, the checkpoint
+	// anchor refreshes, and the callback retry delivers.
+	r.Client = c
+	require.NoError(t, reconcileSession(t, r, s.Name))
+	live = g4GetSession(t, c, s.Name)
+	require.Greater(t, live.Status.EventSequence, int64(3))
+	require.Equal(t, metav1.ConditionTrue, eventStoreReadyCond(live).Status)
+	cp, err = mem.GetCheckpoint(context.Background(), sessionStreamKey(live))
+	require.NoError(t, err)
+	require.Equal(t, "ckpt_"+string(s.UID)+"_Completed", cp.CheckpointID)
+	require.Equal(t, live.Status.EventSequence, cp.Sequence, "the retry must refresh the checkpoint anchor")
+	require.Nil(t, callbackFailedCond(live), "the callback retry delivers after the append recovery")
 }
 
 // Store-outage decoupling: a terminal session whose lifecycle append is still

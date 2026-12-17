@@ -17,12 +17,16 @@ package task
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 	"github.com/e2bgateway/agent-operator/pkg/events"
@@ -138,6 +142,70 @@ func TestEventSessionRetentionSweepTerminal(t *testing.T) {
 	require.Equal(t, agentv1alpha1.SessionPhaseCompleted, live.Status.Phase)
 	require.Equal(t, seq, live.Status.EventSequence, "sweep must not rewrite status pointers")
 	require.Equal(t, lastID, live.Status.LastEventID, "sweep must not rewrite status pointers")
+}
+
+// Crash-window guard: an initial enqueue whose marker has not committed yet
+// (the publish status write failed) must not be swept on the restart pass —
+// retention would delete the just-enqueued event, free its idempotency key
+// and force a duplicate enqueue.
+func TestSweepRetentionSkipsUncommittedInitialEnqueue(t *testing.T) {
+	s := hardeningSession("swinit-sess", "")
+	s.Spec.Input = &agentv1alpha1.SessionInput{InitialMessage: "hello"}
+	one := int64(1)
+	s.Spec.Retention = &agentv1alpha1.SessionRetention{EventRetentionSeconds: &one}
+	env := hardeningReadyEnv("swinit-sess-env")
+	env.Spec.Sandbox = nil // no-sandbox path: enqueue runs before the Running publish
+	mem := events.NewMemoryStore()
+	c := g4SessionClient(t, s, hardeningAgent("swinit-sess-agent"), env)
+	var failStatus atomic.Bool
+	failStatus.Store(true)
+	ic := interceptor.NewClient(c, interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, inner client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if _, ok := obj.(*agentv1alpha1.AgentSession); ok && subResourceName == "status" && failStatus.Load() {
+				return errors.New("status write failed before the marker committed")
+			}
+			return inner.Status().Update(ctx, obj, opts...)
+		},
+	})
+	r := &AgentSessionReconciler{Client: ic, Scheme: hardeningScheme(t), Events: mem}
+	require.Error(t, reconcileSession(t, r, s.Name), "the publish status write fails")
+
+	key := sessionStreamKey(s)
+	initialID := ""
+	evs, err := mem.Read(context.Background(), key, 0, 100)
+	require.NoError(t, err)
+	for _, ev := range evs {
+		if ev.Type == events.TypeUserMessage {
+			require.Empty(t, initialID, "exactly one initial message")
+			initialID = ev.EventID
+			require.Equal(t, int64(1), ev.Sequence)
+		}
+	}
+	require.NotEmpty(t, initialID, "the initial message must be enqueued")
+	live := g4GetSession(t, c, s.Name)
+	require.Nil(t, live.Status.InitialMessageEnqueuedTime, "the marker must be uncommitted")
+
+	// The retention window elapses while the marker is uncommitted.
+	time.Sleep(1100 * time.Millisecond)
+
+	// Restart pass: the sweep must skip, the enqueue must dedupe on the
+	// surviving event, and the marker must commit with the Running publish.
+	r.Client = c
+	require.NoError(t, reconcileSession(t, r, s.Name))
+	evs, err = mem.Read(context.Background(), key, 0, 100)
+	require.NoError(t, err)
+	var initials []events.Event
+	for _, ev := range evs {
+		if ev.Type == events.TypeUserMessage {
+			initials = append(initials, ev)
+		}
+	}
+	require.Len(t, initials, 1, "the initial event must not be swept and re-enqueued")
+	require.Equal(t, initialID, initials[0].EventID)
+	require.Equal(t, int64(1), initials[0].Sequence, "the original event must survive, not a fresh append")
+	live = g4GetSession(t, c, s.Name)
+	require.Equal(t, agentv1alpha1.SessionPhaseRunning, live.Status.Phase)
+	require.NotNil(t, live.Status.InitialMessageEnqueuedTime, "the marker must commit on recovery")
 }
 
 // Unit: sweepRetention skip conditions, the cadence clamp, and cutoff
