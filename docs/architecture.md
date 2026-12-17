@@ -834,27 +834,35 @@ nested objects/arrays walked; numeric literals preserved (UseNumber);
 re-marshal without HTML escaping; `redaction.applied=true` only when
 something changed. Payloads over the inline limit (default 32 KiB) are
 offloaded to an ObjectStore under
-`<PathEscape(sessionID)>/<PathEscape(eventID)>/<nonce>` (nonce = hex(8 random
-bytes), fresh per offload — retention cleanup of a freed caller-set EventID
-never deletes a reused ID's live object) and stored as a
-`{"$ref","size"}` stub; checkpoint State takes the same path under a distinct
-`<session>/chk/<checkpointID>` namespace (caller-set EventID "chk" is
-rejected, so no event key prefix reaches it). Caller-set IDs with empty,
-`.` or `..` path segments are rejected too: PathEscape leaves them intact
-and the filesystem would collapse the key onto another object. Idempotency
-hits clean up freshly offloaded orphans by comparing the stored payload's
-`$ref` against this pass's key (covers the same-caller-set-ID race where
-both racers offload and the inner returns the same ID to both). An
-ownership pre-check (`inner.Get`) gates every offload: a live row under the
-ID skips the offload, so a rejected duplicate never overwrites the stored
-object and Put's legacy-file removal only ever hits orphans; a checkpoint
-offload is refused while a pre-upgrade EventID-"chk" row is live (it owns
-the flat `<session>/chk` object). Checkpoints are latest-wins:
-superseded offloaded objects are left to store-level cleanup.
+`<PathEscape(sessionID)>/<PathEscape(eventID)>%2F<nonce>` (nonce = hex(8
+random bytes), fresh per offload — retention cleanup of a freed caller-set
+EventID never deletes a reused ID's live object; `%2F` is the escaped slash,
+so the object is a sibling file in the session directory — no directory at
+`<session>/<ID>` is ever created and a legacy flat file there cannot block
+the write) and stored as a `{"$ref","size"}` stub; checkpoint State takes
+the same path under a distinct `<session>/chk/<checkpointID>` namespace
+(caller-set EventID "chk" is rejected, so no event key prefix reaches it).
+Caller-set IDs with empty, `.` or `..` path segments are rejected too:
+PathEscape leaves them intact and the filesystem would collapse the key
+onto another object. Oversized payloads are always offloaded (no existence
+pre-check): idempotency hits and duplicate rejections clean up the freshly
+offloaded orphan by comparing the stored payload's `$ref` against this
+pass's key (covers the same-caller-set-ID race where both racers offload
+and the inner returns the same ID to both). An ownership pre-check
+(`inner.Get`) gates the legacy flat-file migration only: with no live row
+under the ID the exact flat file is an orphan and is removed (hygiene —
+sibling keys never need its path as a directory); a live row's file is left
+alone. A checkpoint offload is refused while a pre-upgrade EventID-"chk"
+row is live (it owns the flat `<session>/chk` object) or the stored
+checkpoint is a genuine legacy stub — a flat-key `$ref`, size over the
+inline limit AND a backing object at the stored ref; an inline lookalike
+owns nothing and never vetoes. Checkpoints are latest-wins: superseded
+offloaded objects are left to store-level cleanup.
 `DeleteOlderThan` collects the `$ref` keys of doomed events via paged Read
 before delegating the delete (stubs validated against the offload invariant:
-the ref must fall under the event's own offload key prefix and end in the
-16-hex nonce, so an inline `$ref`-lookalike payload can never delete a live
+the ref must fall under the event's own escaped key prefix plus the `%2F`
+separator and end in the 16-hex nonce, so an inline `$ref`-lookalike payload
+can never delete a live
 object; pre-upgrade EventID-"chk" rows are skipped — their refs reach the
 checkpoint namespace, so the rows delete but the objects persist until
 manual inventory — and legacy flat refs —
@@ -868,10 +876,9 @@ a reserved independent window).
 
 The only ObjectStore adapter today is filesystem (`objectstore.go`: atomic
 temp-file+rename Put, path-traversal validation, defense-in-depth containment
-check; Put removes a legacy flat FILE blocking a nonce key's directory —
-LimitingStore's ownership pre-check is the authoritative migration decision,
-so the removed file is always an orphan; direct ObjectStore callers must
-apply the same ownership check) —
+check; Put never removes parent files — legacy flat-file migration is
+LimitingStore's ownership decision, and sibling offload keys never need a
+legacy flat path as a directory) —
 with the rendered single-replica Deployment and its emptyDir this is
 single-node storage; S3-compatible object storage is a follow-up. HTTP
 request bodies are capped at 8 MiB (413).

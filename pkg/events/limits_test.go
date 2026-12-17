@@ -40,10 +40,10 @@ func largePayload() json.RawMessage {
 	return json.RawMessage(`{"token":"supersecretvalue","data":"` + strings.Repeat("x", 100) + `"}`)
 }
 
-// assertOffloadRef checks the nonce key shape: sessionID/eventID/<16 hex>.
+// assertOffloadRef checks the sibling key shape: sessionID/eventID%2F<16 hex>.
 func assertOffloadRef(t *testing.T, ref testPayloadRef, session, id string) {
 	t.Helper()
-	prefix := url.PathEscape(session) + "/" + url.PathEscape(id) + "/"
+	prefix := url.PathEscape(session) + "/" + url.PathEscape(id) + "%2F"
 	require.True(t, strings.HasPrefix(ref.Ref, prefix), "offload key %q must start with %q", ref.Ref, prefix)
 	assert.Len(t, strings.TrimPrefix(ref.Ref, prefix), 16, "nonce must be hex(8 bytes)")
 }
@@ -88,7 +88,7 @@ func TestLimitingStoreOffload(t *testing.T) {
 			Payload:       largePayload(),
 			WantApplied:   true,
 			WantOffloaded: true,
-			WantMaxStub:   64 + 17, // base stub bound + "/"+hex(8-byte nonce)
+			WantMaxStub:   64 + 19, // base stub bound + "%2F"+hex(8-byte nonce)
 			WantContains:  []string{"[REDACTED]", strings.Repeat("x", 100)},
 			WantMissing:   []string{"supersecretvalue"},
 		},
@@ -1210,7 +1210,7 @@ func TestLimitingStoreClassifierRequiresNonceShape(t *testing.T) {
 	ctx := context.Background()
 
 	// 16-char suffix, but not hex: fails the nonce-shape guard.
-	lookalike := json.RawMessage(`{"$ref":"s1/evt_shape/zzzzzzzzzzzzzzzz","size":1}`)
+	lookalike := json.RawMessage(`{"$ref":"s1/evt_shape%2Fzzzzzzzzzzzzzzzz","size":1}`)
 	require.LessOrEqual(t, len(lookalike), 64, "lookalike must stay inline")
 	_, err := inner.Append(ctx, "s1", Event{
 		EventID: "evt_shape", Type: TypeUserMessage, Payload: lookalike,
@@ -1291,9 +1291,9 @@ func TestLimitingStoreLegacyFlatRefRetention(t *testing.T) {
 }
 
 // TestLimitingStoreLegacyFlatKeyReuse: a reused caller-set EventID appends
-// over a legacy flat FILE at <session>/<eventID> — the filesystem store must
-// remove the legacy file so the nonce key's directory can be created, and
-// flat cleanup deletes only the exact flat key.
+// alongside a legacy flat FILE at <session>/<eventID> — the orphan flat file
+// is migrated away (hygiene) and flat cleanup deletes only the exact flat
+// key, never the reused ID's sibling object.
 func TestLimitingStoreLegacyFlatKeyReuse(t *testing.T) {
 	for _, entry := range []string{"Append", "AppendIfAbsent"} {
 		t.Run(entry, func(t *testing.T) {
@@ -1335,7 +1335,7 @@ func TestLimitingStoreLegacyFlatKeyReuse(t *testing.T) {
 			require.NoError(t, err, "flat cleanup must not delete the reused ID's nonce object")
 			assert.Contains(t, string(raw), strings.Repeat("z", 120))
 			_, err = objects.Get(ctx, flatKey)
-			require.Error(t, err, "the legacy flat object must no longer be readable (the path is now a directory)")
+			require.Error(t, err, "the orphan legacy flat object must be migrated away")
 		})
 	}
 }
@@ -1592,32 +1592,44 @@ func TestLimitingStoreCheckpointOrphanCleanupBestEffort(t *testing.T) {
 	assert.Nil(t, cp, "no checkpoint may be stored when the offload fails")
 }
 
-// TestLimitingStoreOffloadSparesLiveLegacyFlatEvent: a reused caller-set ID
-// whose legacy row is still live owns the flat file — the offload must FAIL
-// (Put hits the blocking file) and the legacy payload must survive.
-func TestLimitingStoreOffloadSparesLiveLegacyFlatEvent(t *testing.T) {
+// TestLimitingStoreLiveLegacyFlatFileDoesNotBlockOffload: a live legacy flat
+// FILE at <session>/<ID> is a sibling of the new offload keys, never their
+// parent directory — an oversized same-key AppendIfAbsent retry must reach
+// the inner idempotency hit (original EventID returned, ack preserved) and a
+// duplicate Append must still be rejected; both clean the fresh sibling
+// object and leave the legacy payload intact.
+func TestLimitingStoreLiveLegacyFlatFileDoesNotBlockOffload(t *testing.T) {
 	for _, entry := range []string{"Append", "AppendIfAbsent"} {
 		t.Run(entry, func(t *testing.T) {
-			objects := NewFilesystemObjectStore(t.TempDir())
+			objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
 			inner := NewMemoryStore()
 			s := NewLimitingStore(inner, objects, 64)
 			ctx := context.Background()
 
+			// Pre-upgrade generation: flat file + flat stub row, written
+			// directly with the idempotency key the retry will reuse.
 			flatKey := "s1/evt_live"
 			payload := []byte(strings.Repeat("y", 100))
-			require.NoError(t, objects.Put(ctx, flatKey, payload))
+			require.NoError(t, objects.FilesystemObjectStore.Put(ctx, flatKey, payload))
 			stub := json.RawMessage(`{"$ref":"` + flatKey + `","size":100}`)
 			require.LessOrEqual(t, len(stub), 64, "stub must stay inline")
-			_, err := inner.Append(ctx, "s1", Event{EventID: "evt_live", Type: TypeToolCallResult, Payload: stub})
+			_, err := inner.AppendIfAbsent(ctx, "s1", "k", Event{EventID: "evt_live", Type: TypeToolCallResult, Payload: stub})
 			require.NoError(t, err)
 
 			ev := Event{EventID: "evt_live", Type: TypeToolCallResult, Payload: largePayload()}
+			var id string
 			if entry == "Append" {
 				_, err = s.Append(ctx, "s1", ev)
+				require.ErrorIs(t, err, ErrDuplicateEventID, "the duplicate must be rejected by the inner store, not fail at Put")
 			} else {
-				_, err = s.AppendIfAbsent(ctx, "s1", "fresh-key", ev)
+				id, err = s.AppendIfAbsent(ctx, "s1", "k", ev)
+				require.NoError(t, err, "the same-key retry must reach the inner idempotency hit")
+				assert.Equal(t, "evt_live", id, "the retry must return the original EventID (ack preserved)")
 			}
-			require.Error(t, err, "the offload must fail while a live row owns the flat file")
+			require.Len(t, objects.puts, 1, "the retry offloads a fresh sibling object first")
+			assert.Equal(t, objects.puts, objects.deletes, "the fresh sibling orphan must be cleaned")
+			_, err = objects.Get(ctx, objects.puts[0])
+			require.ErrorIs(t, err, os.ErrNotExist)
 			raw, err := objects.Get(ctx, flatKey)
 			require.NoError(t, err, "the live legacy payload must survive")
 			assert.Equal(t, payload, raw)
@@ -1626,6 +1638,49 @@ func TestLimitingStoreOffloadSparesLiveLegacyFlatEvent(t *testing.T) {
 			assert.JSONEq(t, string(stub), string(stored.Payload), "the stored row must keep its own ref")
 		})
 	}
+}
+
+// TestLimitingStoreEscapedSlashIDCannotAlias: PathEscape escapes "%" too, so
+// a caller-set ID containing a literal "%2F" can never forge another event's
+// sibling-key prefix — the forged ID's own object stays distinct and its
+// retention never collects the victim's live object.
+func TestLimitingStoreEscapedSlashIDCannotAlias(t *testing.T) {
+	objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
+	s := NewLimitingStore(NewMemoryStore(), objects, 64)
+	ctx := context.Background()
+
+	marker := func(m string) json.RawMessage {
+		return json.RawMessage(`{"marker":"` + m + `","data":"` + strings.Repeat("x", 100) + `"}`)
+	}
+	_, err := s.Append(ctx, "s1", Event{EventID: "evt_a", Type: TypeToolCallResult, Payload: marker("victim"),
+		Timestamp: time.Now().Add(time.Hour)})
+	require.NoError(t, err)
+	refA := storedOffloadRef(t, s, "s1", "evt_a")
+	nonceA := strings.TrimPrefix(refA.Ref, "s1/evt_a%2F")
+	require.Len(t, nonceA, 16)
+
+	// Forged ID: the victim's escaped prefix + separator + nonce, literally.
+	forgedID := "evt_a%2F" + nonceA
+	_, err = s.Append(ctx, "s1", Event{EventID: forgedID, Type: TypeToolCallResult, Payload: marker("forger"),
+		Timestamp: time.Now().Add(-time.Hour)})
+	require.NoError(t, err)
+	refB := storedOffloadRef(t, s, "s1", forgedID)
+	assertOffloadRef(t, refB, "s1", forgedID)
+	assert.NotEqual(t, refA.Ref, refB.Ref, "the forged ID must not alias the victim's key")
+	rawA, err := objects.Get(ctx, refA.Ref)
+	require.NoError(t, err)
+	assert.Contains(t, string(rawA), `"marker":"victim"`)
+	rawB, err := objects.Get(ctx, refB.Ref)
+	require.NoError(t, err)
+	assert.Contains(t, string(rawB), `"marker":"forger"`)
+
+	// Retention dooms only the forger: the victim's live object survives.
+	deleted, err := s.DeleteOlderThan(ctx, "s1", time.Now())
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), deleted)
+	assert.Equal(t, []string{refB.Ref}, objects.deletes)
+	_, err = objects.Get(ctx, refA.Ref)
+	require.NoError(t, err, "the victim's live object must survive the forger's retention")
 }
 
 // TestLimitingStoreCheckpointOffloadSparesLegacyDotCheckpoint: a legacy
@@ -1656,4 +1711,62 @@ func TestLimitingStoreCheckpointOffloadSparesLegacyDotCheckpoint(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, cp)
 	assert.Equal(t, ".", cp.CheckpointID, "the legacy checkpoint must remain the stored one")
+}
+
+// TestLimitingStoreCheckpointVetoRequiresGenuineStub: the stored-checkpoint
+// ownership veto fires only for a GENUINE legacy offload stub — size over the
+// inline limit AND a backing object at the stored ref. An inline lookalike
+// (small size, or no backing file) owns nothing and must not veto later
+// oversized checkpoints.
+func TestLimitingStoreCheckpointVetoRequiresGenuineStub(t *testing.T) {
+	for _, tc := range []struct {
+		Scenario    string
+		StubSize    int
+		BackingFile bool
+		WantVeto    bool
+	}{
+		{Scenario: "inline lookalike does not veto", StubSize: 1, BackingFile: false, WantVeto: false},
+		{Scenario: "genuine legacy stub with backing file vetoes", StubSize: 100, BackingFile: true, WantVeto: true},
+		{Scenario: "stub without backing file does not veto", StubSize: 100, BackingFile: false, WantVeto: false},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			objects := NewFilesystemObjectStore(t.TempDir())
+			inner := NewMemoryStore()
+			s := NewLimitingStore(inner, objects, 64)
+			ctx := context.Background()
+
+			flatKey := "s1/chk"
+			payload := []byte(strings.Repeat("y", 100))
+			if tc.BackingFile {
+				require.NoError(t, objects.Put(ctx, flatKey, payload))
+			}
+			stub := json.RawMessage(fmt.Sprintf(`{"$ref":%q,"size":%d}`, flatKey, tc.StubSize))
+			require.NoError(t, inner.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "legacy", Sequence: 1, State: stub}))
+
+			err := s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "cp_new", Sequence: 2, State: largePayload()})
+			if tc.WantVeto {
+				require.Error(t, err, "a genuine legacy stub owns the flat chk object: refuse the offload")
+				assert.Contains(t, err.Error(), "owns")
+				raw, err := objects.Get(ctx, flatKey)
+				require.NoError(t, err, "the legacy payload must survive the veto")
+				assert.Equal(t, payload, raw)
+				cp, err := s.GetCheckpoint(ctx, "s1")
+				require.NoError(t, err)
+				require.NotNil(t, cp)
+				assert.Equal(t, "legacy", cp.CheckpointID, "the legacy checkpoint must remain the stored one")
+				return
+			}
+			require.NoError(t, err, "a lookalike without a genuine backing stub must not veto")
+			cp, err := s.GetCheckpoint(ctx, "s1")
+			require.NoError(t, err)
+			require.NotNil(t, cp)
+			assert.Equal(t, "cp_new", cp.CheckpointID)
+			var ref testPayloadRef
+			require.NoError(t, json.Unmarshal(cp.State, &ref))
+			assert.Equal(t, "s1/chk/cp_new", ref.Ref)
+			raw, err := objects.Get(ctx, ref.Ref)
+			require.NoError(t, err)
+			assert.Contains(t, string(raw), strings.Repeat("x", 100))
+		})
+	}
 }

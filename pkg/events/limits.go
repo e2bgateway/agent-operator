@@ -40,13 +40,16 @@ type payloadRef struct {
 // LimitingStore wraps an EventStore: before Append/AppendIfAbsent it redacts
 // the payload (setting Redaction.Applied when anything changed) and offloads
 // payloads larger than maxPayloadBytes to an ObjectStore under the key
-// "<url.PathEscape(sessionID)>/<url.PathEscape(eventID)>/<nonce>" (nonce =
-// hex(8 random bytes), fresh per offload), replacing the stored payload with
-// {"$ref":"<key>","size":<n>}. Each segment is escaped so composed
-// namespace/sessionID keys and IDs containing "/" cannot alias another
-// session/event's object; the nonce keeps retention cleanup of a freed
-// caller-set EventID away from a reused ID's live object. CreateCheckpoint
-// applies the same path to checkpoint State in a distinct path namespace (key
+// "<url.PathEscape(sessionID)>/<url.PathEscape(eventID)>%2F<nonce>" (nonce =
+// hex(8 random bytes), fresh per offload; "%2F" is the escaped slash, so the
+// object is a SIBLING file in the session directory — no directory at
+// <session>/<ID> is ever created and a legacy flat file there cannot block
+// the write), replacing the stored payload with {"$ref":"<key>","size":<n>}.
+// Each segment is escaped (including "%") so composed namespace/sessionID
+// keys and IDs containing "/" or "%2F" cannot alias another session/event's
+// object; the nonce keeps retention cleanup of a freed caller-set EventID
+// away from a reused ID's live object. CreateCheckpoint applies the same
+// path to checkpoint State in a distinct path namespace (key
 // "<escaped sessionID>/chk/<escaped checkpointID>") so a caller-set EventID
 // like "chk_X" can never alias checkpoint "X"; the bare EventID "chk" is
 // reserved (rejected) so no event prefix reaches the chk namespace.
@@ -193,9 +196,9 @@ func (s *LimitingStore) DeleteOlderThan(ctx context.Context, sessionID string, c
 				refs = append(refs, ref.Ref)
 				continue
 			}
-			// New keys: the ref falls under the event's own key prefix AND
-			// ends in the 16-hex nonce.
-			prefix := keyPrefix + url.PathEscape(ev.EventID) + "/"
+			// New keys are sibling files: the ref falls under the event's own
+			// escaped prefix plus the "%2F" separator AND ends in the 16-hex nonce.
+			prefix := keyPrefix + url.PathEscape(ev.EventID) + "%2F"
 			nonce := strings.TrimPrefix(ref.Ref, prefix)
 			if _, err := hex.DecodeString(nonce); err == nil && len(nonce) == 16 && strings.HasPrefix(ref.Ref, prefix) {
 				refs = append(refs, ref.Ref)
@@ -279,8 +282,14 @@ func (s *LimitingStore) CreateCheckpoint(ctx context.Context, sessionID string, 
 		}
 		if stored != nil {
 			var ref payloadRef
-			if err := json.Unmarshal(stored.State, &ref); err == nil && path.Clean(ref.Ref) == path.Clean(flatKey) {
-				return fmt.Errorf("offload checkpoint for session %q: legacy checkpoint %q owns the flat checkpoint-namespace object", sessionID, stored.CheckpointID)
+			// Genuine legacy stub only: size over the inline limit AND a backing
+			// object at the stored ref. An inline lookalike owns nothing and
+			// must not veto later oversized checkpoints.
+			if err := json.Unmarshal(stored.State, &ref); err == nil &&
+				path.Clean(ref.Ref) == path.Clean(flatKey) && ref.Size > s.maxPayloadBytes {
+				if _, err := s.objects.Get(ctx, ref.Ref); err == nil {
+					return fmt.Errorf("offload checkpoint for session %q: legacy checkpoint %q owns the flat checkpoint-namespace object", sessionID, stored.CheckpointID)
+				}
 			}
 		}
 		// Neither owner is live: a file at the flat key is an orphan blocking
@@ -342,18 +351,20 @@ func (s *LimitingStore) process(ctx context.Context, sessionID string, event Eve
 		}
 		event.EventID = id
 	}
-	// Escape each segment (no aliasing); the per-offload nonce keeps a reused
-	// caller-set EventID's fresh object disjoint from a doomed generation's key.
+	// Escape each segment (no aliasing); the "%2F" separator keeps the object
+	// a sibling file (no directory at <session>/<ID>), and the per-offload nonce
+	// keeps a reused caller-set EventID's fresh object disjoint from a doomed
+	// generation's key.
 	var nonceBuf [8]byte
 	if _, err := rand.Read(nonceBuf[:]); err != nil {
 		return Event{}, "", fmt.Errorf("generate offload nonce for session %q: %w", sessionID, err)
 	}
-	key := url.PathEscape(sessionID) + "/" + url.PathEscape(event.EventID) + "/" + hex.EncodeToString(nonceBuf[:])
+	key := url.PathEscape(sessionID) + "/" + url.PathEscape(event.EventID) + "%2F" + hex.EncodeToString(nonceBuf[:])
 	if callerSetID {
-		// Legacy flat-file migration: with no live row under this ID, an exact
-		// flat file at "<session>/<ID>" is an orphan blocking the nonce key's
-		// directory — remove it. A live row owns the file: leave it alone; Put
-		// fails if it blocks, preserving the payload.
+		// Legacy flat-file migration (hygiene): with no live row under this ID,
+		// an exact flat file at "<session>/<ID>" is an orphan — remove it. A
+		// live row owns the file: leave it alone; the sibling key never needs
+		// that path as a directory, so the file cannot block the write.
 		switch _, err := s.inner.Get(ctx, sessionID, event.EventID); {
 		case err == nil:
 		case errors.Is(err, ErrEventNotFound):
