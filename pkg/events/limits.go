@@ -81,7 +81,7 @@ func (s *LimitingStore) Append(ctx context.Context, sessionID string, event Even
 	if err != nil {
 		return "", err
 	}
-	s.deleteOrphanedOffload(ctx, id, processed.EventID, offloadKey)
+	s.deleteOrphanedOffload(ctx, sessionID, id, processed.EventID, offloadKey)
 	return id, nil
 }
 
@@ -100,15 +100,29 @@ func (s *LimitingStore) AppendIfAbsent(ctx context.Context, sessionID, idempoten
 	if err != nil {
 		return "", err
 	}
-	s.deleteOrphanedOffload(ctx, id, processed.EventID, offloadKey)
+	s.deleteOrphanedOffload(ctx, sessionID, id, processed.EventID, offloadKey)
 	return id, nil
 }
 
-// deleteOrphanedOffload drops this pass's offloaded object on an idempotency
-// hit on a different event (nonce keys are per-pass unique). Best-effort: a
-// failed Delete leaves an orphan, not a broken reference.
-func (s *LimitingStore) deleteOrphanedOffload(ctx context.Context, storedID, processedID, offloadKey string) {
-	if offloadKey != "" && storedID != processedID {
+// deleteOrphanedOffload drops this pass's offloaded object when the stored
+// event does not reference it (idempotency hit, or a same-caller-set-ID race
+// where both racers offloaded and the inner returned the same ID to both).
+// Best-effort: a failed Delete leaves an orphan, not a broken reference.
+func (s *LimitingStore) deleteOrphanedOffload(ctx context.Context, sessionID, storedID, processedID, offloadKey string) {
+	if offloadKey == "" {
+		return
+	}
+	stored, err := s.inner.Get(ctx, sessionID, storedID)
+	if err != nil {
+		// Fallback on a failed Get: a different stored ID cannot reference
+		// this pass's fresh per-offload nonce key.
+		if storedID != processedID {
+			_ = s.objects.Delete(ctx, offloadKey)
+		}
+		return
+	}
+	var ref payloadRef
+	if err := json.Unmarshal(stored.Payload, &ref); err != nil || ref.Ref != offloadKey {
 		_ = s.objects.Delete(ctx, offloadKey)
 	}
 }
@@ -116,7 +130,9 @@ func (s *LimitingStore) deleteOrphanedOffload(ctx context.Context, storedID, pro
 // DeleteOlderThan implements EventStore. Offloaded payloads are deleted WITH
 // their events: $ref keys are collected via paged Read before delegating the
 // delete, then removed best-effort (orphan-cleanup stance — a failed object
-// Delete leaves an orphan, never a failed retention pass).
+// Delete leaves an orphan, never a failed retention pass). Legacy flat refs
+// (exact "<session>/<eventID>", no nonce) are collected too; pre-upgrade
+// EventID-"chk" rows are skipped (their refs reach the checkpoint namespace).
 func (s *LimitingStore) DeleteOlderThan(ctx context.Context, sessionID string, cutoff time.Time) (int64, error) {
 	var refs []string
 	after := int64(0)
@@ -131,13 +147,24 @@ func (s *LimitingStore) DeleteOlderThan(ctx context.Context, sessionID string, c
 			if !ev.Timestamp.Before(cutoff) {
 				continue
 			}
-			// Only genuine offload stubs qualify: the ref falls under the event's
-			// own key prefix AND ends in the 16-hex nonce ("chk" is reserved, so
-			// no event prefix reaches the checkpoint namespace).
+			// Pre-upgrade EventID-"chk" rows bypass the reservation; their
+			// refs reach the checkpoint namespace and must never be collected.
+			if ev.EventID == "chk" {
+				continue
+			}
 			var ref payloadRef
 			if err := json.Unmarshal(ev.Payload, &ref); err != nil {
 				continue
 			}
+			// Legacy flat keys are exact-match only: new generations never
+			// write flat keys, so flat cleanup cannot delete a reused ID's
+			// current (nonce-keyed) payload.
+			if ref.Ref == keyPrefix+url.PathEscape(ev.EventID) {
+				refs = append(refs, ref.Ref)
+				continue
+			}
+			// New keys: the ref falls under the event's own key prefix AND
+			// ends in the 16-hex nonce.
 			prefix := keyPrefix + url.PathEscape(ev.EventID) + "/"
 			nonce := strings.TrimPrefix(ref.Ref, prefix)
 			if _, err := hex.DecodeString(nonce); err == nil && len(nonce) == 16 && strings.HasPrefix(ref.Ref, prefix) {

@@ -825,14 +825,20 @@ never deletes a reused ID's live object) and stored as a
 `{"$ref","size"}` stub; checkpoint State takes the same path under a distinct
 `<session>/chk/<checkpointID>` namespace (caller-set EventID "chk" is
 rejected, so no event key prefix reaches it). Idempotency hits clean up
-freshly offloaded orphans; caller-set IDs are pre-checked so a rejected
-duplicate never overwrites the stored object. Checkpoints are latest-wins:
+freshly offloaded orphans by comparing the stored payload's `$ref` against
+this pass's key (covers the same-caller-set-ID race where both racers
+offload and the inner returns the same ID to both); caller-set IDs are
+pre-checked so a rejected duplicate never overwrites the stored object.
+Checkpoints are latest-wins:
 superseded offloaded objects are left to store-level cleanup.
 `DeleteOlderThan` collects the `$ref` keys of doomed events via paged Read
 before delegating the delete (stubs validated against the offload invariant:
 the ref must fall under the event's own offload key prefix and end in the
 16-hex nonce, so an inline `$ref`-lookalike payload can never delete a live
-object), then removes the objects best-effort — artifacts are deleted WITH
+object; pre-upgrade EventID-"chk" rows are skipped, and legacy flat refs —
+exact `<session>/<eventID>`, no nonce — are collected too, which is safe
+because new generations never write flat keys), then removes the objects
+best-effort — artifacts are deleted WITH
 their events; a failed object Delete leaves an orphan,
 never a failed retention pass (same stance as orphan cleanup). Checkpoint
 objects are not enumerated by retention (`artifactRetentionSeconds` remains
@@ -840,7 +846,9 @@ a reserved independent window).
 
 The only ObjectStore adapter today is filesystem (`objectstore.go`: atomic
 temp-file+rename Put, path-traversal validation, defense-in-depth containment
-check) — with the rendered single-replica Deployment and its emptyDir this is
+check; Put removes a legacy flat FILE blocking a nonce key's directory —
+pre-upgrade `<session>/<eventID>` objects belong to deleted generations) —
+with the rendered single-replica Deployment and its emptyDir this is
 single-node storage; S3-compatible object storage is a follow-up. HTTP
 request bodies are capped at 8 MiB (413).
 
