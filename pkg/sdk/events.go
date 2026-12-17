@@ -157,8 +157,9 @@ func (c *Client) GetEvent(ctx context.Context, ns, session, eventID string) (Eve
 // after the last observed sequence; connection failures are reported
 // non-blockingly on the error channel. Both channels close when ctx is done
 // or on a permanent (4xx) stream failure, which is reported once and never
-// retried. Visibility defaults to the server's user-only filter; see
-// WithStreamVisibility.
+// retried; a terminal report is delivered even with a full error buffer
+// (buffered transient reports are drained to make room). Visibility defaults
+// to the server's user-only filter; see WithStreamVisibility.
 func (c *Client) StreamEvents(ctx context.Context, ns, session string, afterSequence int64, opts ...StreamOption) (<-chan Event, <-chan error) {
 	var o streamOptions
 	for _, opt := range opts {
@@ -228,12 +229,26 @@ func (c *Client) stream(ctx context.Context, ns, session string, after int64, vi
 		var err error
 		last, gotFrame, err = c.streamOnce(ctx, ns, session, last, visibility, ch)
 		if err != nil && ctx.Err() == nil {
+			if errors.Is(err, errStreamTerminal) {
+				// A terminal error must be observable even when the buffer is
+				// full of unread transient reports: drain one buffered error
+				// per retry (bounded by the buffer size) to make room.
+				for range streamBuffer {
+					select {
+					case errCh <- err:
+						return // permanent failure: StreamEvents' defers close both channels
+					default:
+					}
+					select {
+					case <-errCh:
+					default:
+					}
+				}
+				return
+			}
 			select {
 			case errCh <- err:
 			default:
-			}
-			if errors.Is(err, errStreamTerminal) {
-				return // permanent failure: StreamEvents' defers close both channels
 			}
 		}
 		if gotFrame {

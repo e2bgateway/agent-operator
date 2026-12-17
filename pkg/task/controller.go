@@ -864,6 +864,11 @@ func (r *AgentTaskReconciler) aggregateSessionUsage(ctx context.Context, sess *a
 		if err := r.Client.Get(ctx, nn, &cur); err != nil {
 			return err
 		}
+		// A deleted+recreated replacement (same name, new UID) must not
+		// receive this session's tokens or activity touch.
+		if cur.UID != sess.UID {
+			return nil
+		}
 		if cur.Status.Usage == nil {
 			cur.Status.Usage = &agentv1alpha1.SessionUsage{}
 		}
@@ -891,6 +896,11 @@ func (r *AgentTaskReconciler) touchSession(ctx context.Context, sess *agentv1alp
 		var cur agentv1alpha1.AgentSession
 		if err := r.Client.Get(ctx, nn, &cur); err != nil {
 			return err
+		}
+		// A deleted+recreated replacement (same name, new UID) must not
+		// receive this session's activity touch.
+		if cur.UID != sess.UID {
+			return nil
 		}
 		now := metav1.Now()
 		cur.Status.LastActiveTime = &now

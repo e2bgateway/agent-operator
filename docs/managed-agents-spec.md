@@ -228,7 +228,9 @@ Binding rules (each pinned by envtest):
   sessionDefaults > env lifecycle and applies on every Running path. An
   idle-paused session (Paused, desiredState still Running) wakes on task
   dispatch (the task controller refreshes lastActiveTime and bumps
-  status.activityRevision); the transition INTO Paused records
+  status.activityRevision, conflict-retried on both the touch and the
+  usage-aggregation paths; a replacement session with a different UID
+  receives neither tokens nor activity); the transition INTO Paused records
   status.pauseActivityRevision (= activityRevision) plus status.lastPauseTime
   — only activity strictly after the boundary counts as fresh (pre-pause
   activity never wakes a held session). The revision counter orders

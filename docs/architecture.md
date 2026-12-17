@@ -324,7 +324,9 @@ Legacy dispatch path (`controller.go`, `dispatch.go`):
   on runtime → Failed + PodLost (retryable); runtime unreachable → requeue;
   succeeded → output + usage + callback, and for event-mode sessions the
   token usage is aggregated into `session.status.usage` with conflict retry
-  (a racing session-controller write cannot drop tokens). Adapter-path tasks
+  (a racing session-controller write cannot drop tokens; a replacement
+  session with a different UID receives neither tokens nor activity).
+  Adapter-path tasks
   poll via the annotation target + `status.runtimeTaskID` handle; pod-loss
   recovery applies only to pod-mode tasks. A succeeded runtimeRef task bound
   to an event-mode session appends `assistant.message` (payload = task
@@ -608,7 +610,10 @@ adapter marshals the full TaskRequest, so extra fields
 ### SDK and examples query flow
 
 `pkg/sdk` (separate Go module) is the client for sessions/tasks (Kubernetes
-API via pkg/client) and events (Event API HTTP/SSE). The examples'
+API via pkg/client) and events (Event API HTTP/SSE). `StreamEvents` reports
+connection failures on a buffered error channel without blocking; a permanent
+4xx failure stops the stream and its report is delivered even with a full
+buffer (buffered transient reports are drained to make room). The examples'
 `query-cli` (examples/common/query-cli) is a synchronous front end on
 governed dispatch: it resolves the named AgentSession (auto-creating an
 event-mode session when absent), submits the prompt as a session-bound

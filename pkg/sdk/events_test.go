@@ -352,6 +352,33 @@ func TestStream4xxTerminal(t *testing.T) {
 	require.Equal(t, 1, reqs, "a 4xx must not be retried")
 }
 
+// A terminal (4xx) error must be observable even when the error buffer is
+// full of unread transient reports: the stream drains buffered errors to
+// make room instead of dropping the terminal report and closing silently.
+func TestStreamTerminalErrorFullBuffer(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/sessions/{session}/stream", func(w http.ResponseWriter, r *http.Request) {
+		writeTestJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid visibility"})
+	})
+	srv := newFakeEventAPI(t, mux)
+	c := NewClientFromInterfaces(fake.NewSimpleClientset(), srv.URL)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch := make(chan Event, streamBuffer)
+	errCh := make(chan error, streamBuffer)
+	for range streamBuffer {
+		errCh <- errors.New("transient")
+	}
+	c.stream(ctx, "default", "s1", 0, "", ch, errCh)
+	found := false
+	for len(errCh) > 0 {
+		if err := <-errCh; strings.Contains(err.Error(), "400") {
+			found = true
+		}
+	}
+	require.True(t, found, "the terminal error must be delivered even with a full error buffer")
+}
+
 // A 5xx stream response keeps the existing reconnect backoff: the error is
 // reported and the next connection delivers events.
 func TestStream5xxReconnects(t *testing.T) {

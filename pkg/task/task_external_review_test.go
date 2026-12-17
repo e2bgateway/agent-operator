@@ -146,6 +146,79 @@ func TestInterruptPauseUpdateGuards(t *testing.T) {
 	})
 }
 
+// touchSession's conflict-retry re-Get can return a REPLACEMENT session
+// (deleted+recreated, same name, new UID): the touch must stop without
+// recording stranger activity on the replacement.
+func TestTouchSessionReplacementUIDGuard(t *testing.T) {
+	sess := hardeningSession("tuid-sess", agentv1alpha1.SessionPhaseRunning)
+	c := g4SessionClient(t, sess)
+	replacement := g4GetSession(t, c, sess.Name).DeepCopy()
+	replacement.UID = "uid-replacement"
+	var conflicts int32 = 1
+	gets := 0
+	ic := interceptor.NewClient(c, interceptor.Funcs{
+		Get: func(ctx context.Context, inner client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if s, ok := obj.(*agentv1alpha1.AgentSession); ok && key.Name == sess.Name {
+				gets++
+				if gets > 1 {
+					*s = *replacement
+					return nil
+				}
+			}
+			return inner.Get(ctx, key, obj, opts...)
+		},
+		SubResourceUpdate: func(ctx context.Context, inner client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if _, ok := obj.(*agentv1alpha1.AgentSession); ok && conflicts > 0 {
+				conflicts--
+				return apierrors.NewConflict(schema.GroupResource{Group: "agent.managed.io", Resource: "agentsessions"}, obj.GetName(), errors.New("stale object"))
+			}
+			return inner.Status().Update(ctx, obj, opts...)
+		},
+	})
+	r := &AgentTaskReconciler{Client: ic, Scheme: hardeningScheme(t)}
+	r.touchSession(context.Background(), sess)
+	live := g4GetSession(t, c, sess.Name)
+	require.Nil(t, live.Status.LastActiveTime, "no activity may be recorded on the replacement session")
+	require.Zero(t, live.Status.ActivityRevision, "the replacement's revision must stay untouched")
+}
+
+// aggregateSessionUsage's conflict-retry re-Get can return a REPLACEMENT
+// session (deleted+recreated, same name, new UID): neither tokens nor
+// activity may be recorded on the replacement.
+func TestAggregateSessionUsageReplacementUIDGuard(t *testing.T) {
+	sess := hardeningSession("uuid-sess", agentv1alpha1.SessionPhaseRunning)
+	c := g4SessionClient(t, sess)
+	replacement := g4GetSession(t, c, sess.Name).DeepCopy()
+	replacement.UID = "uid-replacement"
+	var conflicts int32 = 1
+	gets := 0
+	ic := interceptor.NewClient(c, interceptor.Funcs{
+		Get: func(ctx context.Context, inner client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if s, ok := obj.(*agentv1alpha1.AgentSession); ok && key.Name == sess.Name {
+				gets++
+				if gets > 1 {
+					*s = *replacement
+					return nil
+				}
+			}
+			return inner.Get(ctx, key, obj, opts...)
+		},
+		SubResourceUpdate: func(ctx context.Context, inner client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if _, ok := obj.(*agentv1alpha1.AgentSession); ok && conflicts > 0 {
+				conflicts--
+				return apierrors.NewConflict(schema.GroupResource{Group: "agent.managed.io", Resource: "agentsessions"}, obj.GetName(), errors.New("stale object"))
+			}
+			return inner.Status().Update(ctx, obj, opts...)
+		},
+	})
+	r := &AgentTaskReconciler{Client: ic, Scheme: hardeningScheme(t)}
+	r.aggregateSessionUsage(context.Background(), sess, &agentv1alpha1.TaskUsage{InputTokens: 3, OutputTokens: 4})
+	live := g4GetSession(t, c, sess.Name)
+	require.Nil(t, live.Status.Usage, "no tokens may be recorded on the replacement session")
+	require.Nil(t, live.Status.LastActiveTime, "no activity may be recorded on the replacement session")
+	require.Zero(t, live.Status.ActivityRevision, "the replacement's revision must stay untouched")
+}
+
 // touchSession retries a conflict once and lands the activity touch.
 func TestTouchSessionConflictRetry(t *testing.T) {
 	for _, tc := range []struct {
