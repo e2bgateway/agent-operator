@@ -204,6 +204,11 @@ func TestSessionCallbackRetryOnFailure(t *testing.T) {
 	require.Equal(t, agentv1alpha1.SessionPhaseCompleted, getSession(t, "scb2-sess").Status.Phase,
 		"callback failure must never change the phase")
 
+	// CallbackFailed=True is also the CallbackPending marker committed WITH
+	// the phase BEFORE the first POST: healing on the condition alone can
+	// flip the receiver to 200 before the first POST lands (it then succeeds
+	// and no retry is needed). Wait for the first POST to reach the receiver.
+	eventually(t, 30*time.Second, func() bool { return len(posts) >= 1 })
 	code.Store(http.StatusOK)
 	eventually(t, 60*time.Second, func() bool {
 		return callbackFailedCond(getSession(t, "scb2-sess")) == nil
