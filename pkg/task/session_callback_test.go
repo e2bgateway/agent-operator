@@ -20,6 +20,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -36,29 +37,47 @@ import (
 	"github.com/e2bgateway/agent-operator/pkg/events"
 )
 
-// callbackPost captures one received callback request for test assertions.
+// callbackPost captures one received callback request for test assertions,
+// including the response code the handler actually used.
 type callbackPost struct {
 	method string
 	path   string
 	auth   string
+	code   int
 	body   map[string]any
 }
 
 // newCallbackServer starts an httptest server recording every request into
 // posts and replying with the current value of code (tests flip 500→200).
+// The code is loaded BEFORE the capture is published so a test waiting on a
+// capture knows exactly which status that POST received.
 func newCallbackServer(t *testing.T, code *atomic.Int32, posts chan callbackPost) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		status := int(code.Load())
 		select {
-		case posts <- callbackPost{method: r.Method, path: r.URL.Path, auth: r.Header.Get("Authorization"), body: body}:
+		case posts <- callbackPost{method: r.Method, path: r.URL.Path, auth: r.Header.Get("Authorization"), code: status, body: body}:
 		default:
 		}
-		w.WriteHeader(int(code.Load()))
+		w.WriteHeader(status)
 	}))
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+// drainCallbackPosts non-blockingly drains the capture channel.
+func drainCallbackPosts(posts chan callbackPost) []callbackPost {
+	var out []callbackPost
+	for {
+		select {
+		case p := <-posts:
+			out = append(out, p)
+		default:
+			return out
+		}
+	}
 }
 
 // newCallbackSessionFixture provisions a Ready env + agent + event-mode
@@ -161,25 +180,23 @@ func TestSessionCallbackPostsTerminalEvent(t *testing.T) {
 	})
 
 	// A retry pass racing the persisted clear (stale informer cache) may
-	// re-POST once — the declared at-least-once recovery. Drain it before
-	// asserting steady-state silence.
-drain:
-	for {
+	// re-POST once — the declared at-least-once recovery. Wake the session so
+	// the controller observes the clear, wait for the status to settle, then
+	// drain until a quiet window (no POST across two consecutive polls)
+	// before asserting steady-state silence — no fixed-delay-only guard.
+	wakeObject(t, &agentv1alpha1.AgentSession{Name: "scb1-sess", Namespace: "default"})
+	eventually(t, 30*time.Second, func() bool {
+		live := getSession(t, "scb1-sess")
+		return live.Status.Phase == agentv1alpha1.SessionPhaseCompleted &&
+			live.Status.ObservedGeneration == live.Generation &&
+			callbackFailedCond(live) == nil
+	})
+	for quiet := 0; quiet < 2; {
 		select {
 		case <-posts:
-		default:
-			break drain
-		}
-	}
-	// The duplicate can still be in flight when the clear is observed: give
-	// it a short grace to land, then drain again (same at-least-once race).
-	time.Sleep(500 * time.Millisecond)
-graceDrain:
-	for {
-		select {
-		case <-posts:
-		default:
-			break graceDrain
+			quiet = 0 // an in-flight duplicate landed; restart the window
+		case <-time.After(300 * time.Millisecond):
+			quiet++
 		}
 	}
 	// Steady-state re-publishes (metadata wakes) must not re-POST.
@@ -221,13 +238,19 @@ func TestSessionCallbackRetryOnFailure(t *testing.T) {
 	// CallbackFailed=True is also the CallbackPending marker committed WITH
 	// the phase BEFORE the first POST: healing on the condition alone can
 	// flip the receiver to 200 before the first POST lands (it then succeeds
-	// and no retry is needed). Wait for the first POST to reach the receiver.
-	eventually(t, 30*time.Second, func() bool { return len(posts) >= 1 })
+	// and no retry is needed). Wait for a capture that actually received 500
+	// (the capture carries the code the handler used) before healing.
+	var received []callbackPost
+	eventually(t, 30*time.Second, func() bool {
+		received = append(received, drainCallbackPosts(posts)...)
+		return slices.ContainsFunc(received, func(p callbackPost) bool { return p.code == http.StatusInternalServerError })
+	})
 	code.Store(http.StatusOK)
 	eventually(t, 60*time.Second, func() bool {
 		return callbackFailedCond(getSession(t, "scb2-sess")) == nil
 	})
-	require.GreaterOrEqual(t, len(posts), 2, "the retry must re-POST after the receiver heals")
+	received = append(received, drainCallbackPosts(posts)...)
+	require.GreaterOrEqual(t, len(received), 2, "the retry must re-POST after the receiver heals")
 }
 
 // Unit: a persistently failing callback retry keeps the exact 30s cadence —
