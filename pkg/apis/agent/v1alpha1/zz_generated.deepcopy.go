@@ -782,6 +782,11 @@ func (in *AgentSessionStatus) DeepCopyInto(out *AgentSessionStatus) {
 		in, out := &in.LastPauseTime, &out.LastPauseTime
 		*out = (*in).DeepCopy()
 	}
+	if in.PauseActivityRevision != nil {
+		in, out := &in.PauseActivityRevision, &out.PauseActivityRevision
+		*out = new(int64)
+		**out = **in
+	}
 	if in.InitialMessageEnqueuedTime != nil {
 		in, out := &in.InitialMessageEnqueuedTime, &out.InitialMessageEnqueuedTime
 		*out = (*in).DeepCopy()

@@ -178,7 +178,7 @@ controller behavior yet — the full list is in
 | AgentRuntime | reusable runtime description: protocol (legacy-http/a2a/agentscope/custom), pod port or external endpoint (exactly one), per-protocol options, timeoutSeconds | conditions (Ready), observedGeneration |
 | AgentTool | tool registry entry: http / mcp / shell / builtin; enabled, approvalPolicy; version/capability/execution/audit recorded (capability/execution/audit not yet enforced) | ready, InvalidSpec condition; builtin policies rendered to toolserver config |
 | AgentTask | one-shot task: input (opaque RawExtension), retry, timeout, callback, environmentRef, execution (legacy / append-to-session / create-session, interrupt) | phase (Pending/Running/Succeeded/Failed/Timeout), attempts, output, usage, event pointers as output for session modes, conditions (QuotaExceeded/SessionNotRunning/EnvironmentNotReady/…) |
-| AgentSession | dual-track: legacy PVC continuity (Active/Idle) + event-mode state machine opted into via environmentRef/execution, driven by desiredState (Running/Paused/Cancelled/Completed); runtimeRef overrides the agent's runtime for bound tasks | phase (Pending/Starting/Running/Paused/Resuming, recoverable Failed, terminal Cancelled/Completed/Expired), sandbox (name/phase/endpoint), event pointers (sessionID/eventSequence/lastEventID/lastCheckpointID), usage, expiryTime snapshot, lastPauseTime/initialMessageEnqueuedTime markers, conditions (incl. EventStoreReady) |
+| AgentSession | dual-track: legacy PVC continuity (Active/Idle) + event-mode state machine opted into via environmentRef/execution, driven by desiredState (Running/Paused/Cancelled/Completed); runtimeRef overrides the agent's runtime for bound tasks | phase (Pending/Starting/Running/Paused/Resuming, recoverable Failed, terminal Cancelled/Completed/Expired), sandbox (name/phase/endpoint), event pointers (sessionID/eventSequence/lastEventID/lastCheckpointID), usage, expiryTime snapshot, lastPauseTime/activityRevision/pauseActivityRevision/initialMessageEnqueuedTime markers, conditions (incl. EventStoreReady) |
 | AgentEnvironment | reusable execution environment: mode, sandbox templateRef, network boundary (allowedCIDRs enforced, allowedDomains recorded), lifecycle (idleTimeout/maxLifetime/cleanupPolicy); credentials/filesystem/resources recorded | phase (Ready/Degraded), sandboxTemplateReady, networkPolicyReady, conditions |
 | AgentRevision | immutable spec snapshot `<agent>-rev-<n>` (full ManagedAgentSpec JSON — new spec fields are covered automatically) | hash-deduplicated, pruned to revisionHistoryLimit |
 | AgentPolicy | selector + allowedTools whitelist + deniedTools + CIDR egress rules; allowedEgressDomains/session/harness/credentials/approvals recorded | appliedAgents; NetworkPolicies rendered |
@@ -429,10 +429,14 @@ Reconcile order and semantics (all verified in `session_lifecycle.go`):
   maxLifetime is honored); the persisted snapshot is the fallback after env
   deletion. Expired wins over pause and reference loss.
 - **Pause** keeps the sandbox and is reachable regardless of env readiness
-  or quota. The transition INTO Paused records `status.lastPauseTime`; only
-  activity strictly after that instant counts as fresh for wake-on-task
-  (a nil boundary on pre-upgrade Paused sessions counts any unexpired
-  activity as fresh until the next INTO-Paused records it).
+  or quota. The transition INTO Paused records `status.pauseActivityRevision`
+  (= `status.activityRevision`, bumped by every successful task activity
+  touch) plus `status.lastPauseTime`; only activity strictly after the
+  boundary counts as fresh for wake-on-task. The revision counter orders
+  same-second touches (metav1.Time truncates to whole seconds); a nil
+  revision boundary (pre-upgrade Paused) falls back to the timestamp
+  comparison, and a nil timestamp boundary counts any unexpired activity as
+  fresh until the next INTO-Paused records it.
   Leaving Paused (wake-on-task via refreshed LastActiveTime, or explicit
   resume via generation bump) resets LastActiveTime so a stale timestamp
   cannot immediately re-pause; a stale idle pause without a wake stays
@@ -458,8 +462,8 @@ Reconcile order and semantics (all verified in `session_lifecycle.go`):
   Running paths while `status.lastActiveTime` is nil — the first task
   activity wakes the session; `execution.resumable=false` holds Paused
   until task activity in ALL configurations: the explicit-resume
-  (generation-bump) wake is disabled, and pre-pause `status.lastActiveTime`
-  stays before `status.lastPauseTime` so it cannot count as fresh —
+  (generation-bump) wake is disabled, and pre-pause activity stays at or
+  below `status.pauseActivityRevision` so it cannot count as fresh —
   wake-on-task still resumes. Post-pause activity survives re-publishes
   (env-not-Ready holds, spec-change passes): a touch landing after the
   pause boundary wakes the session on the next pass; a lost best-effort
@@ -1019,7 +1023,10 @@ transition INTO Paused or a true terminal (Cancelled/Completed/Expired) the
 controller stores `Checkpoint{checkpointId: "ckpt_<UID>_<phase>", sequence:
 status.eventSequence, state: {phase, lastEventId, sessionName}}` via
 `CreateCheckpoint` (latest-wins upsert; the deterministic ID makes re-attempts
-idempotent) and sets `status.lastCheckpointID`. A missing or failed checkpoint
+idempotent) and sets `status.lastCheckpointID`. The phase commit carries
+`CheckpointReady=False` reason CheckpointPending (crash-window marker: a crash
+before checkpoint creation cannot leave a stale pointer + True condition that
+skips the retry); success flips True. A missing, pending or failed checkpoint
 (`CheckpointReady=False`) retries on the 30s cadence — in the terminal
 short-circuit and on Paused steady-state re-publishes — independently of the
 callback retry (both requeues merge); a refresh with an unchanged pointer and

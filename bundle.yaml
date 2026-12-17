@@ -1445,6 +1445,12 @@ spec:
           status:
             description: status reports the observed session state.
             properties:
+              activityRevision:
+                description: |-
+                  activityRevision counts successful task activity touches; metav1.Time
+                  truncates to whole seconds, so the counter orders same-second activity.
+                format: int64
+                type: integer
               boundPod:
                 description: boundPod is the soft-affinity Pod tasks prefer; any Pod
                   can resume from the shared PVC.
@@ -1548,11 +1554,18 @@ spec:
               lastPauseTime:
                 description: |-
                   lastPauseTime is when the session entered Paused; only activity after
-                  this instant counts as fresh for wake-on-task.
+                  this instant counts as fresh for wake-on-task (timestamp fallback when
+                  pauseActivityRevision is unset).
                 format: date-time
                 type: string
               observedGeneration:
                 description: observedGeneration is the spec generation last reconciled.
+                format: int64
+                type: integer
+              pauseActivityRevision:
+                description: |-
+                  pauseActivityRevision is the activityRevision recorded on transition
+                  INTO Paused; only a higher revision counts as fresh. nil = pre-upgrade.
                 format: int64
                 type: integer
               phase:

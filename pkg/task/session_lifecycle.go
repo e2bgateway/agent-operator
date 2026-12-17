@@ -129,10 +129,14 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 		s.Status.ContextPath = SessionDirRoot + "/" + s.Name
 		ensureSessionID(s)
 		// Pause boundary: only activity after this instant counts as fresh for
-		// wake-on-task; pre-pause activity never wakes a held session.
+		// wake-on-task; pre-pause activity never wakes a held session. The
+		// revision counter is the durable boundary (metav1.Time truncates to
+		// whole seconds); LastPauseTime stays as the pre-upgrade fallback.
 		if oldPhase != agentv1alpha1.SessionPhasePaused && phase == agentv1alpha1.SessionPhasePaused {
 			now := metav1.Now()
 			s.Status.LastPauseTime = &now
+			rev := s.Status.ActivityRevision
+			s.Status.PauseActivityRevision = &rev
 		}
 		if r.Events != nil && oldPhase != phase {
 			var appendErr error
@@ -184,6 +188,22 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 				meta.SetStatusCondition(&s.Status.Conditions, metav1.Condition{
 					Type: agentv1alpha1.ConditionCallbackFailed, Status: metav1.ConditionTrue,
 					Reason: "CallbackPending", Message: "terminal callback pending delivery",
+					ObservedGeneration: s.Generation, LastTransitionTime: metav1.Now(),
+				})
+			}
+		}
+		// Crash-window marker: persist CheckpointPending WITH the phase commit
+		// whenever a checkpoint is due (transition INTO Paused/terminal), so a
+		// crash before checkpoint creation cannot leave a stale pointer +
+		// True condition that skips checkpointPending forever. Switch on the
+		// PUBLISHED phase (a demoted Failed pass produces no checkpoint).
+		if r.Events != nil && oldPhase != s.Status.Phase {
+			switch s.Status.Phase {
+			case agentv1alpha1.SessionPhasePaused, agentv1alpha1.SessionPhaseCancelled,
+				agentv1alpha1.SessionPhaseCompleted, agentv1alpha1.SessionPhaseExpired:
+				meta.SetStatusCondition(&s.Status.Conditions, metav1.Condition{
+					Type: agentv1alpha1.ConditionCheckpointReady, Status: metav1.ConditionFalse,
+					Reason: "CheckpointPending", Message: "lifecycle checkpoint pending",
 					ObservedGeneration: s.Generation, LastTransitionTime: metav1.Now(),
 				})
 			}
@@ -334,10 +354,9 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 	waking := false
 	if s.Status.Phase == agentv1alpha1.SessionPhasePaused {
 		// Fresh activity is strictly post-pause (pre-pause activity never wakes
-		// a held session). A nil boundary (pre-upgrade Paused) counts any
-		// unexpired activity as fresh until the next INTO-Paused records it.
-		freshActivity := s.Status.LastActiveTime != nil &&
-			(s.Status.LastPauseTime == nil || s.Status.LastActiveTime.After(s.Status.LastPauseTime.Time)) &&
+		// a held session): the durable revision counter decides when set, with
+		// the timestamp-after-boundary fallback for pre-upgrade sessions.
+		freshActivity := s.Status.LastActiveTime != nil && activityAfterPause(s) &&
 			!idleExpired(s, &a, &env)
 		explicitResume := s.Generation > s.Status.ObservedGeneration && executionResumable(s)
 		if freshActivity || explicitResume {
@@ -449,6 +468,16 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 		return publish(agentv1alpha1.SessionPhasePaused, 0)
 	}
 	return publish(agentv1alpha1.SessionPhaseRunning, idleRequeue(s, &a, &env))
+}
+
+// activityAfterPause reports whether activity is strictly post-pause. The
+// revision counter decides when the pause boundary revision is set (same-
+// second touches); a nil boundary falls back to the timestamp comparison.
+func activityAfterPause(s *agentv1alpha1.AgentSession) bool {
+	if s.Status.PauseActivityRevision != nil {
+		return s.Status.ActivityRevision > *s.Status.PauseActivityRevision
+	}
+	return s.Status.LastPauseTime == nil || s.Status.LastActiveTime.After(s.Status.LastPauseTime.Time)
 }
 
 // executionAutoStart reports spec.execution.autoStart (default true).

@@ -46,8 +46,8 @@ const (
 	// recoverable Failed phase and retried until the store recovers.
 	ConditionEventStoreReady = "EventStoreReady"
 	// ConditionCheckpointReady reports whether the lifecycle checkpoint anchor
-	// is current. False means the last checkpoint write failed; the 30s retry
-	// re-attempts it even when status.lastCheckpointID is already set.
+	// is current. False means the last write failed or is pending; the 30s
+	// retry re-attempts it even when status.lastCheckpointID is already set.
 	ConditionCheckpointReady = "CheckpointReady"
 )
 
@@ -187,9 +187,18 @@ type AgentSessionStatus struct {
 	// +optional
 	LastActiveTime *metav1.Time `json:"lastActiveTime,omitempty"`
 	// lastPauseTime is when the session entered Paused; only activity after
-	// this instant counts as fresh for wake-on-task.
+	// this instant counts as fresh for wake-on-task (timestamp fallback when
+	// pauseActivityRevision is unset).
 	// +optional
 	LastPauseTime *metav1.Time `json:"lastPauseTime,omitempty"`
+	// activityRevision counts successful task activity touches; metav1.Time
+	// truncates to whole seconds, so the counter orders same-second activity.
+	// +optional
+	ActivityRevision int64 `json:"activityRevision,omitempty"`
+	// pauseActivityRevision is the activityRevision recorded on transition
+	// INTO Paused; only a higher revision counts as fresh. nil = pre-upgrade.
+	// +optional
+	PauseActivityRevision *int64 `json:"pauseActivityRevision,omitempty"`
 	// initialMessageEnqueuedTime is when input.initialMessage was enqueued;
 	// non-nil means done (the marker survives event retention).
 	// +optional

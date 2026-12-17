@@ -871,6 +871,7 @@ func (r *AgentTaskReconciler) aggregateSessionUsage(ctx context.Context, sess *a
 		cur.Status.Usage.OutputTokens += usage.OutputTokens
 		now := metav1.Now()
 		cur.Status.LastActiveTime = &now
+		cur.Status.ActivityRevision++
 		return r.Client.Status().Update(ctx, &cur)
 	})
 	if err != nil {
@@ -893,6 +894,7 @@ func (r *AgentTaskReconciler) touchSession(ctx context.Context, sess *agentv1alp
 		}
 		now := metav1.Now()
 		cur.Status.LastActiveTime = &now
+		cur.Status.ActivityRevision++
 		if !cur.IsEventMode() {
 			cur.Status.Phase = agentv1alpha1.SessionPhaseActive
 		}

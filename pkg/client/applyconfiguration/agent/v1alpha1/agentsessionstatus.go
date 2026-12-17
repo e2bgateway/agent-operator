@@ -35,8 +35,15 @@ type AgentSessionStatusApplyConfiguration struct {
 	// lastActiveTime is the last observed task activity in this session.
 	LastActiveTime *v1.Time `json:"lastActiveTime,omitempty"`
 	// lastPauseTime is when the session entered Paused; only activity after
-	// this instant counts as fresh for wake-on-task.
+	// this instant counts as fresh for wake-on-task (timestamp fallback when
+	// pauseActivityRevision is unset).
 	LastPauseTime *v1.Time `json:"lastPauseTime,omitempty"`
+	// activityRevision counts successful task activity touches; metav1.Time
+	// truncates to whole seconds, so the counter orders same-second activity.
+	ActivityRevision *int64 `json:"activityRevision,omitempty"`
+	// pauseActivityRevision is the activityRevision recorded on transition
+	// INTO Paused; only a higher revision counts as fresh. nil = pre-upgrade.
+	PauseActivityRevision *int64 `json:"pauseActivityRevision,omitempty"`
 	// initialMessageEnqueuedTime is when input.initialMessage was enqueued;
 	// non-nil means done (the marker survives event retention).
 	InitialMessageEnqueuedTime *v1.Time `json:"initialMessageEnqueuedTime,omitempty"`
@@ -107,6 +114,22 @@ func (b *AgentSessionStatusApplyConfiguration) WithLastActiveTime(value v1.Time)
 // If called multiple times, the LastPauseTime field is set to the value of the last call.
 func (b *AgentSessionStatusApplyConfiguration) WithLastPauseTime(value v1.Time) *AgentSessionStatusApplyConfiguration {
 	b.LastPauseTime = &value
+	return b
+}
+
+// WithActivityRevision sets the ActivityRevision field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ActivityRevision field is set to the value of the last call.
+func (b *AgentSessionStatusApplyConfiguration) WithActivityRevision(value int64) *AgentSessionStatusApplyConfiguration {
+	b.ActivityRevision = &value
+	return b
+}
+
+// WithPauseActivityRevision sets the PauseActivityRevision field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the PauseActivityRevision field is set to the value of the last call.
+func (b *AgentSessionStatusApplyConfiguration) WithPauseActivityRevision(value int64) *AgentSessionStatusApplyConfiguration {
+	b.PauseActivityRevision = &value
 	return b
 }
 

@@ -375,6 +375,77 @@ func TestEnsureSessionCheckpointSkipsNoOpWrite(t *testing.T) {
 	require.Equal(t, int64(9), cp.Sequence, "the latest-wins upsert still runs")
 }
 
+// Checkpoint crash window: the phase commit carries CheckpointPending; a
+// crash between the terminal/Paused commit and checkpoint creation leaves a
+// stale pointer + True condition that would skip checkpointPending forever
+// without the marker. The next pass creates the checkpoint and clears it.
+func TestSessionCheckpointCrashWindowMarker(t *testing.T) {
+	for _, tc := range []struct {
+		Name    string
+		Target  string
+		Desired string
+	}{
+		{"paused", agentv1alpha1.SessionPhasePaused, agentv1alpha1.DesiredStatePaused},
+		{"terminal", agentv1alpha1.SessionPhaseCompleted, agentv1alpha1.DesiredStateCompleted},
+	} {
+		t.Run(tc.Name, func(t *testing.T) {
+			s := hardeningSession("ckcrash-sess", agentv1alpha1.SessionPhaseRunning)
+			s.Spec.DesiredState = tc.Desired
+			s.Status.EventSequence = 3
+			s.Status.LastEventID = "ev3"
+			// Stale pre-transition anchor + True condition.
+			s.Status.LastCheckpointID = "ckpt_" + string(s.UID) + "_Paused"
+			meta.SetStatusCondition(&s.Status.Conditions, metav1.Condition{
+				Type: agentv1alpha1.ConditionCheckpointReady, Status: metav1.ConditionTrue,
+				Reason: "CheckpointReady", Message: "lifecycle checkpoint stored",
+			})
+			mem := events.NewMemoryStore()
+			require.NoError(t, mem.CreateCheckpoint(context.Background(), sessionStreamKey(s), events.Checkpoint{
+				CheckpointID: s.Status.LastCheckpointID, Sequence: 3, State: []byte(`{"phase":"Paused"}`),
+			}))
+			c := g4SessionClient(t, s, hardeningAgent("ckcrash-sess-agent"), hardeningReadyEnv("ckcrash-sess-env"))
+			// The phase status write commits, then the pass is interrupted
+			// before checkpoint creation.
+			var interrupt atomic.Bool
+			interrupt.Store(true)
+			ic := interceptor.NewClient(c, interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, inner client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					err := inner.Status().Update(ctx, obj, opts...)
+					if err == nil && subResourceName == "status" && interrupt.Load() {
+						if sess, ok := obj.(*agentv1alpha1.AgentSession); ok && sess.Status.Phase == tc.Target {
+							interrupt.Store(false)
+							return errors.New("connection reset after commit")
+						}
+					}
+					return err
+				},
+			})
+			r := &AgentSessionReconciler{Client: ic, Scheme: hardeningScheme(t), Events: mem}
+			require.Error(t, reconcileSession(t, r, s.Name), "the pass is interrupted after the commit")
+
+			live := g4GetSession(t, c, s.Name)
+			require.Equal(t, tc.Target, live.Status.Phase)
+			cond := meta.FindStatusCondition(live.Status.Conditions, agentv1alpha1.ConditionCheckpointReady)
+			require.NotNil(t, cond, "the phase commit must carry the checkpoint-pending marker")
+			require.Equal(t, metav1.ConditionFalse, cond.Status)
+			require.Equal(t, "CheckpointPending", cond.Reason)
+			cp, err := mem.GetCheckpoint(context.Background(), sessionStreamKey(live))
+			require.NoError(t, err)
+			require.Equal(t, "ckpt_"+string(s.UID)+"_Paused", cp.CheckpointID,
+				"the interrupted pass must not have created the checkpoint")
+
+			// Next pass: the retry creates the checkpoint and clears the marker.
+			require.NoError(t, reconcileSession(t, r, s.Name))
+			live = g4GetSession(t, c, s.Name)
+			require.Equal(t, "ckpt_"+string(s.UID)+"_"+tc.Target, live.Status.LastCheckpointID)
+			require.True(t, meta.IsStatusConditionTrue(live.Status.Conditions, agentv1alpha1.ConditionCheckpointReady))
+			cp, err = mem.GetCheckpoint(context.Background(), sessionStreamKey(live))
+			require.NoError(t, err)
+			require.Equal(t, "ckpt_"+string(s.UID)+"_"+tc.Target, cp.CheckpointID)
+		})
+	}
+}
+
 // Backfill: a set pointer without the condition (pre-upgrade state) still
 // writes once to record CheckpointReady=True.
 func TestEnsureSessionCheckpointBackfillsCondition(t *testing.T) {

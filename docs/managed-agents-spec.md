@@ -227,11 +227,15 @@ Binding rules (each pinned by envtest):
 - **Idle wake**: idle auto-pause resolves session spec > agent
   sessionDefaults > env lifecycle and applies on every Running path. An
   idle-paused session (Paused, desiredState still Running) wakes on task
-  dispatch (the task controller refreshes lastActiveTime); the transition
-  INTO Paused records status.lastPauseTime — only activity strictly after
-  it counts as fresh (pre-pause activity never wakes a held session; a nil
-  boundary on pre-upgrade Paused sessions counts any unexpired activity as
-  fresh until the next INTO-Paused records it); leaving Paused — wake or
+  dispatch (the task controller refreshes lastActiveTime and bumps
+  status.activityRevision); the transition INTO Paused records
+  status.pauseActivityRevision (= activityRevision) plus status.lastPauseTime
+  — only activity strictly after the boundary counts as fresh (pre-pause
+  activity never wakes a held session). The revision counter orders
+  same-second touches (metav1.Time truncates to whole seconds); a nil
+  revision boundary (pre-upgrade Paused) falls back to the timestamp
+  comparison, and a nil timestamp boundary counts any unexpired activity as
+  fresh until the next INTO-Paused records it; leaving Paused — wake or
   explicit resume — resets lastActiveTime so a stale timestamp cannot
   immediately re-pause. Resuming is persisted but emits no event; the
   following Running publish emits `session.resumed`.
@@ -239,8 +243,8 @@ Binding rules (each pinned by envtest):
   `autoStart=false` publishes Paused (emitting `session.paused`) instead of
   Running while lastActiveTime is nil — the first task activity wakes the
   session; `resumable=false` holds Paused until task activity in ALL
-  configurations (explicit-resume wake disabled; pre-pause lastActiveTime
-  stays before lastPauseTime, so it cannot count as fresh; post-pause
+  configurations (explicit-resume wake disabled; pre-pause activity stays
+  at or below pauseActivityRevision, so it cannot count as fresh; post-pause
   activity survives re-publishes and wakes) — wake-on-task still resumes;
   `interruptible=false` fails interrupt tasks terminally (TaskFailed
   "session is not interruptible", §7).
@@ -286,7 +290,9 @@ Binding rules (each pinned by envtest):
   anchoring event replay — `ckpt_<UID>_<phase>` (deterministic, latest-wins
   upsert), Sequence = current `eventSequence`, State =
   `{phase, lastEventId, sessionName}` — and sets `status.lastCheckpointID`.
-  A missing or failed checkpoint (`CheckpointReady=False`) retries on the 30s
+  The phase commit carries CheckpointReady=False reason CheckpointPending
+  (crash-window marker; success flips True). A missing, pending or failed
+  checkpoint (`CheckpointReady=False`) retries on the 30s
   cadence in the terminal short-circuit and on Paused steady-state
   re-publishes, independently of the callback retry. Best-effort: failure never demotes the phase;
   Events==nil/legacy skips it. Harness conversation-state checkpoints
