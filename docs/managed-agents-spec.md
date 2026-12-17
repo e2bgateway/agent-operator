@@ -360,10 +360,12 @@ Source: `pkg/events` (model `event.go`, contract `store.go`, adapters
   keys (api_key/token/secret/password/authorization, case-insensitive),
   Bearer tokens and `sk-` style keys → `[REDACTED]` before storage; payloads
   over 32 KiB (default) offloaded to an ObjectStore under
-  `<escaped session>/<escaped eventID>%2F<nonce>` (fresh hex(8-byte) nonce
-  per offload; `%2F` = escaped slash, a sibling file — a legacy flat file at
-  `<session>/<ID>` never blocks the write; retention cleanup never deletes
-  a reused EventID's live object; EventID "chk" reserved; caller-set IDs
+  `<escaped session>/<escaped eventID>%2f<nonce>` (fresh hex(8-byte) nonce
+  per offload; lowercase `%2f` separator — PathEscape emits uppercase-only
+  escapes, so flat and sibling keyspaces are provably disjoint; the object
+  is a sibling file, so a legacy flat file at `<session>/<ID>` never blocks
+  the write; retention cleanup never deletes a reused EventID's live
+  object; EventID "chk" reserved; caller-set IDs
   with empty/`.`/`..` path segments rejected; checkpoints:
   `<session>/chk/<id>`) and stored as `{"$ref","size"}` stubs;
   idempotency-hit and duplicate-rejection orphans cleaned; an ownership

@@ -40,10 +40,10 @@ func largePayload() json.RawMessage {
 	return json.RawMessage(`{"token":"supersecretvalue","data":"` + strings.Repeat("x", 100) + `"}`)
 }
 
-// assertOffloadRef checks the sibling key shape: sessionID/eventID%2F<16 hex>.
+// assertOffloadRef checks the sibling key shape: sessionID/eventID%2f<16 hex>.
 func assertOffloadRef(t *testing.T, ref testPayloadRef, session, id string) {
 	t.Helper()
-	prefix := url.PathEscape(session) + "/" + url.PathEscape(id) + "%2F"
+	prefix := url.PathEscape(session) + "/" + url.PathEscape(id) + "%2f"
 	require.True(t, strings.HasPrefix(ref.Ref, prefix), "offload key %q must start with %q", ref.Ref, prefix)
 	assert.Len(t, strings.TrimPrefix(ref.Ref, prefix), 16, "nonce must be hex(8 bytes)")
 }
@@ -88,7 +88,7 @@ func TestLimitingStoreOffload(t *testing.T) {
 			Payload:       largePayload(),
 			WantApplied:   true,
 			WantOffloaded: true,
-			WantMaxStub:   64 + 19, // base stub bound + "%2F"+hex(8-byte nonce)
+			WantMaxStub:   64 + 19, // base stub bound + "%2f"+hex(8-byte nonce)
 			WantContains:  []string{"[REDACTED]", strings.Repeat("x", 100)},
 			WantMissing:   []string{"supersecretvalue"},
 		},
@@ -1210,7 +1210,7 @@ func TestLimitingStoreClassifierRequiresNonceShape(t *testing.T) {
 	ctx := context.Background()
 
 	// 16-char suffix, but not hex: fails the nonce-shape guard.
-	lookalike := json.RawMessage(`{"$ref":"s1/evt_shape%2Fzzzzzzzzzzzzzzzz","size":1}`)
+	lookalike := json.RawMessage(`{"$ref":"s1/evt_shape%2fzzzzzzzzzzzzzzzz","size":1}`)
 	require.LessOrEqual(t, len(lookalike), 64, "lookalike must stay inline")
 	_, err := inner.Append(ctx, "s1", Event{
 		EventID: "evt_shape", Type: TypeUserMessage, Payload: lookalike,
@@ -1641,9 +1641,9 @@ func TestLimitingStoreLiveLegacyFlatFileDoesNotBlockOffload(t *testing.T) {
 }
 
 // TestLimitingStoreEscapedSlashIDCannotAlias: PathEscape escapes "%" too, so
-// a caller-set ID containing a literal "%2F" can never forge another event's
-// sibling-key prefix — the forged ID's own object stays distinct and its
-// retention never collects the victim's live object.
+// a caller-set ID containing a literal "%2f"/"%2F" can never forge another
+// event's sibling-key prefix — the forged IDs' own objects stay distinct and
+// their retention never collects the victim's live object.
 func TestLimitingStoreEscapedSlashIDCannotAlias(t *testing.T) {
 	objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
 	s := NewLimitingStore(NewMemoryStore(), objects, 64)
@@ -1656,31 +1656,35 @@ func TestLimitingStoreEscapedSlashIDCannotAlias(t *testing.T) {
 		Timestamp: time.Now().Add(time.Hour)})
 	require.NoError(t, err)
 	refA := storedOffloadRef(t, s, "s1", "evt_a")
-	nonceA := strings.TrimPrefix(refA.Ref, "s1/evt_a%2F")
+	nonceA := strings.TrimPrefix(refA.Ref, "s1/evt_a%2f")
 	require.Len(t, nonceA, 16)
 
-	// Forged ID: the victim's escaped prefix + separator + nonce, literally.
-	forgedID := "evt_a%2F" + nonceA
-	_, err = s.Append(ctx, "s1", Event{EventID: forgedID, Type: TypeToolCallResult, Payload: marker("forger"),
-		Timestamp: time.Now().Add(-time.Hour)})
-	require.NoError(t, err)
-	refB := storedOffloadRef(t, s, "s1", forgedID)
-	assertOffloadRef(t, refB, "s1", forgedID)
-	assert.NotEqual(t, refA.Ref, refB.Ref, "the forged ID must not alias the victim's key")
+	// Forged IDs: the victim's escaped prefix + separator + nonce, literally.
+	var forgedRefs []string
+	for _, sep := range []string{"%2f", "%2F"} {
+		forgedID := "evt_a" + sep + nonceA
+		_, err = s.Append(ctx, "s1", Event{EventID: forgedID, Type: TypeToolCallResult, Payload: marker("forger"),
+			Timestamp: time.Now().Add(-time.Hour)})
+		require.NoError(t, err)
+		refB := storedOffloadRef(t, s, "s1", forgedID)
+		assertOffloadRef(t, refB, "s1", forgedID)
+		assert.NotEqual(t, refA.Ref, refB.Ref, "the forged ID must not alias the victim's key")
+		rawB, err := objects.Get(ctx, refB.Ref)
+		require.NoError(t, err)
+		assert.Contains(t, string(rawB), `"marker":"forger"`)
+		forgedRefs = append(forgedRefs, refB.Ref)
+	}
 	rawA, err := objects.Get(ctx, refA.Ref)
 	require.NoError(t, err)
 	assert.Contains(t, string(rawA), `"marker":"victim"`)
-	rawB, err := objects.Get(ctx, refB.Ref)
-	require.NoError(t, err)
-	assert.Contains(t, string(rawB), `"marker":"forger"`)
 
-	// Retention dooms only the forger: the victim's live object survives.
+	// Retention dooms only the forgers: the victim's live object survives.
 	deleted, err := s.DeleteOlderThan(ctx, "s1", time.Now())
 	require.NoError(t, err)
-	assert.Equal(t, int64(1), deleted)
-	assert.Equal(t, []string{refB.Ref}, objects.deletes)
+	assert.Equal(t, int64(2), deleted)
+	assert.Equal(t, forgedRefs, objects.deletes)
 	_, err = objects.Get(ctx, refA.Ref)
-	require.NoError(t, err, "the victim's live object must survive the forger's retention")
+	require.NoError(t, err, "the victim's live object must survive the forgers' retention")
 }
 
 // TestLimitingStoreCheckpointOffloadSparesLegacyDotCheckpoint: a legacy
@@ -1711,6 +1715,70 @@ func TestLimitingStoreCheckpointOffloadSparesLegacyDotCheckpoint(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, cp)
 	assert.Equal(t, ".", cp.CheckpointID, "the legacy checkpoint must remain the stored one")
+}
+
+// TestLimitingStoreFlatAndSiblingKeysDisjoint: PathEscape emits only
+// uppercase escapes, so a flat key (pure PathEscape output) can never equal
+// a sibling key (lowercase "%2f" separator) — a doomed lookalike whose ID
+// contains "/" must not delete another event's live sibling object, while a
+// genuine legacy flat ID ending "/"+16-hex is still cleaned.
+func TestLimitingStoreFlatAndSiblingKeysDisjoint(t *testing.T) {
+	t.Run("doomed slash-ID lookalike spares the live sibling object", func(t *testing.T) {
+		objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
+		s := NewLimitingStore(NewMemoryStore(), objects, 64)
+		ctx := context.Background()
+
+		_, err := s.Append(ctx, "s1", Event{EventID: "evt_a", Type: TypeToolCallResult, Payload: largePayload(),
+			Timestamp: time.Now().Add(time.Hour)})
+		require.NoError(t, err)
+		refA := storedOffloadRef(t, s, "s1", "evt_a")
+		nonceA := refA.Ref[len(refA.Ref)-16:]
+
+		// The forger's escaped flat key is byte-identical to the victim's
+		// sibling key whenever the separator is uppercase "%2F".
+		lookalike := json.RawMessage(`{"$ref":"` + refA.Ref + `","size":1}`)
+		require.LessOrEqual(t, len(lookalike), 64, "lookalike must stay inline")
+		_, err = s.Append(ctx, "s1", Event{EventID: "evt_a/" + nonceA, Type: TypeUserMessage, Payload: lookalike,
+			Timestamp: time.Now().Add(-time.Hour)})
+		require.NoError(t, err)
+
+		deleted, err := s.DeleteOlderThan(ctx, "s1", time.Now())
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), deleted)
+		assert.Empty(t, objects.deletes, "a flat lookalike must never collect a live sibling key")
+		_, err = objects.Get(ctx, refA.Ref)
+		require.NoError(t, err, "the victim's live object must survive")
+	})
+
+	t.Run("genuine legacy flat slash-ID still cleaned", func(t *testing.T) {
+		objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
+		inner := NewMemoryStore()
+		s := NewLimitingStore(inner, objects, 64)
+		ctx := context.Background()
+
+		// Legacy flat key for an ID ending "/"+16-hex: uppercase "%2F" from
+		// PathEscape, never a sibling key under the lowercase separator.
+		flatID := "evt_legacy/0123456789abcdef"
+		flatKey := "s1/" + url.PathEscape(flatID)
+		require.NoError(t, objects.FilesystemObjectStore.Put(ctx, flatKey, []byte(strings.Repeat("x", 100))))
+		stub := json.RawMessage(`{"$ref":"` + flatKey + `","size":100}`)
+		require.LessOrEqual(t, len(stub), 64, "stub must stay inline")
+		_, err := inner.Append(ctx, "s1", Event{EventID: flatID, Type: TypeToolCallResult, Payload: stub,
+			Timestamp: time.Now().Add(-time.Hour)})
+		require.NoError(t, err)
+		// Live sibling event with the flat ID's prefix: its object must survive.
+		_, err = s.Append(ctx, "s1", Event{EventID: "evt_legacy", Type: TypeToolCallResult, Payload: largePayload(),
+			Timestamp: time.Now().Add(time.Hour)})
+		require.NoError(t, err)
+		liveRef := storedOffloadRef(t, s, "s1", "evt_legacy")
+
+		deleted, err := s.DeleteOlderThan(ctx, "s1", time.Now())
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), deleted)
+		assert.Equal(t, []string{flatKey}, objects.deletes, "the genuine legacy flat object is cleaned with its event")
+		_, err = objects.Get(ctx, liveRef.Ref)
+		require.NoError(t, err, "flat cleanup must never delete the live sibling object")
+	})
 }
 
 // TestLimitingStoreCheckpointVetoRequiresGenuineStub: the stored-checkpoint

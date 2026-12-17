@@ -834,13 +834,16 @@ nested objects/arrays walked; numeric literals preserved (UseNumber);
 re-marshal without HTML escaping; `redaction.applied=true` only when
 something changed. Payloads over the inline limit (default 32 KiB) are
 offloaded to an ObjectStore under
-`<PathEscape(sessionID)>/<PathEscape(eventID)>%2F<nonce>` (nonce = hex(8
+`<PathEscape(sessionID)>/<PathEscape(eventID)>%2f<nonce>` (nonce = hex(8
 random bytes), fresh per offload — retention cleanup of a freed caller-set
-EventID never deletes a reused ID's live object; `%2F` is the escaped slash,
-so the object is a sibling file in the session directory — no directory at
-`<session>/<ID>` is ever created and a legacy flat file there cannot block
-the write) and stored as a `{"$ref","size"}` stub; checkpoint State takes
-the same path under a distinct `<session>/chk/<checkpointID>` namespace
+EventID never deletes a reused ID's live object; the LOWERCASE `%2f`
+separator is intentional: PathEscape emits only uppercase escapes, so flat
+keys (pure PathEscape output) and sibling keys are provably disjoint
+keyspaces. The object is a sibling file in the session directory — no
+directory at `<session>/<ID>` is ever created and a legacy flat file there
+cannot block the write) and stored as a `{"$ref","size"}` stub; checkpoint
+State takes the same path under a distinct `<session>/chk/<checkpointID>`
+namespace
 (caller-set EventID "chk" is rejected, so no event key prefix reaches it).
 Caller-set IDs with empty, `.` or `..` path segments are rejected too:
 PathEscape leaves them intact and the filesystem would collapse the key
@@ -860,14 +863,14 @@ owns nothing and never vetoes. Checkpoints are latest-wins: superseded
 offloaded objects are left to store-level cleanup.
 `DeleteOlderThan` collects the `$ref` keys of doomed events via paged Read
 before delegating the delete (stubs validated against the offload invariant:
-the ref must fall under the event's own escaped key prefix plus the `%2F`
+the ref must fall under the event's own escaped key prefix plus the `%2f`
 separator and end in the 16-hex nonce, so an inline `$ref`-lookalike payload
-can never delete a live
-object; pre-upgrade EventID-"chk" rows are skipped — their refs reach the
-checkpoint namespace, so the rows delete but the objects persist until
-manual inventory — and legacy flat refs —
+can never delete a live object; pre-upgrade EventID-"chk" rows are skipped —
+their refs reach the checkpoint namespace, so the rows delete but the
+objects persist until manual inventory — and legacy flat refs —
 exact `<session>/<eventID>`, no nonce — are collected too, which is safe
-because new generations never write flat keys), then removes the objects
+because new generations never write flat keys and the lowercase separator
+keeps flat and sibling keyspaces disjoint), then removes the objects
 best-effort — artifacts are deleted WITH
 their events; a failed object Delete leaves an orphan,
 never a failed retention pass (same stance as orphan cleanup). Checkpoint
