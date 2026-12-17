@@ -41,8 +41,8 @@ type Tool struct {
 // Parameters carries optional request parameters. Temperature is a decimal
 // string per the v1alpha1 KAL convention (no floats in the API).
 type Parameters struct {
-	Temperature     string
-	MaxOutputTokens int32
+	Temperature     string `json:"temperature,omitempty"`
+	MaxOutputTokens int32  `json:"maxOutputTokens,omitempty"`
 }
 
 // Request is a single non-streaming messages call.

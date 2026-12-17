@@ -323,8 +323,9 @@ Source: `pkg/events` (model `event.go`, contract `store.go`, adapters
   harness set, plus session.expired) cover
   session/user/assistant/tool/sandbox/harness events. `assistant.message` is
   produced on runtimeRef task success when the runtime still resolves
-  (§3, best-effort post-success); assistant.thinking/tool/harness
-  production is Phase 3.
+  (§3, best-effort post-success) and by the platform harness
+  (`pkg/harness`), which also produces assistant.thinking.completed,
+  tool.call.started/result and harness.started (internal).
 - **Contract**: eight methods — Append, AppendIfAbsent, Read, Get,
   CreateCheckpoint, GetCheckpoint, Subscribe, DeleteOlderThan. Sequences
   monotonic per session from 1; a non-empty idempotencyKey makes Append
@@ -422,8 +423,9 @@ GET  /healthz
   `nextAfterSequence` cursor — last raw fetched sequence, omitted on an
   empty raw page — advances past fully-filtered pages); SSE skips
   non-matching frames (delivered ids may gap; the id line is authoritative).
-  Get by ID is intentionally unfiltered. No internal events are produced yet
-  (harness, PR2); this is a read filter, not access control (Phase 4).
+  Get by ID is intentionally unfiltered. The platform harness produces
+  internal events (thinking/tool/harness), hidden by the user-only default;
+  this is a read filter, not access control (Phase 4).
   The SDK's ReadEvents inherits the user-only default and drops the cursor:
   filtered backfill must use ReadPage (nextAfterSequence) or
   WithVisibility(all).
@@ -446,7 +448,7 @@ Source: `pkg/task/session_mode.go`, `controller.go`; CEL on AgentTaskSpec.
 | --- | --- | --- |
 | `legacy` (default) | runtime dispatch: gates → sandbox → submit → poll → callback/finalizer; POST /tasks without runtimeRef, protocol adapter with it (§3) | — |
 | `append-to-session` | append `user.message` (payload = opaque input, correlationId = task name) to the session stream; Succeeded once durably stored; output {eventId, sequence, sessionRef} | requires sessionRef |
-| `create-session` | provision `<task>-sess` (no ownerRef; task label + agentRef validated on reuse; >63-char names truncated + fnv hash; env from task > agent default; initialMessage from input.message), then append as above; the session controller also enqueues initialMessage at first Running (`initial:<UID>`) — both user.message events exist, consumers dedupe semantically (harness, Phase 3); output adds sessionName | must NOT set sessionRef |
+| `create-session` | provision `<task>-sess` (no ownerRef; task label + agentRef validated on reuse; >63-char names truncated + fnv hash; env from task > agent default; initialMessage from input.message), then append as above; the session controller also enqueues initialMessage at first Running (`initial:<UID>`) — both user.message events exist, the harness collapses consecutive identical user messages at replay; output adds sessionName | must NOT set sessionRef |
 | `interrupt: true` | append `session.interrupted` + set desiredState=Paused (conflict-retried); output {interrupted: true}; Running/Paused gate (Paused → no-op success); legacy session refused ("session is not event-mode"); session `execution.interruptible=false` → terminal TaskFailed ("session is not interruptible") regardless of retry budget, no event/pause; pause update guards: UID mismatch requeues, live non-interruptible refuses, terminal desiredState skips the pause | requires sessionRef and non-legacy mode |
 
 Session-mode activation requires a configured event store AND a non-legacy

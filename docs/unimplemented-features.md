@@ -16,22 +16,38 @@ boundary.
 
 - **platform-harness mode**: `ManagedAgent.spec.harness` (inline image,
   maxTurns, maxDurationSeconds, context compaction, recovery, streaming) is
-  fully reserved — the agent controller ignores it, `status.harness` /
-  `HarnessReady` are never populated, and `spec.image` remains required
-  (harness-only agents without a runtime image arrive with this phase).
-  `harness.ref` (a reusable AgentHarness CRD) is a later-phase placeholder.
-- **Anthropic model adapter**: `model.provider` (e.g. `anthropic`) and
-  `model.parameters` are recorded and rendered into snapshots but the runtime
-  config still carries only the model name; provider-specific request
-  handling belongs to the harness/model adapter.
-- **Harness event production + consumption**: `assistant.message` is
-  produced by the task controller on runtimeRef task success when the
-  runtime still resolves (Phase 2.5, best-effort post-success);
-  assistant.thinking.* / tool.call.* / harness.*
-  constants exist in `pkg/events` but nothing produces them. The harness
-  consuming user.message events and driving the session is Phase 3 —
-  append-to-session still only stores the event, it never reaches the
-  runtime.
+  still reserved — the agent controller ignores it, `status.harness` /
+  `HarnessReady` are never populated, and `spec.image` remains required.
+  The harness runtime itself now exists (`pkg/harness`, see architecture
+  §11 Platform harness); wiring `spec.harness` into the rendered config and
+  a harness Deployment is PR2b. `harness.ref` (a reusable AgentHarness CRD)
+  is a later-phase placeholder.
+- **Anthropic model adapter — delivered**: `pkg/modeladapter` implements the
+  Anthropic-compatible messages client (system prompt, parameters, tool_use
+  aggregation) and `pkg/mockllm` is its test gateway; the harness config
+  carries `model.provider`/`parameters` (provider is recorded, only the
+  Anthropic wire format is implemented — other providers are future).
+- **Harness event production + consumption — partial**: the `pkg/harness`
+  loop consumes `user.message` events and produces `assistant.message`
+  (user visibility), `assistant.thinking.completed`, `tool.call.started`/
+  `tool.call.result` and `harness.started` (internal, producer
+  `agent-harness`), drives tool endpoints and completes the session on
+  maxTurns/maxDuration via `desiredState=Completed`. The task controller
+  still produces `assistant.message` on runtimeRef task success (Phase 2.5,
+  best-effort post-success). Restart semantics: harness assistant.message/
+  tool.call.result events carry correlationId = the triggering user.message
+  eventId; catch-up and backfill drive only user.messages with no correlated
+  harness reply and seed the turn counter from existing harness idempotency
+  keys — no duplicate model calls or tool re-POSTs after a restart, and
+  mid-turn arrivals are never misattributed. A tool.call.result marks its
+  message answered even if the turn crashed before the final model call;
+  checkpoint-driven recovery proper remains a follow-up. Cross-turn tool
+  context is text-only (replay carries user/assistant messages, correlated
+  replies kept in thread order); full tool_use/tool_result block fidelity
+  needs an adapter Message extension (follow-up). Still not produced:
+  `assistant.thinking.started` (streaming), tool approval events,
+  `harness.checkpointed`/`harness.recovered`; mid-turn pause/interrupt
+  handling and context compaction are follow-ups.
 - **Checkpoint-driven wake/recovery**: the session controller now produces
   lifecycle checkpoints (event-stream anchors) on transitions into
   Paused/Cancelled/Completed/Expired and sets `status.lastCheckpointID`
@@ -238,9 +254,10 @@ Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
   unknown values → 400). Filtering lives in the API handlers — list pages may
   be shorter than limit (the additive `nextAfterSequence` cursor advances
   past fully-filtered pages), SSE delivered ids may gap — and Get by ID stays
-  intentionally unfiltered (direct reference). No producer emits internal
-  events yet (harness, PR2), so the default changes no observable behavior
-  today. Authentication/authorization remains Phase 4.
+  intentionally unfiltered (direct reference). The platform harness now
+  emits internal events (thinking/tool/harness), which the user-only
+  default hides from external readers. Authentication/authorization
+  remains Phase 4.
 - **The DELETE events route is a destructive surface under the NP-only
   boundary**: `DELETE /v1/sessions/{session}/events?before=` deletes stored
   events with no authentication until Phase 4 capability tokens; the ingress
@@ -266,7 +283,9 @@ completed-history summary below. Still open:
   `spec.callback` posts terminal lifecycle events (terminal-only delivery,
   events filter, bearer secretRef, CallbackFailed 30s retry); Event API
   reads/streams filter by visibility (default user-only, Get-by-ID
-  unfiltered — see limitations above).
+  unfiltered — see limitations above); platform-harness runtime loop
+  (`pkg/harness` + `pkg/modeladapter` + `pkg/mockllm`): event-driven turns,
+  tool calls, limits/pause/completion (architecture §11 Platform harness).
 - **Phase 0/1 minors (10/10)**: CI bundle drift gate; example
   newline; CheckSessionQuota merged into CheckSessionAdmission (+1 concurrent
   slot semantics pinned); NP-delete ownerRef verification; ConditionReady

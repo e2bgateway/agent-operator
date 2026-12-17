@@ -109,10 +109,15 @@ pkg/
   runtime/         runtime-contract HTTP client + protocol adapter registry
                    (legacy-http/a2a/agentscope/custom), async JobRegistry,
                    runtimeRef/target resolution
+  harness/         platform-harness agent loop (event-driven turns, tool
+                   calls, limits/pause/completion) + runtime config loader
+  modeladapter/    Anthropic-compatible messages client (parameters,
+                   tool_use) for the harness
   mockruntime/     in-process reference runtime for tests
   mocka2a/         in-process A2A v0.3 JSON-RPC mock for tests
   mockagentscope/  in-process agentscope Agent API SSE mock for tests
   mockcustom/      in-process custom-contract mock for tests
+  mockllm/         in-process mock Anthropic messages gateway for tests
   sdk/             SEPARATE MODULE: Go client SDK — sessions/tasks via
                    pkg/client, events via the Event API (HTTP/SSE)
   toolserver/      tool handlers (bash/read/write/edit/glob/grep/web-fetch/
@@ -763,8 +768,9 @@ idempotencyKey/payload/visibility/redaction) and `Checkpoint`
 covers session lifecycle, user/assistant messages, tool calls (incl.
 approval events), sandbox and harness events. `assistant.message` is
 produced by the task controller on runtimeRef task success when the runtime
-still resolves (§4); constants for not-yet-produced types
-(assistant.thinking/tool/harness) exist for forward compatibility.
+still resolves (§4) and by the platform harness (§11 Platform harness);
+the harness also produces assistant.thinking.completed, tool.call.* and
+harness.started. Approval events are not produced yet.
 
 The eight-method `EventStore` contract (`store.go`):
 
@@ -931,9 +937,9 @@ clients advance past fully-filtered pages); the SSE handler skips
 non-matching backlog/live frames while advancing its cursor, so delivered
 id values may gap — the id line stays authoritative. Get by ID is
 intentionally unfiltered (direct reference).
-No producer emits `internal` events yet (harness, PR2), so the default
-changes no observable behavior today; this is a read filter, not access
-control — authentication remains Phase 4.
+The platform harness produces `internal` events (thinking/tool/harness),
+so the user-only default now hides real traffic from external readers;
+this is a read filter, not access control — authentication remains Phase 4.
 
 Retention boundaries (`DeleteOlderThan`, consumed by the session
 controller's per-pass sweep — see Session lifecycle events): deletion
@@ -1113,7 +1119,8 @@ enumeration).
   (whole input verbatim otherwise). The session controller also enqueues
   `input.initialMessage` as `user.message` (key `initial:<UID>`) at first
   Running, so both the `task:<UID>` and `initial:<UID>` messages exist;
-  consumers dedupe semantically (harness, Phase 3).
+  the harness collapses consecutive identical user messages when it
+  replays the conversation.
 - `interrupt` appends `session.interrupted` (key `interrupt:<UID>`) and sets
   desiredState=Paused (conflict-retried). Gate: Running or Paused
   (interrupting an already-paused session is a no-op success); a legacy
@@ -1128,9 +1135,79 @@ These tasks never dispatch to a runtime: they succeed once the event is
 durably stored, with `{eventId, sequence, sessionRef}` as output
 (+`sessionName` for create-session, `{"interrupted":true}` for interrupt).
 Quota admission and the Running/idle-wake session gate still apply; a session
-without an assigned `status.sessionID` requeues SessionNotRunning. Harness
-consumption of events (assistant/tool event production, checkpoints) arrives
-with Phase 3; a harness completes a session via `desiredState=Completed`.
+without an assigned `status.sessionID` requeues SessionNotRunning. The
+platform harness (below) consumes these events and completes a session via
+`desiredState=Completed` when its limits are hit.
+
+### Platform harness (`pkg/harness`, Phase 3)
+
+The harness is the platform-managed agent loop: one `Loop.Run` per session
+(`Namespace` + `SessionName`), talking to the event store (`events.EventStore`,
+in practice `HTTPStore`), the Kubernetes API (in-cluster client) and an
+Anthropic-compatible model endpoint (`modeladapter.Client`; `pkg/mockllm`
+is the test gateway).
+
+- **Config** (`LoadConfig`, YAML at `AGENT_CONFIG_PATH`): the pkg/agent
+  runtime config shape (systemPrompt, tools with name/endpoint/inputSchema)
+  plus `model` (name/endpoint/provider/parameters — a bare model name string
+  is also accepted) and `harness.maxTurns`/`maxDurationSeconds` (0 =
+  unlimited). `AGENT_MODEL_ENDPOINT`/`NAME`/`API_KEY` override the file;
+  the API key is env-only.
+- **Startup**: resolve the session (wait for `status.sessionID`), append
+  `harness.started` once (internal, key `harness-started:<UID>`), then catch
+  up the stream from sequence 0 — `status.eventSequence` may already point
+  past the initial `user.message` — and Subscribe from the last processed
+  sequence. Skipped Subscribe deliveries are backfilled via Read after each
+  turn and on resume.
+- **Restart semantics**: every harness `assistant.message`/`tool.call.result`
+  carries `correlationId` = the triggering user.message's eventId; catch-up
+  and backfill drive only user.messages with no correlated harness reply, so
+  a restart never re-drives completed turns or re-POSTs side-effecting
+  tools, and a message arriving mid-turn is never misattributed to another
+  turn's reply. The turn counter is seeded from existing harness idempotency
+  keys, so new turns never collide with pre-restart keys. A `tool.call.result`
+  marks its message answered even if the turn crashed before the final model
+  call (checkpoint-driven recovery is a follow-up). Replay keeps correlated
+  replies attached to their triggering message even when a newer user
+  message arrived mid-turn.
+- **Turns**: each `user.message` replays the conversation (user/assistant
+  messages, all visibilities; `{"message":...}` or `{"prompt":...}` payloads;
+  consecutive identical user messages collapse) and calls the model. Each
+  model call is one turn: it touches session activity
+  (`lastActiveTime` + `activityRevision++`, conflict-retried, UID-guarded),
+  appends `assistant.thinking.completed` (internal, key
+  `harness-thinking:<UID>:<turn>`) when thinking is non-empty and
+  `assistant.message` (user visibility, key `harness-assistant:<UID>:<turn>`,
+  payload `{message, model}`, correlationId = the triggering user.message's
+  eventId) when text is non-empty. Appends retry with backoff; the
+  idempotency keys dedupe.
+- **Tool loop**: `tool_use` blocks POST the configured tool endpoint
+  (flattened input + `sessionId`, the runtime tool-call convention), append
+  `tool.call.started`/`tool.call.result` (internal, keys
+  `harness-tool-{started,result}:<UID>:<turn>:<toolUseId>`, correlationId =
+  the triggering user.message's eventId) and feed the result back as the
+  next user message; the model's own reply text stays in context ahead of
+  the feedback. Unknown tools and HTTP failures feed an
+  error result back instead of aborting. The loop runs until the model
+  replies without tools or a limit is hit. Within a turn the tool context
+  is in-memory; across turns replay carries user/assistant text only —
+  full `tool_use`/`tool_result` block fidelity is a follow-up (adapter
+  Message extension).
+- **Limits and completion**: `maxTurns` and `maxDurationSeconds` (active
+  processing time only — paused time never counts) set
+  `spec.desiredState=Completed` via Update (implicit resourceVersion lock,
+  conflict-retried, UID-guarded; the owner's Cancelled/Completed intent
+  wins) and exit; ctx cancel completes best-effort. A plain assistant reply
+  leaves the session Running awaiting the next `user.message` — the harness
+  never completes on idle.
+- **Pause/cancel**: `desiredState=Paused` stops consumption between turns
+  (poll until Running/Cancelled; mid-turn pause is not yet handled);
+  `desiredState=Cancelled`/`Completed` or a terminal phase exits. A
+  deleted+recreated session (UID mismatch) exits.
+
+Conversation-state checkpoints (`checkpointEveryTurns`), streaming,
+context compaction and recovery remain unimplemented; `spec.harness`
+wiring (rendering this config + the harness Deployment) is PR2b.
 
 ## 12. Compatibility guarantees
 
