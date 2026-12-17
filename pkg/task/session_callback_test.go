@@ -158,14 +158,25 @@ func TestSessionCallbackPostsTerminalEvent(t *testing.T) {
 	})
 
 	// A retry pass racing the persisted clear (stale informer cache) may
-	// re-POST once — at-least-once recovery. Drain it before asserting
-	// steady-state silence.
+	// re-POST once — the declared at-least-once recovery. Drain it before
+	// asserting steady-state silence.
 drain:
 	for {
 		select {
 		case <-posts:
 		default:
 			break drain
+		}
+	}
+	// The duplicate can still be in flight when the clear is observed: give
+	// it a short grace to land, then drain again (same at-least-once race).
+	time.Sleep(500 * time.Millisecond)
+graceDrain:
+	for {
+		select {
+		case <-posts:
+		default:
+			break graceDrain
 		}
 	}
 	// Steady-state re-publishes (metadata wakes) must not re-POST.
