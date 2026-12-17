@@ -184,7 +184,18 @@ func TestSessionCallbackPostsTerminalEvent(t *testing.T) {
 	// the controller observes the clear, wait for the status to settle, then
 	// drain until a quiet window (no POST across two consecutive polls)
 	// before asserting steady-state silence — no fixed-delay-only guard.
+	// Observe the wake landing: a terminal no-op reconcile may write nothing,
+	// so the ResourceVersion wait is best-effort with a bounded fallback —
+	// the quiet-window drain below is the authoritative synchronization (no
+	// in-flight duplicate survives it).
+	rvBefore := getSession(t, "scb1-sess").ResourceVersion
 	wakeObject(t, &agentv1alpha1.AgentSession{Name: "scb1-sess", Namespace: "default"})
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		if getSession(t, "scb1-sess").ResourceVersion != rvBefore {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 	eventually(t, 30*time.Second, func() bool {
 		live := getSession(t, "scb1-sess")
 		return live.Status.Phase == agentv1alpha1.SessionPhaseCompleted &&

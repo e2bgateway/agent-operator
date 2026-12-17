@@ -208,6 +208,44 @@ func TestSweepRetentionSkipsUncommittedInitialEnqueue(t *testing.T) {
 	require.NotNil(t, live.Status.InitialMessageEnqueuedTime, "the marker must commit on recovery")
 }
 
+// Terminal sessions always sweep: a cancel-before-Running session never
+// commits the initial-enqueue marker (the terminal branch never enqueues),
+// so the crash-window guard must not disable retention forever.
+func TestSweepRetentionTerminalIgnoresUncommittedMarker(t *testing.T) {
+	for _, phase := range []string{
+		agentv1alpha1.SessionPhaseCancelled,
+		agentv1alpha1.SessionPhaseCompleted,
+		agentv1alpha1.SessionPhaseExpired,
+		agentv1alpha1.SessionPhaseRunning, // nonterminal: the guard still applies.
+	} {
+		t.Run(phase, func(t *testing.T) {
+			store := events.NewMemoryStore()
+			r := &AgentSessionReconciler{Events: store}
+			s := hardeningSession("swterm", phase)
+			s.Spec.Input = &agentv1alpha1.SessionInput{InitialMessage: "hello"}
+			one := int64(1)
+			s.Spec.Retention = &agentv1alpha1.SessionRetention{EventRetentionSeconds: &one}
+			key := sessionStreamKey(s)
+			_, err := store.Append(context.Background(), key, events.Event{Type: events.TypeUserMessage, Timestamp: time.Now().Add(-2 * time.Hour)})
+			require.NoError(t, err)
+			_, err = store.Append(context.Background(), key, events.Event{Type: events.TypeUserMessage})
+			require.NoError(t, err)
+
+			after, err := r.sweepRetention(context.Background(), s)
+			require.NoError(t, err)
+			evs, err := store.Read(context.Background(), key, 0, 100)
+			require.NoError(t, err)
+			if phase == agentv1alpha1.SessionPhaseRunning {
+				require.Zero(t, after, "nonterminal sessions keep the crash-window guard")
+				require.Len(t, evs, 2, "the uncommitted-marker guard must skip the sweep")
+				return
+			}
+			require.Positive(t, after, "terminal sessions must sweep despite the uncommitted marker")
+			require.Len(t, evs, 1, "the aged event must be swept; the fresh one stays")
+		})
+	}
+}
+
 // Unit: sweepRetention skip conditions, the cadence clamp, and cutoff
 // selectivity (strictly-older deleted, fresh kept).
 func TestSweepRetentionSkipsAndClamps(t *testing.T) {

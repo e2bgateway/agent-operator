@@ -1089,7 +1089,11 @@ collect offload refs (O(total)) — the cadence clamp bounds requeue-driven
 passes, while watch-driven passes sweep at watch frequency. Failure logs
 and retries at 30s, never demoting the phase or rewriting the status
 pointers. Events==nil, no window, unassigned sessionID and legacy sessions
-skip it; `artifactRetentionSeconds` stays reserved (no artifact enumeration).
+skip it; a non-terminal session whose initial-enqueue marker is uncommitted
+skips too (crash window: the sweep must not delete the just-enqueued event
+before the marker persists), while terminal sessions always sweep — they
+never enqueue again. `artifactRetentionSeconds` stays reserved (no artifact
+enumeration).
 
 ### Task session modes
 
