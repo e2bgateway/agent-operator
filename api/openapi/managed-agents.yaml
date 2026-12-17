@@ -56,7 +56,11 @@ paths:
         are redacted (sensitive keys / bearer / sk- style secrets) and
         payloads larger than the inline limit (default 32 KiB) are offloaded
         to object storage and stored as {"$ref","size"} stubs. Request bodies
-        are capped at 8 MiB (413 above).
+        are capped at 8 MiB (413 above). The 201 body is read back via Get
+        after Append: if retention frees a caller-set eventId between the
+        two calls and the ID is reused, the response can describe the
+        replacement's sequence — clients needing exact-identity
+        acknowledgments must treat append as at-least-once.
       requestBody:
         required: true
         content:
@@ -334,7 +338,10 @@ components:
           description: arbitrary JSON; redacted and possibly offloaded server-side (see Event.payload).
         idempotencyKey:
           type: string
-          description: non-empty keys make the append idempotent (AppendIfAbsent semantics).
+          description: >-
+            non-empty keys make the append idempotent (AppendIfAbsent
+            semantics). Dedup evidence is retention-bounded: a keyed append
+            retried after its row expired submits fresh work.
         producer:
           type: string
         correlationId:

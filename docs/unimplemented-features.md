@@ -201,8 +201,14 @@ Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
 - **Idempotency-key dedup evidence is subject to retention**: dedup relies on
   the stored event's key — a keyed append retried after its event aged out of
   the retention window appends fresh (lifecycle, task, interrupt keys).
-  initialMessage is exempt: its `status.initialMessageEnqueuedTime` marker
-  survives retention.
+  initialMessage is exempt once its `status.initialMessageEnqueuedTime`
+  marker commits (the marker survives retention): an interrupted pass
+  before the commit can re-deliver if retention removed the row — a
+  declared window.
+- **Legacy chk-prefix objects are a manual-inventory residual**: pre-upgrade
+  EventID-"chk" event rows are excluded from offload-ref cleanup (their refs
+  reach the checkpoint namespace) — retention deletes the rows but the
+  objects persist until manually inventoried.
 - **Session callback is at-least-once**: `spec.callback` POSTs once per true
   terminal transition (Cancelled/Completed/Expired) after the status write;
   the terminal commit carries CallbackFailed=True reason CallbackPending, so

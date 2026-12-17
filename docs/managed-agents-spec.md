@@ -285,8 +285,9 @@ Binding rules (each pinned by envtest):
   Failure sets
   CallbackFailed=True (best-effort, never changes the phase); the terminal
   short-circuit re-POSTs on a 30s cadence while failing and clears the
-  condition on success. At-least-once: receivers dedupe by
-  sessionId+eventType.
+  condition on success — independently of the append retry (the callback
+  needs only the committed terminal status, not the event store).
+  At-least-once: receivers dedupe by sessionId+eventType.
 - **Lifecycle checkpoints** (`session_checkpoint.go`): a transition INTO
   Paused or a true terminal (Cancelled/Completed/Expired) stores a checkpoint
   anchoring event replay — `ckpt_<UID>_<phase>` (deterministic, latest-wins
@@ -295,8 +296,9 @@ Binding rules (each pinned by envtest):
   The phase commit carries CheckpointReady=False reason CheckpointPending
   (crash-window marker; success flips True). A missing, pending or failed
   checkpoint (`CheckpointReady=False`) retries on the 30s
-  cadence in the terminal short-circuit and on Paused steady-state
-  re-publishes, independently of the callback retry. Best-effort: failure never demotes the phase;
+  cadence in the terminal short-circuit (gated on the terminal append
+  landing, which anchors the stream) and on Paused steady-state
+  re-publishes. Best-effort: failure never demotes the phase;
   Events==nil/legacy skips it. Harness conversation-state checkpoints
   (`checkpointEveryTurns`) remain PR2.
 - **Watches**: ManagedAgent/AgentEnvironment changes map to referencing
@@ -340,7 +342,11 @@ Source: `pkg/events` (model `event.go`, contract `store.go`, adapters
   idempotency with a once-retried retention-race lookup miss, unique event_id
   index, 40001 retry ≤3; OpenPostgres idempotently backfills missing
   sequence high-water marks from MAX(sequence) so upgraded streams survive
-  tail retention without sequence reuse; LISTEN/NOTIFY wake +
+  tail retention without sequence reuse — the backfill covers head-only
+  upgrades; rollout: before enabling retention, stop pre-upgrade writers
+  and verify the floor covers their final writes (a merge-base writer
+  ignores the floor and can reuse acknowledged sequences after pruning;
+  restarting the head cannot repair that); LISTEN/NOTIFY wake +
   500ms fallback poll + drain-until-short-page; 1ms batch delivery grace then
   skip-on-full; pool 10/5/5m; server-side statement_timeout 30s unless
   caller-set; TIMESTAMPTZ microsecond precision). Factory: `NewStore(backend,
@@ -356,8 +362,13 @@ Source: `pkg/events` (model `event.go`, contract `store.go`, adapters
   over 32 KiB (default) offloaded to an ObjectStore under
   `<escaped session>/<escaped eventID>/<nonce>` (fresh hex(8-byte) nonce per
   offload — retention cleanup never deletes a reused EventID's live object;
-  EventID "chk" reserved; checkpoints: `<session>/chk/<id>`)
+  EventID "chk" reserved; caller-set IDs with empty/`.`/`..` path segments
+  rejected; checkpoints: `<session>/chk/<id>`)
   and stored as `{"$ref","size"}` stubs; idempotency-hit orphans cleaned;
+  an ownership pre-check (inner.Get) gates every offload — a live row under
+  the ID skips it, and a checkpoint offload is refused while a pre-upgrade
+  EventID-"chk" row owns the flat `<session>/chk` object, so filesystem
+  legacy-file removal only ever hits orphans;
   filesystem adapter writes atomically (temp+rename) and validates keys
   against traversal. Checkpoint State takes the same path.
 - **Stream keys**: `<k8s-namespace>/<sessionID>` where sessionID is
@@ -407,6 +418,9 @@ GET  /healthz
   non-matching frames (delivered ids may gap; the id line is authoritative).
   Get by ID is intentionally unfiltered. No internal events are produced yet
   (harness, PR2); this is a read filter, not access control (Phase 4).
+  The SDK's ReadEvents inherits the user-only default and drops the cursor:
+  filtered backfill must use ReadPage (nextAfterSequence) or
+  WithVisibility(all).
 - Stateless: no Kubernetes API access, no session-existence checks — unknown
   sessions create streams on demand.
 - No authentication until Phase 4; the ingress NetworkPolicy is the boundary.

@@ -63,7 +63,8 @@ type appendEventRequest struct {
 }
 
 // AppendEvent appends ev to the session's event stream. A non-empty
-// IdempotencyKey makes the append idempotent server-side.
+// IdempotencyKey dedupes only within retention (an expired key appends fresh).
+// At-least-once: a freed-and-reused eventId can return a replacement's sequence.
 func (c *Client) AppendEvent(ctx context.Context, ns, session string, ev Event) (AppendResult, error) {
 	body := appendEventRequest{
 		EventID:        ev.EventID,
@@ -91,9 +92,9 @@ func (c *Client) AppendEvent(ctx context.Context, ns, session string, ev Event) 
 	return AppendResult{EventID: out.EventID, Sequence: out.Sequence}, nil
 }
 
-// ReadEvents lists events after afterSequence (limit <= 0 uses the server
-// default of 100, capped at 1000). Negative parameters are clamped to 0.
-// Visibility defaults to the server's user-only filter; see WithVisibility.
+// ReadEvents lists events after afterSequence (limit <= 0 → default 100, cap
+// 1000, negatives clamped). It inherits the user-only default and drops the
+// cursor: filtered backfill needs ReadPage (nextAfterSequence) or WithVisibility(all).
 func (c *Client) ReadEvents(ctx context.Context, ns, session string, afterSequence int64, limit int, opts ...ReadOption) ([]Event, error) {
 	page, err := c.ReadPage(ctx, ns, session, afterSequence, limit, opts...)
 	return page.Events, err

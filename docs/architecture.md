@@ -804,6 +804,12 @@ against the same semantics.
   cause sequence reuse, and idempotency hits never skip a number.
   `OpenPostgres` idempotently backfills missing marks from `MAX(sequence)`
   so upgraded streams survive tail retention without sequence reuse.
+  Rollout/cutover: before enabling retention on an upgraded stream, stop
+  pre-upgrade writers and verify the high-water floor covers their final
+  writes — a merge-base writer assigns from `MAX(sequence)` alone, ignores
+  the floor and can reuse acknowledged sequences after pruning; restarting
+  the head cannot repair reused sequences. The backfill covers head-only
+  upgrades.
   Idempotent
   appends use ON CONFLICT DO NOTHING + existing-ID lookup — a lookup miss
   caused by a concurrent retention delete retries the insert+lookup once
@@ -833,18 +839,25 @@ bytes), fresh per offload — retention cleanup of a freed caller-set EventID
 never deletes a reused ID's live object) and stored as a
 `{"$ref","size"}` stub; checkpoint State takes the same path under a distinct
 `<session>/chk/<checkpointID>` namespace (caller-set EventID "chk" is
-rejected, so no event key prefix reaches it). Idempotency hits clean up
-freshly offloaded orphans by comparing the stored payload's `$ref` against
-this pass's key (covers the same-caller-set-ID race where both racers
-offload and the inner returns the same ID to both); caller-set IDs are
-pre-checked so a rejected duplicate never overwrites the stored object.
-Checkpoints are latest-wins:
+rejected, so no event key prefix reaches it). Caller-set IDs with empty,
+`.` or `..` path segments are rejected too: PathEscape leaves them intact
+and the filesystem would collapse the key onto another object. Idempotency
+hits clean up freshly offloaded orphans by comparing the stored payload's
+`$ref` against this pass's key (covers the same-caller-set-ID race where
+both racers offload and the inner returns the same ID to both). An
+ownership pre-check (`inner.Get`) gates every offload: a live row under the
+ID skips the offload, so a rejected duplicate never overwrites the stored
+object and Put's legacy-file removal only ever hits orphans; a checkpoint
+offload is refused while a pre-upgrade EventID-"chk" row is live (it owns
+the flat `<session>/chk` object). Checkpoints are latest-wins:
 superseded offloaded objects are left to store-level cleanup.
 `DeleteOlderThan` collects the `$ref` keys of doomed events via paged Read
 before delegating the delete (stubs validated against the offload invariant:
 the ref must fall under the event's own offload key prefix and end in the
 16-hex nonce, so an inline `$ref`-lookalike payload can never delete a live
-object; pre-upgrade EventID-"chk" rows are skipped, and legacy flat refs —
+object; pre-upgrade EventID-"chk" rows are skipped — their refs reach the
+checkpoint namespace, so the rows delete but the objects persist until
+manual inventory — and legacy flat refs —
 exact `<session>/<eventID>`, no nonce — are collected too, which is safe
 because new generations never write flat keys), then removes the objects
 best-effort — artifacts are deleted WITH
@@ -856,7 +869,9 @@ a reserved independent window).
 The only ObjectStore adapter today is filesystem (`objectstore.go`: atomic
 temp-file+rename Put, path-traversal validation, defense-in-depth containment
 check; Put removes a legacy flat FILE blocking a nonce key's directory —
-pre-upgrade `<session>/<eventID>` objects belong to deleted generations) —
+LimitingStore's ownership pre-check is the authoritative migration decision,
+so the removed file is always an orphan; direct ObjectStore callers must
+apply the same ownership check) —
 with the rendered single-replica Deployment and its emptyDir this is
 single-node storage; S3-compatible object storage is a follow-up. HTTP
 request bodies are capped at 8 MiB (413).
@@ -921,7 +936,12 @@ with their events (best-effort, LimitingStore);
 `retention.artifactRetentionSeconds` remains a reserved independent window —
 no artifact enumeration exists yet. Idempotency-key dedup evidence is subject
 to retention: a keyed append retried after its event aged out appends fresh
-(all keyed appends, not only initialMessage).
+(all keyed appends, not only initialMessage). The ref scan and the row
+delete are not atomic: an eligible offloaded append committing between them
+leaves an orphan object (same best-effort stance). The offload pre-check is
+not atomic with the insert either: retention freeing a caller-set ID
+between them can admit an oversized payload inline (the 8 MiB HTTP body cap
+still applies) — a declared boundary.
 
 No authentication until Phase 4 (capability tokens); the rendered
 `agent-event-api-ingress` NetworkPolicy is the boundary until then — the
@@ -1003,7 +1023,9 @@ first-pass no-sandbox session the enqueue runs before the first publish, so
 the initial `user.message` can be stored ahead of `session.created`; the
 store contract imposes no cross-type ordering. The enqueue is once per
 session: `status.initialMessageEnqueuedTime` survives retention, so a later
-pause/resume never re-enqueues. With `execution.autoStart=false`
+pause/resume never re-enqueues. The guarantee holds after the marker
+commits: an interrupted pass before the commit can re-deliver if retention
+removed the row — a declared window. With `execution.autoStart=false`
 the post-sandbox publish is Paused (emitting `session.paused`) until first
 task activity; the pause is a real pause, not a suppressed start.
 
@@ -1020,8 +1042,9 @@ cleared persistently on success). `secretRef` requires https; downgrade
 redirects are refused. Failure sets
 `CallbackFailed=True` on the session (best-effort, never changes the phase);
 the terminal short-circuit re-POSTs on a 30s cadence while the condition is
-True and clears it on success. Delivery is at-least-once — receivers dedupe
-by sessionId+eventType.
+True and clears it on success — independently of the append retry, since
+the callback needs only the committed terminal status, not the event store.
+Delivery is at-least-once — receivers dedupe by sessionId+eventType.
 
 Lifecycle checkpoints (`session_checkpoint.go`) anchor event replay: on a
 transition INTO Paused or a true terminal (Cancelled/Completed/Expired) the
@@ -1033,12 +1056,16 @@ idempotent) and sets `status.lastCheckpointID`. The phase commit carries
 before checkpoint creation cannot leave a stale pointer + True condition that
 skips the retry); success flips True. A missing, pending or failed checkpoint
 (`CheckpointReady=False`) retries on the 30s cadence — in the terminal
-short-circuit and on Paused steady-state re-publishes — independently of the
-callback retry (both requeues merge); a refresh with an unchanged pointer and
+short-circuit (gated on the terminal append landing, which anchors the
+stream) and on Paused steady-state re-publishes; requeues merge so no retry
+starves the others. A refresh with an unchanged pointer and
 True condition skips the status write. A terminal append retried after store
 recovery (`retryTerminalAppend`) refreshes the anchor unconditionally, so a
 checkpoint written at the pre-terminal sequence is replaced with the terminal
-sequence/state.
+sequence/state. The slot is shared: client POST /checkpoint writes compete
+latest-wins with the controller's lifecycle anchors, so `CheckpointReady` /
+`lastCheckpointID` describe the controller's last write, not exclusive
+ownership.
 Failure is best-effort and never demotes the phase; Events==nil/legacy skips
 it. Harness conversation-state checkpoints (`checkpointEveryTurns`) remain PR2.
 
