@@ -49,6 +49,10 @@ type payloadRef struct {
 // "<escaped sessionID>/chk/<escaped checkpointID>") so a caller-set EventID
 // like "chk_X" can never alias checkpoint "X"; the bare EventID "chk" is
 // reserved (rejected) so no event prefix reaches the chk namespace.
+// Caller-set IDs with empty/"."/".." path segments are rejected too:
+// PathEscape leaves them intact and the filesystem would collapse the key.
+// Legacy flat-file migration is gated here: an offload whose parent path is
+// owned by a live row is skipped or refused, so Put only removes orphan files.
 // GetCheckpoint returns the stored form as-is. DeleteOlderThan removes
 // offloaded objects with their deleted events; the remaining methods
 // delegate unchanged.
@@ -210,6 +214,11 @@ func (s *LimitingStore) Get(ctx context.Context, sessionID, eventID string) (Eve
 // the previous checkpoint's offloaded object (it may still be referenced by
 // in-flight readers); superseded objects are left to store-level cleanup.
 func (s *LimitingStore) CreateCheckpoint(ctx context.Context, sessionID string, checkpoint Checkpoint) error {
+	if checkpoint.CheckpointID != "" {
+		if err := checkIDSegments("checkpoint", checkpoint.CheckpointID); err != nil {
+			return err
+		}
+	}
 	if len(checkpoint.State) > 0 {
 		if redacted, applied := RedactPayload(checkpoint.State); applied {
 			checkpoint.State = redacted
@@ -227,6 +236,15 @@ func (s *LimitingStore) CreateCheckpoint(ctx context.Context, sessionID string, 
 		// a caller-set CheckpointID cannot alias another object path. The "chk"
 		// segment namespaces checkpoints away from events (EventID "chk" reserved).
 		key := url.PathEscape(sessionID) + "/chk/" + url.PathEscape(checkpoint.CheckpointID)
+		// Ownership gate: a pre-upgrade EventID-"chk" row owns the flat object
+		// at "<session>/chk" — this key's parent directory. Refuse the offload
+		// while the row is live; Put may only remove an orphan file.
+		switch _, err := s.inner.Get(ctx, sessionID, "chk"); {
+		case err == nil:
+			return fmt.Errorf("offload checkpoint for session %q: legacy event \"chk\" is still live and owns the flat checkpoint-namespace object", sessionID)
+		case !errors.Is(err, ErrEventNotFound):
+			return fmt.Errorf("check legacy chk object ownership for session %q: %w", sessionID, err)
+		}
 		size := len(checkpoint.State)
 		if err := s.objects.Put(ctx, key, checkpoint.State); err != nil {
 			return fmt.Errorf("offload checkpoint state for session %q: %w", sessionID, err)
@@ -260,6 +278,11 @@ func (s *LimitingStore) process(ctx context.Context, sessionID string, event Eve
 	if event.EventID == "chk" {
 		return Event{}, "", fmt.Errorf("event ID %q is reserved for checkpoint offload keys", event.EventID)
 	}
+	if event.EventID != "" {
+		if err := checkIDSegments("event", event.EventID); err != nil {
+			return Event{}, "", err
+		}
+	}
 	if len(event.Payload) > 0 {
 		if redacted, applied := RedactPayload(event.Payload); applied {
 			event.Payload = redacted
@@ -276,19 +299,6 @@ func (s *LimitingStore) process(ctx context.Context, sessionID string, event Eve
 			return Event{}, "", fmt.Errorf("generate event id for offload: %w", err)
 		}
 		event.EventID = id
-	} else {
-		// Caller-set ID: pre-check existence so a rejected duplicate append
-		// never overwrites the original event's offloaded object. When the
-		// event exists, skip the offload and delegate: inner.Append rejects
-		// with ErrDuplicateEventID; AppendIfAbsent hits (or rejects on the
-		// duplicate ID), leaving the stored payload untouched either way.
-		_, err := s.inner.Get(ctx, sessionID, event.EventID)
-		switch {
-		case err == nil:
-			return event, "", nil
-		case !errors.Is(err, ErrEventNotFound):
-			return Event{}, "", fmt.Errorf("pre-check event %q for offload: %w", event.EventID, err)
-		}
 	}
 	// Escape each segment (no aliasing); the per-offload nonce keeps a reused
 	// caller-set EventID's fresh object disjoint from a doomed generation's key.
@@ -297,6 +307,18 @@ func (s *LimitingStore) process(ctx context.Context, sessionID string, event Eve
 		return Event{}, "", fmt.Errorf("generate offload nonce for session %q: %w", sessionID, err)
 	}
 	key := url.PathEscape(sessionID) + "/" + url.PathEscape(event.EventID) + "/" + hex.EncodeToString(nonceBuf[:])
+	// Ownership gate — the authoritative legacy-file migration decision: a
+	// live row under this ID owns any flat object at "<session>/<ID>", which
+	// Put would remove to create the nonce key's directory. Skip the offload
+	// and delegate: inner.Append rejects with ErrDuplicateEventID;
+	// AppendIfAbsent hits (or rejects on the duplicate ID), leaving the stored
+	// payload untouched either way.
+	switch _, err := s.inner.Get(ctx, sessionID, event.EventID); {
+	case err == nil:
+		return event, "", nil
+	case !errors.Is(err, ErrEventNotFound):
+		return Event{}, "", fmt.Errorf("pre-check event %q for offload: %w", event.EventID, err)
+	}
 	size := len(event.Payload)
 	if err := s.objects.Put(ctx, key, event.Payload); err != nil {
 		return Event{}, "", fmt.Errorf("offload payload for session %q: %w", sessionID, err)
@@ -307,4 +329,16 @@ func (s *LimitingStore) process(ctx context.Context, sessionID string, event Eve
 	}
 	event.Payload = ref
 	return event, key, nil
+}
+
+// checkIDSegments rejects caller-set IDs whose unescaped form has empty, "."
+// or ".." path segments: url.PathEscape leaves them intact and filesystem
+// path cleaning would collapse them onto another object's key.
+func checkIDSegments(kind, id string) error {
+	for seg := range strings.SplitSeq(id, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("%s ID %q must not contain empty, '.' or '..' path segments", kind, id)
+		}
+	}
+	return nil
 }

@@ -58,9 +58,12 @@ func NewFilesystemObjectStore(rootDir string) *FilesystemObjectStore {
 // Put implements ObjectStore. The write is atomic: data goes to a temp file
 // in the destination directory and is renamed into place, so concurrent
 // readers see either the old or the new complete object, never a torn one.
-// Legacy migration: a pre-upgrade flat object (a FILE at the parent path,
-// e.g. "<session>/<eventID>" blocking "<session>/<eventID>/<nonce>") belongs
-// to a deleted generation and is removed before the directory is created.
+// Legacy migration: a FILE at the parent path (e.g. "<session>/<eventID>"
+// blocking "<session>/<eventID>/<nonce>") is removed before the directory is
+// created. The caller owns that decision: LimitingStore checks row ownership
+// first and only lets Put run when no live row owns the flat key, so the
+// removed file is always an orphan. Direct ObjectStore callers must apply
+// the same ownership check.
 func (s *FilesystemObjectStore) Put(ctx context.Context, key string, data []byte) error {
 	path, err := s.path(key)
 	if err != nil {

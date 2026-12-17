@@ -1312,3 +1312,154 @@ func TestLimitingStoreLegacyFlatKeyReuse(t *testing.T) {
 		})
 	}
 }
+
+// TestLimitingStoreAmbiguousEventIDRejected: url.PathEscape leaves "." and
+// ".." intact, so caller-set IDs with empty/"."/".." segments would collapse
+// onto another object's key on the filesystem. Both append entry points must
+// reject them before any store write; ordinary IDs stay accepted.
+func TestLimitingStoreAmbiguousEventIDRejected(t *testing.T) {
+	for _, entry := range []string{"Append", "AppendIfAbsent"} {
+		t.Run(entry, func(t *testing.T) {
+			s := NewLimitingStore(NewMemoryStore(), NewFilesystemObjectStore(t.TempDir()), 64)
+			ctx := context.Background()
+			appendKey := appendersFor(s)[entry]
+			for _, id := range []string{".", "..", "a//b", "/lead", "trail/", "a/./b", "a/../b"} {
+				for _, payload := range []json.RawMessage{json.RawMessage(`{"text":"small"}`), largePayload()} {
+					_, err := appendKey(ctx, "s1", "k", Event{EventID: id, Type: TypeUserMessage, Payload: payload})
+					require.Error(t, err, "EventID %q must be rejected", id)
+					assert.Contains(t, err.Error(), "segment")
+				}
+			}
+			got, err := s.Read(ctx, "s1", 0, 0)
+			require.NoError(t, err)
+			assert.Empty(t, got, "nothing may be stored under an ambiguous ID")
+			// Ordinary IDs (embedded '/', dot-prefixed) stay accepted.
+			for _, id := range []string{"a/b", ".hidden"} {
+				gotID, err := appendKey(ctx, "s1", "ok-"+id, Event{EventID: id, Type: TypeUserMessage, Payload: largePayload()})
+				require.NoError(t, err)
+				assert.Equal(t, id, gotID)
+			}
+		})
+	}
+}
+
+// TestLimitingStoreAmbiguousCheckpointIDRejected: caller-set CheckpointIDs
+// with empty/"."/".." path segments are rejected at CreateCheckpoint, before
+// any offload or store write; ordinary IDs stay accepted.
+func TestLimitingStoreAmbiguousCheckpointIDRejected(t *testing.T) {
+	s := NewLimitingStore(NewMemoryStore(), NewFilesystemObjectStore(t.TempDir()), 64)
+	ctx := context.Background()
+	for _, id := range []string{".", "..", "a//b", "/lead", "trail/", "a/./b", "a/../b"} {
+		for _, state := range []json.RawMessage{json.RawMessage(`{"text":"small"}`), largePayload()} {
+			err := s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: id, Sequence: 1, State: state})
+			require.Error(t, err, "CheckpointID %q must be rejected", id)
+			assert.Contains(t, err.Error(), "segment")
+		}
+	}
+	cp, err := s.GetCheckpoint(ctx, "s1")
+	require.NoError(t, err)
+	assert.Nil(t, cp, "nothing may be stored under an ambiguous checkpoint ID")
+	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "a/b", Sequence: 1, State: largePayload()}))
+}
+
+// TestLimitingStoreCheckpointOffloadSparesLiveChkEvent: a pre-upgrade
+// EventID-"chk" row owns the flat object at "<session>/chk" — the checkpoint
+// key's parent directory. The offload must fail while the row is live and
+// the event payload must survive.
+func TestLimitingStoreCheckpointOffloadSparesLiveChkEvent(t *testing.T) {
+	objects := NewFilesystemObjectStore(t.TempDir())
+	inner := NewMemoryStore()
+	s := NewLimitingStore(inner, objects, 64)
+	ctx := context.Background()
+
+	flatKey := "s1/chk"
+	payload := []byte(strings.Repeat("x", 100))
+	require.NoError(t, objects.Put(ctx, flatKey, payload))
+	stub := json.RawMessage(`{"$ref":"` + flatKey + `","size":100}`)
+	require.LessOrEqual(t, len(stub), 64, "stub must stay inline")
+	_, err := inner.Append(ctx, "s1", Event{EventID: "chk", Type: TypeUserMessage, Payload: stub})
+	require.NoError(t, err)
+
+	err = s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "cp1", Sequence: 1, State: largePayload()})
+	require.Error(t, err, "offload must fail while a live row owns the flat chk object")
+	assert.Contains(t, err.Error(), "chk")
+	raw, err := objects.Get(ctx, flatKey)
+	require.NoError(t, err, "the live event's payload must survive")
+	assert.Equal(t, payload, raw)
+	cp, err := s.GetCheckpoint(ctx, "s1")
+	require.NoError(t, err)
+	assert.Nil(t, cp, "no checkpoint may be stored when the offload fails")
+}
+
+// TestLimitingStoreCheckpointMigratesOrphanChkFile: once retention deletes
+// the legacy "chk" row, its flat file is an orphan (retention skips "chk"
+// refs): the checkpoint offload proceeds and the filesystem migration
+// removes the blocking file.
+func TestLimitingStoreCheckpointMigratesOrphanChkFile(t *testing.T) {
+	objects := NewFilesystemObjectStore(t.TempDir())
+	inner := NewMemoryStore()
+	s := NewLimitingStore(inner, objects, 64)
+	ctx := context.Background()
+
+	flatKey := "s1/chk"
+	require.NoError(t, objects.Put(ctx, flatKey, []byte("legacy-flat")))
+	stub := json.RawMessage(`{"$ref":"` + flatKey + `","size":11}`)
+	require.LessOrEqual(t, len(stub), 64, "stub must stay inline")
+	_, err := inner.Append(ctx, "s1", Event{
+		EventID: "chk", Type: TypeUserMessage, Payload: stub,
+		Timestamp: time.Now().Add(-time.Hour),
+	})
+	require.NoError(t, err)
+	deleted, err := s.DeleteOlderThan(ctx, "s1", time.Now())
+	require.NoError(t, err)
+	require.Equal(t, int64(1), deleted)
+	_, err = objects.Get(ctx, flatKey)
+	require.NoError(t, err, "retention skips chk refs: the orphan file still blocks the path")
+
+	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "cp1", Sequence: 1, State: largePayload()}))
+	cp, err := s.GetCheckpoint(ctx, "s1")
+	require.NoError(t, err)
+	require.NotNil(t, cp)
+	var ref testPayloadRef
+	require.NoError(t, json.Unmarshal(cp.State, &ref))
+	assert.Equal(t, "s1/chk/cp1", ref.Ref)
+	raw, err := objects.Get(ctx, ref.Ref)
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), strings.Repeat("x", 100))
+	_, err = objects.Get(ctx, flatKey)
+	require.Error(t, err, "the orphan flat file must be migrated away (the path is now a directory)")
+}
+
+// TestLimitingStoreOffloadSparesLiveLegacyFlatEvent: a reused caller-set ID
+// whose legacy row is still live must not offload — the existence pre-check
+// is the ownership gate, so the flat payload survives and the inner store
+// decides the duplicate semantics.
+func TestLimitingStoreOffloadSparesLiveLegacyFlatEvent(t *testing.T) {
+	for _, entry := range []string{"Append", "AppendIfAbsent"} {
+		t.Run(entry, func(t *testing.T) {
+			objects := NewFilesystemObjectStore(t.TempDir())
+			inner := NewMemoryStore()
+			s := NewLimitingStore(inner, objects, 64)
+			ctx := context.Background()
+
+			flatKey := "s1/evt_live"
+			payload := []byte(strings.Repeat("y", 100))
+			require.NoError(t, objects.Put(ctx, flatKey, payload))
+			stub := json.RawMessage(`{"$ref":"` + flatKey + `","size":100}`)
+			require.LessOrEqual(t, len(stub), 64, "stub must stay inline")
+			_, err := inner.Append(ctx, "s1", Event{EventID: "evt_live", Type: TypeToolCallResult, Payload: stub})
+			require.NoError(t, err)
+
+			ev := Event{EventID: "evt_live", Type: TypeToolCallResult, Payload: largePayload()}
+			if entry == "Append" {
+				_, err = s.Append(ctx, "s1", ev)
+			} else {
+				_, err = s.AppendIfAbsent(ctx, "s1", "fresh-key", ev)
+			}
+			require.ErrorIs(t, err, ErrDuplicateEventID)
+			raw, err := objects.Get(ctx, flatKey)
+			require.NoError(t, err, "the live legacy payload must survive")
+			assert.Equal(t, payload, raw)
+		})
+	}
+}
