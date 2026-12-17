@@ -57,11 +57,12 @@ func newCallbackTLSServer(t *testing.T, code *atomic.Int32, posts chan callbackP
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		status := int(code.Load())
 		select {
-		case posts <- callbackPost{method: r.Method, path: r.URL.Path, auth: r.Header.Get("Authorization"), body: body}:
+		case posts <- callbackPost{method: r.Method, path: r.URL.Path, auth: r.Header.Get("Authorization"), code: status, body: body}:
 		default:
 		}
-		w.WriteHeader(int(code.Load()))
+		w.WriteHeader(status)
 	}))
 	t.Cleanup(srv.Close)
 	return srv

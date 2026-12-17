@@ -360,17 +360,23 @@ Source: `pkg/events` (model `event.go`, contract `store.go`, adapters
   keys (api_key/token/secret/password/authorization, case-insensitive),
   Bearer tokens and `sk-` style keys → `[REDACTED]` before storage; payloads
   over 32 KiB (default) offloaded to an ObjectStore under
-  `<escaped session>/<escaped eventID>/<nonce>` (fresh hex(8-byte) nonce per
-  offload — retention cleanup never deletes a reused EventID's live object;
-  EventID "chk" reserved; caller-set IDs with empty/`.`/`..` path segments
-  rejected; checkpoints: `<session>/chk/<id>`)
-  and stored as `{"$ref","size"}` stubs; idempotency-hit orphans cleaned;
-  an ownership pre-check (inner.Get) gates every offload — a live row under
-  the ID skips it, and a checkpoint offload is refused while a pre-upgrade
-  EventID-"chk" row owns the flat `<session>/chk` object, so filesystem
-  legacy-file removal only ever hits orphans;
-  filesystem adapter writes atomically (temp+rename) and validates keys
-  against traversal. Checkpoint State takes the same path.
+  `<escaped session>/<escaped eventID>%2f<nonce>` (fresh hex(8-byte) nonce
+  per offload; lowercase `%2f` separator — PathEscape emits uppercase-only
+  escapes, so flat and sibling keyspaces are provably disjoint; the object
+  is a sibling file, so a legacy flat file at `<session>/<ID>` never blocks
+  the write; retention cleanup never deletes a reused EventID's live
+  object; EventID "chk" reserved; caller-set IDs
+  with empty/`.`/`..` path segments rejected; checkpoints:
+  `<session>/chk/<id>`) and stored as `{"$ref","size"}` stubs;
+  idempotency-hit and duplicate-rejection orphans cleaned; an ownership
+  pre-check (inner.Get) gates the legacy flat-file migration (orphan flat
+  files removed as hygiene; a live row's file stays), and a checkpoint
+  offload is refused while a pre-upgrade EventID-"chk" row or a genuine
+  legacy checkpoint stub (flat-key ref, size over the limit, backing object
+  present) owns the flat `<session>/chk` object — inline lookalikes never
+  veto; filesystem adapter writes atomically (temp+rename), never removes
+  parent files, and validates keys against traversal. Checkpoint State
+  takes the same path.
 - **Stream keys**: `<k8s-namespace>/<sessionID>` where sessionID is
   `sess_<UID>` (assigned on first publish). Controllers compose the
   namespace (`sessionStreamKey`); HTTPStore splits on the first `/` into

@@ -66,9 +66,16 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 		// lands in this short-circuit; without the retry it would be dead
 		// code and the terminal event lost forever).
 		res, err := r.retryTerminalAppend(ctx, s)
+		if err != nil {
+			// The retry may have mutated the in-memory object (pointers
+			// advanced, EventStoreReady=True) before its status write failed:
+			// running the callback retry now could persist that mutation,
+			// skipping append recovery and the checkpoint refresh.
+			return ctrl.Result{RequeueAfter: mergeRequeue(res.RequeueAfter, sweepAfter)}, err
+		}
 		// The callback needs only the committed terminal status, not the
 		// event store: retry it on the 30s cadence while CallbackFailed=True
-		// even when the append is still failing.
+		// even when the append is still failing (nil error, RequeueAfter>0).
 		cbRes, cbErr := r.retrySessionCallback(ctx, s)
 		if cbErr != nil {
 			return ctrl.Result{RequeueAfter: mergeRequeue(mergeRequeue(res.RequeueAfter, cbRes.RequeueAfter), sweepAfter)}, cbErr
@@ -559,10 +566,23 @@ func (r *AgentSessionReconciler) retryTerminalAppend(ctx context.Context, s *age
 
 // sweepRetention deletes events older than spec.retention.eventRetentionSeconds
 // and returns the next sweep requeue, clamp(retention/4, 10s, 5min); 0 means no
-// sweep configured. Failure returns a 30s retry — callers log, never demote.
+// sweep configured (or a nonterminal initial enqueue still uncommitted).
+// Failure returns a 30s retry — callers log, never demote.
 func (r *AgentSessionReconciler) sweepRetention(ctx context.Context, s *agentv1alpha1.AgentSession) (time.Duration, error) {
 	if r.Events == nil || s.Spec.Retention == nil || s.Spec.Retention.EventRetentionSeconds == nil || s.Status.SessionID == "" {
 		return 0, nil
+	}
+	// Crash-window guard (nonterminal only): the initial enqueue may be
+	// uncommitted (the marker commits in the publish right after enqueue).
+	// Sweeping now could delete the just-enqueued event before the marker
+	// persists; resume next pass. Terminal sessions never enqueue again, so
+	// an uncommitted marker must not disable their retention forever.
+	switch s.Status.Phase {
+	case agentv1alpha1.SessionPhaseCancelled, agentv1alpha1.SessionPhaseCompleted, agentv1alpha1.SessionPhaseExpired:
+	default:
+		if s.Spec.Input != nil && s.Spec.Input.InitialMessage != "" && s.Status.InitialMessageEnqueuedTime == nil {
+			return 0, nil
+		}
 	}
 	// Clamp BEFORE the Duration conversion: absurd values overflow negative
 	// and would delete everything; clamped they keep events ~forever.

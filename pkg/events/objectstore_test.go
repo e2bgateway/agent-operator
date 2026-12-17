@@ -158,19 +158,21 @@ func TestFilesystemObjectStoreConcurrentPutNoTornReads(t *testing.T) {
 	assert.Equal(t, "evt_blob", entries[0].Name())
 }
 
-// TestFilesystemObjectStorePutOverLegacyFlatFile: a legacy flat object (a
-// FILE at <session>/<eventID>) must not block a nonce-keyed Put that needs a
-// DIRECTORY at that path — the legacy file is removed as part of the write.
-func TestFilesystemObjectStorePutOverLegacyFlatFile(t *testing.T) {
+// TestFilesystemObjectStorePutNeverRemovesParentFile: a FILE at the parent
+// path blocks a nonce-keyed Put — Put must FAIL (MkdirAll) and leave the
+// blocking file intact. Legacy-file migration is LimitingStore's decision
+// (it knows row ownership); Put itself never removes parent files.
+func TestFilesystemObjectStorePutNeverRemovesParentFile(t *testing.T) {
 	root := t.TempDir()
 	s := NewFilesystemObjectStore(root)
 	ctx := context.Background()
 	require.NoError(t, s.Put(ctx, "s1/evt_legacy", []byte("legacy-flat")))
-	require.NoError(t, s.Put(ctx, "s1/evt_legacy/0123456789abcdef", []byte("fresh")))
-	raw, err := s.Get(ctx, "s1/evt_legacy/0123456789abcdef")
-	require.NoError(t, err)
-	assert.Equal(t, "fresh", string(raw))
+	err := s.Put(ctx, "s1/evt_legacy/0123456789abcdef", []byte("fresh"))
+	require.Error(t, err, "a blocking parent file must fail the Put, not be removed")
+	raw, err := s.Get(ctx, "s1/evt_legacy")
+	require.NoError(t, err, "the blocking file must survive the failed Put")
+	assert.Equal(t, "legacy-flat", string(raw))
 	fi, err := os.Stat(filepath.Join(root, "s1", "evt_legacy"))
 	require.NoError(t, err)
-	assert.True(t, fi.IsDir(), "the legacy flat file must be replaced by the nonce key's directory")
+	assert.False(t, fi.IsDir(), "the parent path must still be the original file")
 }

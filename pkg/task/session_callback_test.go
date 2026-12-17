@@ -17,8 +17,10 @@ package task
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -28,34 +30,54 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 	"github.com/e2bgateway/agent-operator/pkg/events"
 )
 
-// callbackPost captures one received callback request for test assertions.
+// callbackPost captures one received callback request for test assertions,
+// including the response code the handler actually used.
 type callbackPost struct {
 	method string
 	path   string
 	auth   string
+	code   int
 	body   map[string]any
 }
 
 // newCallbackServer starts an httptest server recording every request into
 // posts and replying with the current value of code (tests flip 500→200).
+// The code is loaded BEFORE the capture is published so a test waiting on a
+// capture knows exactly which status that POST received.
 func newCallbackServer(t *testing.T, code *atomic.Int32, posts chan callbackPost) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		status := int(code.Load())
 		select {
-		case posts <- callbackPost{method: r.Method, path: r.URL.Path, auth: r.Header.Get("Authorization"), body: body}:
+		case posts <- callbackPost{method: r.Method, path: r.URL.Path, auth: r.Header.Get("Authorization"), code: status, body: body}:
 		default:
 		}
-		w.WriteHeader(int(code.Load()))
+		w.WriteHeader(status)
 	}))
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+// drainCallbackPosts non-blockingly drains the capture channel.
+func drainCallbackPosts(posts chan callbackPost) []callbackPost {
+	var out []callbackPost
+	for {
+		select {
+		case p := <-posts:
+			out = append(out, p)
+		default:
+			return out
+		}
+	}
 }
 
 // newCallbackSessionFixture provisions a Ready env + agent + event-mode
@@ -158,25 +180,34 @@ func TestSessionCallbackPostsTerminalEvent(t *testing.T) {
 	})
 
 	// A retry pass racing the persisted clear (stale informer cache) may
-	// re-POST once — the declared at-least-once recovery. Drain it before
-	// asserting steady-state silence.
-drain:
-	for {
-		select {
-		case <-posts:
-		default:
-			break drain
+	// re-POST once — the declared at-least-once recovery. Wake the session so
+	// the controller observes the clear, wait for the status to settle, then
+	// drain until a quiet window (no POST across two consecutive polls)
+	// before asserting steady-state silence — no fixed-delay-only guard.
+	// Observe the wake landing: a terminal no-op reconcile may write nothing,
+	// so the ResourceVersion wait is best-effort with a bounded fallback —
+	// the quiet-window drain below is the authoritative synchronization (no
+	// in-flight duplicate survives it).
+	rvBefore := getSession(t, "scb1-sess").ResourceVersion
+	wakeObject(t, &agentv1alpha1.AgentSession{Name: "scb1-sess", Namespace: "default"})
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		if getSession(t, "scb1-sess").ResourceVersion != rvBefore {
+			break
 		}
+		time.Sleep(50 * time.Millisecond)
 	}
-	// The duplicate can still be in flight when the clear is observed: give
-	// it a short grace to land, then drain again (same at-least-once race).
-	time.Sleep(500 * time.Millisecond)
-graceDrain:
-	for {
+	eventually(t, 30*time.Second, func() bool {
+		live := getSession(t, "scb1-sess")
+		return live.Status.Phase == agentv1alpha1.SessionPhaseCompleted &&
+			live.Status.ObservedGeneration == live.Generation &&
+			callbackFailedCond(live) == nil
+	})
+	for quiet := 0; quiet < 2; {
 		select {
 		case <-posts:
-		default:
-			break graceDrain
+			quiet = 0 // an in-flight duplicate landed; restart the window
+		case <-time.After(300 * time.Millisecond):
+			quiet++
 		}
 	}
 	// Steady-state re-publishes (metadata wakes) must not re-POST.
@@ -218,13 +249,19 @@ func TestSessionCallbackRetryOnFailure(t *testing.T) {
 	// CallbackFailed=True is also the CallbackPending marker committed WITH
 	// the phase BEFORE the first POST: healing on the condition alone can
 	// flip the receiver to 200 before the first POST lands (it then succeeds
-	// and no retry is needed). Wait for the first POST to reach the receiver.
-	eventually(t, 30*time.Second, func() bool { return len(posts) >= 1 })
+	// and no retry is needed). Wait for a capture that actually received 500
+	// (the capture carries the code the handler used) before healing.
+	var received []callbackPost
+	eventually(t, 30*time.Second, func() bool {
+		received = append(received, drainCallbackPosts(posts)...)
+		return slices.ContainsFunc(received, func(p callbackPost) bool { return p.code == http.StatusInternalServerError })
+	})
 	code.Store(http.StatusOK)
 	eventually(t, 60*time.Second, func() bool {
 		return callbackFailedCond(getSession(t, "scb2-sess")) == nil
 	})
-	require.GreaterOrEqual(t, len(posts), 2, "the retry must re-POST after the receiver heals")
+	received = append(received, drainCallbackPosts(posts)...)
+	require.GreaterOrEqual(t, len(received), 2, "the retry must re-POST after the receiver heals")
 }
 
 // Unit: a persistently failing callback retry keeps the exact 30s cadence —
@@ -408,6 +445,75 @@ func TestSessionCallbackEventsFilter(t *testing.T) {
 	default:
 	}
 	require.Nil(t, callbackFailedCond(getSession(t, "scb3-sess")))
+}
+
+// Append-status failure isolation: retryTerminalAppend advances the in-memory
+// object (pointers, EventStoreReady=True) and then fails its status write; the
+// callback retry must NOT run on that error — its own status write could
+// persist the mutated status, skipping append recovery and the checkpoint
+// refresh. The next pass recovers the append, refreshes the checkpoint, and
+// only then delivers the callback.
+func TestTerminalAppendStatusWriteFailureSkipsCallback(t *testing.T) {
+	var code atomic.Int32
+	code.Store(http.StatusOK)
+	posts := make(chan callbackPost, 8)
+	srv := newCallbackServer(t, &code, posts)
+
+	s := hardeningSession("tascb-sess", agentv1alpha1.SessionPhaseCompleted)
+	s.Spec.Callback = &agentv1alpha1.SessionCallback{URL: srv.URL}
+	s.Status.EventSequence = 3
+	s.Status.LastEventID = "ev3"
+	s.Status.LastCheckpointID = "ckpt_" + string(s.UID) + "_Paused"
+	meta.SetStatusCondition(&s.Status.Conditions, metav1.Condition{
+		Type: agentv1alpha1.ConditionEventStoreReady, Status: metav1.ConditionFalse,
+		Reason: "EventAppendFailed", Message: "store down on the way in", LastTransitionTime: metav1.Now(),
+	})
+	meta.SetStatusCondition(&s.Status.Conditions, metav1.Condition{
+		Type: agentv1alpha1.ConditionCallbackFailed, Status: metav1.ConditionTrue,
+		Reason: "CallbackPending", Message: "terminal callback pending delivery", LastTransitionTime: metav1.Now(),
+	})
+	mem := events.NewMemoryStore()
+	for _, ty := range []string{events.TypeSessionCreated, events.TypeSandboxProvisioning, events.TypeSessionStarted} {
+		_, err := mem.Append(context.Background(), sessionStreamKey(s), events.Event{Type: ty, Producer: "agent-operator"})
+		require.NoError(t, err)
+	}
+	require.NoError(t, mem.CreateCheckpoint(context.Background(), sessionStreamKey(s), events.Checkpoint{
+		CheckpointID: s.Status.LastCheckpointID, Sequence: 3, State: []byte(`{"phase":"Paused"}`),
+	}))
+	c := g4SessionClient(t, s, hardeningAgent("tascb-sess-agent"), hardeningReadyEnv("tascb-sess-env"))
+	var failOnce atomic.Bool
+	failOnce.Store(true)
+	ic := interceptor.NewClient(c, interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, inner client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if _, ok := obj.(*agentv1alpha1.AgentSession); ok && subResourceName == "status" && failOnce.Load() {
+				failOnce.Store(false)
+				return errors.New("status write failed after the append landed")
+			}
+			return inner.Status().Update(ctx, obj, opts...)
+		},
+	})
+	r := &AgentSessionReconciler{Client: ic, Scheme: hardeningScheme(t), Events: mem}
+	require.Error(t, reconcileSession(t, r, s.Name), "the append-status write fails")
+	require.Empty(t, posts, "the callback retry must not run on the append-status error")
+	live := g4GetSession(t, c, s.Name)
+	require.Equal(t, metav1.ConditionFalse, eventStoreReadyCond(live).Status, "the mutated status must not be persisted")
+	require.Equal(t, int64(3), live.Status.EventSequence, "the persisted pointers must not advance")
+	cp, err := mem.GetCheckpoint(context.Background(), sessionStreamKey(live))
+	require.NoError(t, err)
+	require.Equal(t, int64(3), cp.Sequence, "the checkpoint refresh must still be pending")
+
+	// Next pass: the append retry dedupes, the pointers advance, the checkpoint
+	// anchor refreshes, and the callback retry delivers.
+	r.Client = c
+	require.NoError(t, reconcileSession(t, r, s.Name))
+	live = g4GetSession(t, c, s.Name)
+	require.Greater(t, live.Status.EventSequence, int64(3))
+	require.Equal(t, metav1.ConditionTrue, eventStoreReadyCond(live).Status)
+	cp, err = mem.GetCheckpoint(context.Background(), sessionStreamKey(live))
+	require.NoError(t, err)
+	require.Equal(t, "ckpt_"+string(s.UID)+"_Completed", cp.CheckpointID)
+	require.Equal(t, live.Status.EventSequence, cp.Sequence, "the retry must refresh the checkpoint anchor")
+	require.Nil(t, callbackFailedCond(live), "the callback retry delivers after the append recovery")
 }
 
 // Store-outage decoupling: a terminal session whose lifecycle append is still

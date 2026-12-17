@@ -324,7 +324,11 @@ components:
       properties:
         eventId:
           type: string
-          description: optional caller-set ID ("evt_" + hex when generated); reuse without idempotency hit is rejected with 409.
+          description: >-
+            optional caller-set ID ("evt_" + hex when generated); reuse
+            without idempotency hit is rejected with 409. "chk" is reserved
+            (checkpoint key namespace) and IDs with empty, "." or ".." path
+            segments are rejected; both return 400.
         type:
           type: string
           description: >-
@@ -433,7 +437,9 @@ components:
       properties:
         checkpointId:
           type: string
-          description: server-generated ("ckpt_" + hex) when omitted on POST.
+          description: >-
+            server-generated ("ckpt_" + hex) when omitted on POST. IDs with
+            empty, "." or ".." path segments are rejected with 400.
         sessionId:
           type: string
           description: server-set to the stream key; ignored on POST input.
