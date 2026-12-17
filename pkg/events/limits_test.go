@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -320,8 +321,8 @@ func TestLimitingStoreIdempotency(t *testing.T) {
 			First:         fixedIDBig,
 			Retry:         fixedIDBig,
 			WantID:        "evt_fixed",
-			WantPuts:      -1,
-			WantDeletes:   -1,
+			WantPuts:      2, // always-offload: the hit still writes a fresh nonce object.
+			WantDeletes:   1,
 			WantOffloaded: true,
 			WantMissing:   []string{"supersecretvalue"},
 		},
@@ -398,7 +399,7 @@ func TestLimitingStoreDuplicateEventID(t *testing.T) {
 		},
 	} {
 		t.Run(tc.Scenario, func(t *testing.T) {
-			objects := NewFilesystemObjectStore(t.TempDir())
+			objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
 			s := NewLimitingStore(NewMemoryStore(), objects, 64)
 			ctx := context.Background()
 
@@ -414,7 +415,9 @@ func TestLimitingStoreDuplicateEventID(t *testing.T) {
 			require.Equal(t, "evt_dup", id1)
 
 			// Different oversized payload, same caller-set EventID: must be
-			// rejected without touching the original offloaded object.
+			// rejected without touching the original offloaded object. The
+			// duplicate always offloads a fresh nonce object first; the
+			// rejection path must clean that fresh object up.
 			p2 := json.RawMessage(`{"token":"anothersecret","data":"` + strings.Repeat("z", 120) + `"}`)
 			dup := Event{EventID: "evt_dup", Type: TypeToolCallResult, Payload: p2}
 			if tc.Entry == "Append" {
@@ -423,6 +426,11 @@ func TestLimitingStoreDuplicateEventID(t *testing.T) {
 				_, err = s.AppendIfAbsent(ctx, "s1", "key-2", dup)
 			}
 			require.ErrorIs(t, err, ErrDuplicateEventID)
+			require.Len(t, objects.puts, 2, "the rejected duplicate must still offload a fresh object")
+			fresh := objects.puts[1]
+			assert.Equal(t, []string{fresh}, objects.deletes, "the rejection path must clean the fresh object")
+			_, err = objects.Get(ctx, fresh)
+			require.ErrorIs(t, err, os.ErrNotExist, "the fresh orphan must be gone")
 
 			ref := storedOffloadRef(t, s, "s1", "evt_dup")
 			assertOffloadRef(t, ref, "s1", "evt_dup")
@@ -474,18 +482,18 @@ func (f *failingObjectStore) Get(context.Context, string) ([]byte, error) {
 }
 func (f *failingObjectStore) Delete(context.Context, string) error { return f.err }
 
-// TestLimitingStoreErrorPropagation: infrastructure errors abort the append
-// before any side effect (pre-check Get error -> no Put; Put failure -> no
-// stored event).
+// TestLimitingStoreErrorPropagation: a Put failure aborts the append before
+// any store write; a Get failure in the best-effort orphan check never fails
+// the append and keeps the fresh object (orphan, not a broken reference).
 func TestLimitingStoreErrorPropagation(t *testing.T) {
 	for _, tc := range []struct {
 		Scenario  string
-		FailPoint string // "get" (inner pre-check) or "put" (object store).
+		FailPoint string // "get" (orphan-ref check) or "put" (object store).
 		MaxBytes  int
-		EventID   string // caller-set ID triggers the pre-check path.
+		EventID   string
 	}{
 		{
-			Scenario:  "pre-check Get error aborts before any Put",
+			Scenario:  "orphan-check Get error keeps the fresh object",
 			FailPoint: "get",
 			MaxBytes:  64,
 			EventID:   "evt_x",
@@ -509,12 +517,17 @@ func TestLimitingStoreErrorPropagation(t *testing.T) {
 				s = NewLimitingStore(inner, &failingObjectStore{err: boom}, tc.MaxBytes)
 			}
 
-			_, err := s.Append(ctx, "s1", Event{EventID: tc.EventID, Type: TypeToolCallResult, Payload: largePayload()})
-			require.ErrorIs(t, err, boom)
-
+			id, err := s.Append(ctx, "s1", Event{EventID: tc.EventID, Type: TypeToolCallResult, Payload: largePayload()})
 			if tc.FailPoint == "get" {
-				assert.Empty(t, objects.puts, "no Put may happen when the pre-check fails")
+				require.NoError(t, err, "the orphan check is best-effort")
+				require.Len(t, objects.puts, 1)
+				assert.Empty(t, objects.deletes, "a failed Get must not delete the fresh object")
+				_, err = objects.Get(ctx, objects.puts[0])
+				require.NoError(t, err)
+				_, err = inner.Get(ctx, "s1", id)
+				require.NoError(t, err)
 			} else {
+				require.ErrorIs(t, err, boom)
 				got, err := inner.Read(ctx, "s1", 0, 0)
 				require.NoError(t, err)
 				assert.Empty(t, got, "nothing may be stored when offload fails")
@@ -1179,32 +1192,15 @@ func TestLimitingStoreClassifierRequiresNonceShape(t *testing.T) {
 	assert.Empty(t, objects.deletes, "a non-nonce suffix is not an offload stub")
 }
 
-// racePrecheckStore misses the next Get (the offload existence pre-check),
-// simulating two concurrent appends that both pass the pre-check before
-// either stores; later Gets (the orphan-ref check) see the stored event.
-type racePrecheckStore struct {
-	*MemoryStore
-	missGet bool
-}
-
-func (r *racePrecheckStore) Get(ctx context.Context, sessionID, eventID string) (Event, error) {
-	if r.missGet {
-		r.missGet = false
-		return Event{}, ErrEventNotFound
-	}
-	return r.MemoryStore.Get(ctx, sessionID, eventID)
-}
-
-// TestLimitingStoreSameIDIdempotencyRaceCleansLoser: two concurrent appends
-// with the SAME caller-set EventID + idempotency key both offload; the inner
-// store returns the same stored ID to both, so the losing object must be
-// deleted by comparing the stored payload's ref, not the IDs.
+// TestLimitingStoreSameIDIdempotencyRaceCleansLoser: two appends with the
+// SAME caller-set EventID + idempotency key both offload (always-offload);
+// the inner store returns the same stored ID to both, so the losing object
+// must be deleted by comparing the stored payload's ref, not the IDs.
 func TestLimitingStoreSameIDIdempotencyRaceCleansLoser(t *testing.T) {
 	for _, entry := range []string{"Append", "AppendIfAbsent"} {
 		t.Run(entry, func(t *testing.T) {
-			inner := &racePrecheckStore{MemoryStore: NewMemoryStore()}
 			objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
-			s := NewLimitingStore(inner, objects, 64)
+			s := NewLimitingStore(NewMemoryStore(), objects, 64)
 			ctx := context.Background()
 			appendKey := appendersFor(s)[entry]
 
@@ -1213,9 +1209,8 @@ func TestLimitingStoreSameIDIdempotencyRaceCleansLoser(t *testing.T) {
 			require.NoError(t, err)
 			winner := storedOffloadRef(t, s, "s1", id1).Ref
 
-			// The racer's pre-check misses, so it offloads a second nonce
-			// object before the inner idempotency hit returns the same ID.
-			inner.missGet = true
+			// The racer always offloads a second nonce object before the
+			// inner idempotency hit returns the same ID.
 			id2, err := appendKey(ctx, "s1", "k", ev)
 			require.NoError(t, err)
 			require.Equal(t, id1, id2, "the inner hit returns the same caller-set ID")
@@ -1309,6 +1304,115 @@ func TestLimitingStoreLegacyFlatKeyReuse(t *testing.T) {
 			assert.Contains(t, string(raw), strings.Repeat("z", 120))
 			_, err = objects.Get(ctx, flatKey)
 			require.Error(t, err, "the legacy flat object must no longer be readable (the path is now a directory)")
+		})
+	}
+}
+
+// retentionRaceStore frees the old generation's caller-set ID right before
+// the inner insert: retention commits between the offload decision and the
+// insert, so the append must not rely on a stale existence read.
+type retentionRaceStore struct {
+	*MemoryStore
+	freed bool
+}
+
+func (r *retentionRaceStore) freeOld(ctx context.Context, sessionID string) {
+	if !r.freed {
+		r.freed = true
+		_, _ = r.DeleteOlderThan(ctx, sessionID, time.Now())
+	}
+}
+
+func (r *retentionRaceStore) Append(ctx context.Context, sessionID string, ev Event) (string, error) {
+	r.freeOld(ctx, sessionID)
+	return r.MemoryStore.Append(ctx, sessionID, ev)
+}
+
+func (r *retentionRaceStore) AppendIfAbsent(ctx context.Context, sessionID, key string, ev Event) (string, error) {
+	r.freeOld(ctx, sessionID)
+	return r.MemoryStore.AppendIfAbsent(ctx, sessionID, key, ev)
+}
+
+// TestLimitingStoreRetentionFreedIDStillOffloads: when retention frees the
+// caller-set ID between the existence read and the insert, the oversized
+// payload must still be offloaded — never stored inline above the limit.
+func TestLimitingStoreRetentionFreedIDStillOffloads(t *testing.T) {
+	for _, entry := range []string{"Append", "AppendIfAbsent"} {
+		t.Run(entry, func(t *testing.T) {
+			inner := &retentionRaceStore{MemoryStore: NewMemoryStore()}
+			objects := NewFilesystemObjectStore(t.TempDir())
+			s := NewLimitingStore(inner, objects, 64)
+			ctx := context.Background()
+
+			_, err := inner.MemoryStore.Append(ctx, "s1", Event{
+				EventID: "evt_race", Type: TypeToolCallResult, Payload: largePayload(),
+				Timestamp: time.Now().Add(-time.Hour),
+			})
+			require.NoError(t, err)
+
+			ev := Event{EventID: "evt_race", Type: TypeToolCallResult, Payload: largePayload()}
+			var id string
+			if entry == "Append" {
+				id, err = s.Append(ctx, "s1", ev)
+			} else {
+				id, err = s.AppendIfAbsent(ctx, "s1", "fresh-key", ev)
+			}
+			require.NoError(t, err, "the freed ID must be reusable")
+			require.Equal(t, "evt_race", id)
+
+			stored, err := s.Get(ctx, "s1", id)
+			require.NoError(t, err)
+			var ref testPayloadRef
+			require.NoError(t, json.Unmarshal(stored.Payload, &ref), "oversized payload must be offloaded, not inline")
+			assertOffloadRef(t, ref, "s1", id)
+			raw, err := objects.Get(ctx, ref.Ref)
+			require.NoError(t, err)
+			assert.Len(t, raw, ref.Size)
+		})
+	}
+}
+
+// TestLimitingStoreDeleteOlderThanCutoffPrecision: the cutoff is truncated to
+// microseconds ONCE for both ref collection and the inner delete, so a store
+// that rounds timestamps to µs (postgres TIMESTAMPTZ) can never keep a row
+// whose object was already collected (dangling stub).
+func TestLimitingStoreDeleteOlderThanCutoffPrecision(t *testing.T) {
+	for _, backend := range []string{"memory", "postgres"} {
+		t.Run(backend, func(t *testing.T) {
+			var inner EventStore
+			if backend == "postgres" {
+				inner = openPostgresForTest(t)
+			} else {
+				inner = NewMemoryStore()
+			}
+			objects := NewFilesystemObjectStore(t.TempDir())
+			s := NewLimitingStore(inner, objects, 64)
+			ctx := context.Background()
+			session := fmt.Sprintf("prec-%d", time.Now().UnixNano())
+
+			// µs-precision timestamp, offloaded payload.
+			ts := time.Now().UTC().Truncate(time.Microsecond).Add(-time.Hour)
+			id, err := s.Append(ctx, session, Event{Type: TypeToolCallResult, Payload: largePayload(), Timestamp: ts})
+			require.NoError(t, err)
+			ref := storedOffloadRef(t, s, session, id)
+
+			// Sub-µs cutoff above ts: the row AND its object must survive.
+			deleted, err := s.DeleteOlderThan(ctx, session, ts.Add(300*time.Nanosecond))
+			require.NoError(t, err)
+			assert.Equal(t, int64(0), deleted, "a sub-µs cutoff must not delete the µs-precision row")
+			_, err = s.Get(ctx, session, id)
+			require.NoError(t, err, "the row must survive")
+			_, err = objects.Get(ctx, ref.Ref)
+			require.NoError(t, err, "the object must survive with its row (no dangling stub)")
+
+			// Exact-µs cutoff above ts: both row and object are deleted.
+			deleted, err = s.DeleteOlderThan(ctx, session, ts.Add(time.Microsecond))
+			require.NoError(t, err)
+			assert.Equal(t, int64(1), deleted)
+			_, err = s.Get(ctx, session, id)
+			require.ErrorIs(t, err, ErrEventNotFound)
+			_, err = objects.Get(ctx, ref.Ref)
+			require.ErrorIs(t, err, os.ErrNotExist)
 		})
 	}
 }
@@ -1431,13 +1535,12 @@ func TestLimitingStoreCheckpointMigratesOrphanChkFile(t *testing.T) {
 }
 
 // TestLimitingStoreOffloadSparesLiveLegacyFlatEvent: a reused caller-set ID
-// whose legacy row is still live must not offload — the existence pre-check
-// is the ownership gate, so the flat payload survives and the inner store
-// decides the duplicate semantics.
+// whose legacy row is still live is rejected as a duplicate; the stored row
+// keeps its own ref and the fresh nonce object is cleaned up.
 func TestLimitingStoreOffloadSparesLiveLegacyFlatEvent(t *testing.T) {
 	for _, entry := range []string{"Append", "AppendIfAbsent"} {
 		t.Run(entry, func(t *testing.T) {
-			objects := NewFilesystemObjectStore(t.TempDir())
+			objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
 			inner := NewMemoryStore()
 			s := NewLimitingStore(inner, objects, 64)
 			ctx := context.Background()
@@ -1457,9 +1560,11 @@ func TestLimitingStoreOffloadSparesLiveLegacyFlatEvent(t *testing.T) {
 				_, err = s.AppendIfAbsent(ctx, "s1", "fresh-key", ev)
 			}
 			require.ErrorIs(t, err, ErrDuplicateEventID)
-			raw, err := objects.Get(ctx, flatKey)
-			require.NoError(t, err, "the live legacy payload must survive")
-			assert.Equal(t, payload, raw)
+			stored, err := inner.Get(ctx, "s1", "evt_live")
+			require.NoError(t, err)
+			assert.JSONEq(t, string(stub), string(stored.Payload), "the stored row must keep its own ref")
+			require.Len(t, objects.puts, 2)
+			assert.Equal(t, []string{objects.puts[1]}, objects.deletes, "the fresh nonce object must be cleaned")
 		})
 	}
 }

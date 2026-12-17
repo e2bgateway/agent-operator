@@ -51,11 +51,12 @@ type payloadRef struct {
 // reserved (rejected) so no event prefix reaches the chk namespace.
 // Caller-set IDs with empty/"."/".." path segments are rejected too:
 // PathEscape leaves them intact and the filesystem would collapse the key.
-// Legacy flat-file migration is gated here: an offload whose parent path is
-// owned by a live row is skipped or refused, so Put only removes orphan files.
-// GetCheckpoint returns the stored form as-is. DeleteOlderThan removes
-// offloaded objects with their deleted events; the remaining methods
-// delegate unchanged.
+// Oversized payloads are ALWAYS offloaded (no existence pre-check): a
+// duplicate rejection or idempotency hit cleans the fresh object via the
+// stored-ref comparison, so a retention-freed ID can never slip an oversized
+// payload inline. GetCheckpoint returns the stored form as-is.
+// DeleteOlderThan removes offloaded objects with their deleted events; the
+// remaining methods delegate unchanged.
 type LimitingStore struct {
 	inner           EventStore
 	objects         ObjectStore
@@ -83,6 +84,7 @@ func (s *LimitingStore) Append(ctx context.Context, sessionID string, event Even
 	}
 	id, err := s.inner.Append(ctx, sessionID, processed)
 	if err != nil {
+		s.deleteRejectedOffload(ctx, err, offloadKey)
 		return "", err
 	}
 	s.deleteOrphanedOffload(ctx, sessionID, id, processed.EventID, offloadKey)
@@ -90,11 +92,9 @@ func (s *LimitingStore) Append(ctx context.Context, sessionID string, event Even
 }
 
 // AppendIfAbsent implements EventStore. Idempotency is decided by the inner
-// store. For caller-set EventIDs the offload is skipped when the event already
-// exists (pre-check via inner.Get), so neither rejected duplicates nor
-// idempotency hits touch the stored object. With a generated EventID an
-// idempotency hit would orphan the freshly written object, so it is deleted
-// best-effort.
+// store. The offload always runs first (nonce keys make duplicate offloads
+// safe); a duplicate rejection or idempotency hit deletes the freshly written
+// object best-effort, leaving the stored object untouched.
 func (s *LimitingStore) AppendIfAbsent(ctx context.Context, sessionID, idempotencyKey string, event Event) (string, error) {
 	processed, offloadKey, err := s.process(ctx, sessionID, event)
 	if err != nil {
@@ -102,10 +102,20 @@ func (s *LimitingStore) AppendIfAbsent(ctx context.Context, sessionID, idempoten
 	}
 	id, err := s.inner.AppendIfAbsent(ctx, sessionID, idempotencyKey, processed)
 	if err != nil {
+		s.deleteRejectedOffload(ctx, err, offloadKey)
 		return "", err
 	}
 	s.deleteOrphanedOffload(ctx, sessionID, id, processed.EventID, offloadKey)
 	return id, nil
+}
+
+// deleteRejectedOffload cleans this pass's fresh object when the inner store
+// rejected the caller-set EventID as a duplicate: the stored event keeps its
+// own object, so the fresh nonce object is an orphan. Best-effort.
+func (s *LimitingStore) deleteRejectedOffload(ctx context.Context, err error, offloadKey string) {
+	if offloadKey != "" && errors.Is(err, ErrDuplicateEventID) {
+		_ = s.objects.Delete(ctx, offloadKey)
+	}
 }
 
 // deleteOrphanedOffload drops this pass's offloaded object when the stored
@@ -137,7 +147,11 @@ func (s *LimitingStore) deleteOrphanedOffload(ctx context.Context, sessionID, st
 // Delete leaves an orphan, never a failed retention pass). Legacy flat refs
 // (exact "<session>/<eventID>", no nonce) are collected too; pre-upgrade
 // EventID-"chk" rows are skipped (their refs reach the checkpoint namespace).
+// The cutoff is truncated to microseconds ONCE for both collection and the
+// inner delete: postgres TIMESTAMPTZ rounds to µs, and a sub-µs divergence
+// would collect a surviving row's object (dangling stub).
 func (s *LimitingStore) DeleteOlderThan(ctx context.Context, sessionID string, cutoff time.Time) (int64, error) {
+	cutoff = cutoff.Truncate(time.Microsecond)
 	var refs []string
 	after := int64(0)
 	keyPrefix := url.PathEscape(sessionID) + "/"
@@ -307,18 +321,6 @@ func (s *LimitingStore) process(ctx context.Context, sessionID string, event Eve
 		return Event{}, "", fmt.Errorf("generate offload nonce for session %q: %w", sessionID, err)
 	}
 	key := url.PathEscape(sessionID) + "/" + url.PathEscape(event.EventID) + "/" + hex.EncodeToString(nonceBuf[:])
-	// Ownership gate — the authoritative legacy-file migration decision: a
-	// live row under this ID owns any flat object at "<session>/<ID>", which
-	// Put would remove to create the nonce key's directory. Skip the offload
-	// and delegate: inner.Append rejects with ErrDuplicateEventID;
-	// AppendIfAbsent hits (or rejects on the duplicate ID), leaving the stored
-	// payload untouched either way.
-	switch _, err := s.inner.Get(ctx, sessionID, event.EventID); {
-	case err == nil:
-		return event, "", nil
-	case !errors.Is(err, ErrEventNotFound):
-		return Event{}, "", fmt.Errorf("pre-check event %q for offload: %w", event.EventID, err)
-	}
 	size := len(event.Payload)
 	if err := s.objects.Put(ctx, key, event.Payload); err != nil {
 		return Event{}, "", fmt.Errorf("offload payload for session %q: %w", sessionID, err)
