@@ -1,0 +1,177 @@
+// Copyright e2bgateway
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package modeladapter provides model API clients for the platform harness.
+package modeladapter
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+)
+
+// Message is one conversation turn sent to the model.
+type Message struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+// Tool declares a client-side tool the model may invoke.
+type Tool struct {
+	Name        string
+	Description string
+	InputSchema json.RawMessage
+}
+
+// Parameters carries optional request parameters. Temperature is a decimal
+// string per the v1alpha1 KAL convention (no floats in the API).
+type Parameters struct {
+	Temperature     string
+	MaxOutputTokens int32
+}
+
+// Request is a single non-streaming messages call.
+type Request struct {
+	System   string
+	Messages []Message
+	Tools    []Tool
+	Params   Parameters
+}
+
+// ToolUse is a tool invocation requested by the model.
+type ToolUse struct {
+	ID    string
+	Name  string
+	Input json.RawMessage
+}
+
+// Response flattens text, thinking and tool_use content blocks plus usage.
+type Response struct {
+	Text         string
+	Thinking     string
+	ToolUses     []ToolUse
+	InputTokens  int64
+	OutputTokens int64
+}
+
+// Client talks to an Anthropic-compatible messages endpoint, e.g. the
+// gateway route {Endpoint}/v1/messages.
+type Client struct {
+	Endpoint string
+	Model    string
+	APIKey   string
+	HTTP     *http.Client
+}
+
+const defaultMaxOutputTokens = 1024
+
+// Complete posts one messages request and aggregates the response blocks.
+func (c *Client) Complete(ctx context.Context, req Request) (Response, error) {
+	body, err := c.requestBody(req)
+	if err != nil {
+		return Response{}, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Endpoint+"/v1/messages", bytes.NewReader(body))
+	if err != nil {
+		return Response{}, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Authorization", "Bearer "+c.APIKey)
+	httpReq.Header.Set("anthropic-version", "2023-06-01")
+	hc := c.HTTP
+	if hc == nil {
+		hc = http.DefaultClient
+	}
+	resp, err := hc.Do(httpReq)
+	if err != nil {
+		return Response{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return Response{}, fmt.Errorf("anthropic messages: status %d", resp.StatusCode)
+	}
+	var out struct {
+		Content []struct {
+			Type     string          `json:"type"`
+			Text     string          `json:"text"`
+			Thinking string          `json:"thinking"`
+			ID       string          `json:"id"`
+			Name     string          `json:"name"`
+			Input    json.RawMessage `json:"input"`
+		} `json:"content"`
+		Usage struct {
+			InputTokens  int64 `json:"input_tokens"`
+			OutputTokens int64 `json:"output_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return Response{}, fmt.Errorf("anthropic messages: decode response: %w", err)
+	}
+	var text, thinking strings.Builder
+	var uses []ToolUse
+	for _, b := range out.Content {
+		switch b.Type {
+		case "text":
+			text.WriteString(b.Text)
+		case "thinking":
+			thinking.WriteString(b.Thinking)
+		case "tool_use":
+			uses = append(uses, ToolUse{ID: b.ID, Name: b.Name, Input: b.Input})
+		}
+	}
+	return Response{
+		Text:         text.String(),
+		Thinking:     thinking.String(),
+		ToolUses:     uses,
+		InputTokens:  out.Usage.InputTokens,
+		OutputTokens: out.Usage.OutputTokens,
+	}, nil
+}
+
+// requestBody renders the messages wire body, omitting empty tools/temperature.
+func (c *Client) requestBody(req Request) ([]byte, error) {
+	maxTokens := req.Params.MaxOutputTokens
+	if maxTokens == 0 {
+		maxTokens = defaultMaxOutputTokens
+	}
+	body := map[string]any{
+		"model":      c.Model,
+		"max_tokens": maxTokens,
+		"system":     req.System,
+		"messages":   req.Messages,
+	}
+	if len(req.Tools) > 0 {
+		tools := make([]map[string]any, 0, len(req.Tools))
+		for _, t := range req.Tools {
+			tools = append(tools, map[string]any{
+				"name":         t.Name,
+				"description":  t.Description,
+				"input_schema": t.InputSchema,
+			})
+		}
+		body["tools"] = tools
+	}
+	if req.Params.Temperature != "" {
+		temp, err := strconv.ParseFloat(req.Params.Temperature, 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid temperature %q: %w", req.Params.Temperature, err)
+		}
+		body["temperature"] = temp
+	}
+	return json.Marshal(body)
+}
