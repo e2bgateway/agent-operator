@@ -148,6 +148,10 @@ func (h *apiHandler) appendEvent(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, err.Error())
 			return
 		}
+		if errors.Is(err, ErrReservedEventID) || errors.Is(err, ErrInvalidID) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -366,6 +370,10 @@ func (h *apiHandler) createCheckpoint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.store.CreateCheckpoint(r.Context(), sessionID, cp); err != nil {
+		if errors.Is(err, ErrReservedEventID) || errors.Is(err, ErrInvalidID) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}

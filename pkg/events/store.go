@@ -27,6 +27,14 @@ var ErrEventNotFound = errors.New("event not found")
 // EventID already exists in the session.
 var ErrDuplicateEventID = errors.New("duplicate event id")
 
+// ErrReservedEventID is returned (wrapped) when a caller-set EventID is
+// reserved for internal key namespaces ("chk").
+var ErrReservedEventID = errors.New("reserved event id")
+
+// ErrInvalidID is returned (wrapped) when a caller-set EventID or
+// CheckpointID has empty, "." or ".." path segments.
+var ErrInvalidID = errors.New("invalid id")
+
 // EventStore is the append-only event log contract for managed agent sessions.
 // Implementations must be safe for concurrent use.
 type EventStore interface {

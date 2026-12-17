@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path"
 	"strings"
 	"time"
 )
@@ -54,7 +55,9 @@ type payloadRef struct {
 // Oversized payloads are ALWAYS offloaded (no existence pre-check): a
 // duplicate rejection or idempotency hit cleans the fresh object via the
 // stored-ref comparison, so a retention-freed ID can never slip an oversized
-// payload inline. GetCheckpoint returns the stored form as-is.
+// payload inline. Legacy flat-file migration is owned here: an orphan flat
+// file is removed only when no live row/checkpoint owns it, and Put never
+// removes parent files. GetCheckpoint returns the stored form as-is.
 // DeleteOlderThan removes offloaded objects with their deleted events; the
 // remaining methods delegate unchanged.
 type LimitingStore struct {
@@ -107,6 +110,15 @@ func (s *LimitingStore) AppendIfAbsent(ctx context.Context, sessionID, idempoten
 	}
 	s.deleteOrphanedOffload(ctx, sessionID, id, processed.EventID, offloadKey)
 	return id, nil
+}
+
+// deleteLegacyFlatFile removes the exact flat key only when it is a readable
+// file (an orphan by the caller's ownership check): Get probes the file,
+// Delete is exact-key os.Remove — directories and absent keys are untouched.
+func (s *LimitingStore) deleteLegacyFlatFile(ctx context.Context, flatKey string) {
+	if _, err := s.objects.Get(ctx, flatKey); err == nil {
+		_ = s.objects.Delete(ctx, flatKey)
+	}
 }
 
 // deleteRejectedOffload cleans this pass's fresh object when the inner store
@@ -250,15 +262,30 @@ func (s *LimitingStore) CreateCheckpoint(ctx context.Context, sessionID string, 
 		// a caller-set CheckpointID cannot alias another object path. The "chk"
 		// segment namespaces checkpoints away from events (EventID "chk" reserved).
 		key := url.PathEscape(sessionID) + "/chk/" + url.PathEscape(checkpoint.CheckpointID)
-		// Ownership gate: a pre-upgrade EventID-"chk" row owns the flat object
-		// at "<session>/chk" — this key's parent directory. Refuse the offload
-		// while the row is live; Put may only remove an orphan file.
+		// Ownership gates: a pre-upgrade EventID-"chk" row owns the flat object
+		// at "<session>/chk" — this key's parent directory — and so does a
+		// legacy "." checkpoint whose key collapsed onto that file. Refuse the
+		// offload while either owner is live; Put never removes parent files.
 		switch _, err := s.inner.Get(ctx, sessionID, "chk"); {
 		case err == nil:
 			return fmt.Errorf("offload checkpoint for session %q: legacy event \"chk\" is still live and owns the flat checkpoint-namespace object", sessionID)
 		case !errors.Is(err, ErrEventNotFound):
 			return fmt.Errorf("check legacy chk object ownership for session %q: %w", sessionID, err)
 		}
+		flatKey := url.PathEscape(sessionID) + "/chk"
+		stored, err := s.inner.GetCheckpoint(ctx, sessionID)
+		if err != nil {
+			return fmt.Errorf("check legacy checkpoint ownership for session %q: %w", sessionID, err)
+		}
+		if stored != nil {
+			var ref payloadRef
+			if err := json.Unmarshal(stored.State, &ref); err == nil && path.Clean(ref.Ref) == path.Clean(flatKey) {
+				return fmt.Errorf("offload checkpoint for session %q: legacy checkpoint %q owns the flat checkpoint-namespace object", sessionID, stored.CheckpointID)
+			}
+		}
+		// Neither owner is live: a file at the flat key is an orphan blocking
+		// the checkpoint directory — remove it before Put.
+		s.deleteLegacyFlatFile(ctx, flatKey)
 		size := len(checkpoint.State)
 		if err := s.objects.Put(ctx, key, checkpoint.State); err != nil {
 			return fmt.Errorf("offload checkpoint state for session %q: %w", sessionID, err)
@@ -290,7 +317,7 @@ func (s *LimitingStore) Subscribe(ctx context.Context, sessionID string, afterSe
 func (s *LimitingStore) process(ctx context.Context, sessionID string, event Event) (Event, string, error) {
 	// "chk" is reserved: its key prefix is the checkpoint namespace.
 	if event.EventID == "chk" {
-		return Event{}, "", fmt.Errorf("event ID %q is reserved for checkpoint offload keys", event.EventID)
+		return Event{}, "", fmt.Errorf("%w: event ID %q is reserved for checkpoint offload keys", ErrReservedEventID, event.EventID)
 	}
 	if event.EventID != "" {
 		if err := checkIDSegments("event", event.EventID); err != nil {
@@ -307,6 +334,7 @@ func (s *LimitingStore) process(ctx context.Context, sessionID string, event Eve
 		return event, "", nil
 	}
 
+	callerSetID := event.EventID != ""
 	if event.EventID == "" {
 		id, err := NewEventID()
 		if err != nil {
@@ -321,6 +349,19 @@ func (s *LimitingStore) process(ctx context.Context, sessionID string, event Eve
 		return Event{}, "", fmt.Errorf("generate offload nonce for session %q: %w", sessionID, err)
 	}
 	key := url.PathEscape(sessionID) + "/" + url.PathEscape(event.EventID) + "/" + hex.EncodeToString(nonceBuf[:])
+	if callerSetID {
+		// Legacy flat-file migration: with no live row under this ID, an exact
+		// flat file at "<session>/<ID>" is an orphan blocking the nonce key's
+		// directory — remove it. A live row owns the file: leave it alone; Put
+		// fails if it blocks, preserving the payload.
+		switch _, err := s.inner.Get(ctx, sessionID, event.EventID); {
+		case err == nil:
+		case errors.Is(err, ErrEventNotFound):
+			s.deleteLegacyFlatFile(ctx, url.PathEscape(sessionID)+"/"+url.PathEscape(event.EventID))
+		default:
+			return Event{}, "", fmt.Errorf("check legacy flat object ownership for event %q: %w", event.EventID, err)
+		}
+	}
 	size := len(event.Payload)
 	if err := s.objects.Put(ctx, key, event.Payload); err != nil {
 		return Event{}, "", fmt.Errorf("offload payload for session %q: %w", sessionID, err)
@@ -339,7 +380,7 @@ func (s *LimitingStore) process(ctx context.Context, sessionID string, event Eve
 func checkIDSegments(kind, id string) error {
 	for seg := range strings.SplitSeq(id, "/") {
 		if seg == "" || seg == "." || seg == ".." {
-			return fmt.Errorf("%s ID %q must not contain empty, '.' or '..' path segments", kind, id)
+			return fmt.Errorf("%w: %s ID %q must not contain empty, '.' or '..' path segments", ErrInvalidID, kind, id)
 		}
 	}
 	return nil

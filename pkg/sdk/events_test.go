@@ -590,3 +590,28 @@ func TestScanSSEFramesPropagatesReadError(t *testing.T) {
 	require.NoError(t, scanSSEFrames(strings.NewReader("id: 1\ndata: {}\n\n"),
 		func(string, string) bool { return true }, nil))
 }
+
+// TestValidationErrorsSurface: the API maps reserved/invalid caller-set IDs
+// to 400 with an {"error"} body; the SDK must surface the status and message
+// on both AppendEvent and CreateCheckpoint instead of hiding them.
+func TestValidationErrorsSurface(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/sessions/{session}/events", func(w http.ResponseWriter, _ *http.Request) {
+		writeTestJSON(w, http.StatusBadRequest, map[string]string{"error": `reserved event id: event ID "chk" is reserved for checkpoint offload keys`})
+	})
+	mux.HandleFunc("POST /v1/sessions/{session}/checkpoint", func(w http.ResponseWriter, _ *http.Request) {
+		writeTestJSON(w, http.StatusBadRequest, map[string]string{"error": `invalid id: checkpoint ID ".." must not contain empty, '.' or '..' path segments`})
+	})
+	srv := newFakeEventAPI(t, mux)
+	c := NewClientFromInterfaces(fake.NewSimpleClientset(), srv.URL)
+
+	_, err := c.AppendEvent(context.Background(), "default", "s1", Event{EventID: "chk", Type: "user.message"})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "400")
+	require.Contains(t, err.Error(), "reserved")
+
+	_, err = c.CreateCheckpoint(context.Background(), "default", "s1", Checkpoint{CheckpointID: "..", Sequence: 1})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "400")
+	require.Contains(t, err.Error(), "segment")
+}

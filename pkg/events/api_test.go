@@ -339,6 +339,37 @@ func TestAPIAppendValidation(t *testing.T) {
 	}
 }
 
+// TestAPIValidationSentinelsMapTo400: reserved ("chk") and ambiguous
+// (empty/"."/".." segment) caller-set IDs are client errors (400 with an
+// {"error"} body), not store failures (500), on the append and checkpoint
+// routes. "chk" is only reserved for EventIDs — it is a legal CheckpointID.
+func TestAPIValidationSentinelsMapTo400(t *testing.T) {
+	store := NewLimitingStore(NewMemoryStore(), NewFilesystemObjectStore(t.TempDir()), 64)
+	srv := httptest.NewServer(NewHandler(store))
+	t.Cleanup(srv.Close)
+
+	for _, id := range []string{"chk", ".", "..", "a//b"} {
+		t.Run("event/"+id, func(t *testing.T) {
+			body := fmt.Sprintf(`{"eventId":%q,"type":"user.message"}`, id)
+			resp := postJSON(t, srv.URL+"/v1/sessions/s1/events?namespace=ns1", body)
+			var out map[string]string
+			decodeJSON(t, resp, &out)
+			assert.Equal(t, http.StatusBadRequest, resp.StatusCode, "eventId %q", id)
+			assert.NotEmpty(t, out["error"])
+		})
+	}
+	for _, id := range []string{".", "..", "a//b"} {
+		t.Run("checkpoint/"+id, func(t *testing.T) {
+			body := fmt.Sprintf(`{"checkpointId":%q,"sequence":1,"state":{"k":1}}`, id)
+			resp := postJSON(t, srv.URL+"/v1/sessions/s1/checkpoint?namespace=ns1", body)
+			var out map[string]string
+			decodeJSON(t, resp, &out)
+			assert.Equal(t, http.StatusBadRequest, resp.StatusCode, "checkpointId %q", id)
+			assert.NotEmpty(t, out["error"])
+		})
+	}
+}
+
 // Kept scenario test (caller-set EventID flow): the optional eventId field lets
 // HTTPStore clients honor the EventStore contract — a caller-set ID is stored
 // as-is and reuse in the same session is rejected with 409
