@@ -52,11 +52,12 @@ build: generate manifests ## Build all packages.
 	go build ./...
 
 .PHONY: image-build
-image-build: ## Build all container images (operator, mock-runtime, toolserver, event-api).
+image-build: ## Build all container images (operator, mock-runtime, toolserver, event-api, harness).
 	$(CONTAINER_CLI) build --build-arg GOPROXY=$(GOPROXY) -t agent-operator:dev .
 	$(CONTAINER_CLI) build --build-arg GOPROXY=$(GOPROXY) -f examples/legacy-http-agent/runtime/Dockerfile -t mock-runtime:dev .
 	$(CONTAINER_CLI) build --build-arg GOPROXY=$(GOPROXY) -f Dockerfile.toolserver -t agent-toolserver:dev .
 	$(CONTAINER_CLI) build --build-arg GOPROXY=$(GOPROXY) -f Dockerfile.eventapi -t agent-event-api:dev .
+	$(CONTAINER_CLI) build --build-arg GOPROXY=$(GOPROXY) -f Dockerfile.harness -t agent-harness:dev .
 
 .PHONY: docker-build
 docker-build: image-build ## Alias for image-build (kept for existing workflows).

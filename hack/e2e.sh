@@ -15,6 +15,7 @@ kind load docker-image agent-operator:dev --name "$CLUSTER"
 kind load docker-image mock-runtime:dev --name "$CLUSTER"
 kind load docker-image agent-toolserver:dev --name "$CLUSTER"
 kind load docker-image agent-event-api:dev --name "$CLUSTER"
+kind load docker-image agent-harness:dev --name "$CLUSTER"
 
 # Helm install path (mirrors CI). Release name agent-operator keeps resource
 # names identical to the kustomize manifests; toolserver stays in default ns

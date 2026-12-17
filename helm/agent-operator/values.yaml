@@ -43,6 +43,12 @@ eventAPI:
   # No value is needed here; override the flag in operator args only if the
   # operator pod labels are customized outside this chart.
 
+# Platform harness runtime (Phase 3); wired by the operator in PR2 task 6.
+harness:
+  image:
+    repository: ghcr.io/e2bgateway/agent-harness
+    tag: dev
+
 toolserver:
   enabled: true
   # Empty means the release namespace. The e2e suite sets "default".
