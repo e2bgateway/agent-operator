@@ -100,6 +100,33 @@ func TestInterruptPauseUpdateGuards(t *testing.T) {
 		require.Equal(t, agentv1alpha1.DesiredStateRunning, g4GetSession(t, c, live.Name).Spec.DesiredState)
 	})
 
+	t.Run("refusal counts one attempt across conflict retries", func(t *testing.T) {
+		snapshot := hardeningSession("ipg-sess", agentv1alpha1.SessionPhaseRunning)
+		live := hardeningSession("ipg-sess", agentv1alpha1.SessionPhaseRunning)
+		live.Spec.Execution = &agentv1alpha1.SessionExecution{Interruptible: new(false)}
+		r, c, task := interruptTaskFixture(t, live, 3, 0)
+		// Conflict the refusal's terminal status write once: the retry must
+		// not count a second attempt.
+		var conflictOnce int32 = 1
+		r.Client = interceptor.NewClient(c, interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, inner client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if _, ok := obj.(*agentv1alpha1.AgentTask); ok && conflictOnce > 0 {
+					conflictOnce--
+					return apierrors.NewConflict(schema.GroupResource{Group: "agent.managed.io", Resource: "agenttasks"}, obj.GetName(), errors.New("stale object"))
+				}
+				return inner.Status().Update(ctx, obj, opts...)
+			},
+		})
+		_, _ = r.interruptSession(context.Background(), getTaskLive(t, c, task.Name), snapshot)
+		res, err := r.interruptSession(context.Background(), getTaskLive(t, c, task.Name), snapshot)
+		require.NoError(t, err)
+		require.Zero(t, res.RequeueAfter)
+		liveTask := getTaskLive(t, c, task.Name)
+		require.Equal(t, agentv1alpha1.TaskPhaseFailed, liveTask.Status.Phase)
+		require.Equal(t, int32(1), liveTask.Status.Attempts,
+			"the refusal must count one attempt, not one per conflict retry")
+	})
+
 	t.Run("terminal desiredState skips the pause", func(t *testing.T) {
 		for _, desired := range []string{agentv1alpha1.DesiredStateCompleted, agentv1alpha1.DesiredStateCancelled} {
 			t.Run(desired, func(t *testing.T) {

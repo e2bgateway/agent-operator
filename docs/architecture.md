@@ -430,7 +430,9 @@ Reconcile order and semantics (all verified in `session_lifecycle.go`):
   deletion. Expired wins over pause and reference loss.
 - **Pause** keeps the sandbox and is reachable regardless of env readiness
   or quota. The transition INTO Paused records `status.lastPauseTime`; only
-  activity strictly after that instant counts as fresh for wake-on-task.
+  activity strictly after that instant counts as fresh for wake-on-task
+  (a nil boundary on pre-upgrade Paused sessions counts any unexpired
+  activity as fresh until the next INTO-Paused records it).
   Leaving Paused (wake-on-task via refreshed LastActiveTime, or explicit
   resume via generation bump) resets LastActiveTime so a stale timestamp
   cannot immediately re-pause; a stale idle pause without a wake stays
@@ -821,17 +823,17 @@ offloaded to an ObjectStore under
 bytes), fresh per offload — retention cleanup of a freed caller-set EventID
 never deletes a reused ID's live object) and stored as a
 `{"$ref","size"}` stub; checkpoint State takes the same path under a distinct
-`<session>/chk/<checkpointID>` namespace (a caller-set EventID can never
-alias a checkpoint object). Idempotency hits clean up freshly offloaded
-orphans; caller-set IDs are pre-checked so a rejected duplicate never
-overwrites the stored object. Checkpoints are latest-wins: superseded
-offloaded objects are left to store-level cleanup. `DeleteOlderThan` collects
-the `$ref` keys of doomed events via paged Read before delegating the delete
-(stubs validated against the offload invariant: the ref must fall under the
-event's own offload key prefix — the ID is unique per row, so a doomed row's
-prefix can never hold a live object, and an inline `$ref`-lookalike payload
-can never delete a live object), then removes the objects best-effort — artifacts
-are deleted WITH their events; a failed object Delete leaves an orphan,
+`<session>/chk/<checkpointID>` namespace (caller-set EventID "chk" is
+rejected, so no event key prefix reaches it). Idempotency hits clean up
+freshly offloaded orphans; caller-set IDs are pre-checked so a rejected
+duplicate never overwrites the stored object. Checkpoints are latest-wins:
+superseded offloaded objects are left to store-level cleanup.
+`DeleteOlderThan` collects the `$ref` keys of doomed events via paged Read
+before delegating the delete (stubs validated against the offload invariant:
+the ref must fall under the event's own offload key prefix and end in the
+16-hex nonce, so an inline `$ref`-lookalike payload can never delete a live
+object), then removes the objects best-effort — artifacts are deleted WITH
+their events; a failed object Delete leaves an orphan,
 never a failed retention pass (same stance as orphan cleanup). Checkpoint
 objects are not enumerated by retention (`artifactRetentionSeconds` remains
 a reserved independent window).

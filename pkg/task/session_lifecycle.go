@@ -333,9 +333,9 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 	// it); otherwise the pause's own status write would wake it instantly.
 	waking := false
 	if s.Status.Phase == agentv1alpha1.SessionPhasePaused {
-		// Fresh activity is strictly post-pause: pre-pause activity (incl.
-		// the flip-together case) stays before LastPauseTime and never wakes
-		// a held session. Pre-upgrade sessions (nil boundary) behave as before.
+		// Fresh activity is strictly post-pause (pre-pause activity never wakes
+		// a held session). A nil boundary (pre-upgrade Paused) counts any
+		// unexpired activity as fresh until the next INTO-Paused records it.
 		freshActivity := s.Status.LastActiveTime != nil &&
 			(s.Status.LastPauseTime == nil || s.Status.LastActiveTime.After(s.Status.LastPauseTime.Time)) &&
 			!idleExpired(s, &a, &env)

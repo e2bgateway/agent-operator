@@ -229,10 +229,11 @@ Binding rules (each pinned by envtest):
   idle-paused session (Paused, desiredState still Running) wakes on task
   dispatch (the task controller refreshes lastActiveTime); the transition
   INTO Paused records status.lastPauseTime — only activity strictly after
-  it counts as fresh (pre-pause activity never wakes a held session);
-  leaving Paused — wake or explicit resume — resets lastActiveTime so a
-  stale timestamp
-  cannot immediately re-pause. Resuming is persisted but emits no event; the
+  it counts as fresh (pre-pause activity never wakes a held session; a nil
+  boundary on pre-upgrade Paused sessions counts any unexpired activity as
+  fresh until the next INTO-Paused records it); leaving Paused — wake or
+  explicit resume — resets lastActiveTime so a stale timestamp cannot
+  immediately re-pause. Resuming is persisted but emits no event; the
   following Running publish emits `session.resumed`.
 - **Execution gates** (nil Execution/field defaults true):
   `autoStart=false` publishes Paused (emitting `session.paused`) instead of
@@ -347,7 +348,7 @@ Source: `pkg/events` (model `event.go`, contract `store.go`, adapters
   over 32 KiB (default) offloaded to an ObjectStore under
   `<escaped session>/<escaped eventID>/<nonce>` (fresh hex(8-byte) nonce per
   offload — retention cleanup never deletes a reused EventID's live object;
-  checkpoints: `<session>/chk/<id>`)
+  EventID "chk" reserved; checkpoints: `<session>/chk/<id>`)
   and stored as `{"$ref","size"}` stubs; idempotency-hit orphans cleaned;
   filesystem adapter writes atomically (temp+rename) and validates keys
   against traversal. Checkpoint State takes the same path.

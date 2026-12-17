@@ -38,7 +38,8 @@ import (
 )
 
 // trustServerCert makes http.DefaultTransport trust srv's self-signed cert
-// for the duration of the test (doSessionCallback uses the default transport).
+// for the duration of the test. Sequential package tests only (no t.Parallel);
+// doSessionCallback uses the default transport.
 func trustServerCert(t *testing.T, srv *httptest.Server) {
 	t.Helper()
 	tr, ok := http.DefaultTransport.(*http.Transport)

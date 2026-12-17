@@ -47,9 +47,11 @@ type payloadRef struct {
 // caller-set EventID away from a reused ID's live object. CreateCheckpoint
 // applies the same path to checkpoint State in a distinct path namespace (key
 // "<escaped sessionID>/chk/<escaped checkpointID>") so a caller-set EventID
-// like "chk_X" can never alias checkpoint "X"; GetCheckpoint returns the
-// stored form as-is. DeleteOlderThan removes offloaded objects with their
-// deleted events; the remaining methods delegate unchanged.
+// like "chk_X" can never alias checkpoint "X"; the bare EventID "chk" is
+// reserved (rejected) so no event prefix reaches the chk namespace.
+// GetCheckpoint returns the stored form as-is. DeleteOlderThan removes
+// offloaded objects with their deleted events; the remaining methods
+// delegate unchanged.
 type LimitingStore struct {
 	inner           EventStore
 	objects         ObjectStore
@@ -130,11 +132,15 @@ func (s *LimitingStore) DeleteOlderThan(ctx context.Context, sessionID string, c
 				continue
 			}
 			// Only genuine offload stubs qualify: the ref falls under the event's
-			// own key prefix (ID unique per row — a doomed prefix never holds a
-			// live object), so inline $ref lookalikes never delete live objects.
+			// own key prefix AND ends in the 16-hex nonce ("chk" is reserved, so
+			// no event prefix reaches the checkpoint namespace).
 			var ref payloadRef
-			if err := json.Unmarshal(ev.Payload, &ref); err == nil &&
-				strings.HasPrefix(ref.Ref, keyPrefix+url.PathEscape(ev.EventID)+"/") {
+			if err := json.Unmarshal(ev.Payload, &ref); err != nil {
+				continue
+			}
+			prefix := keyPrefix + url.PathEscape(ev.EventID) + "/"
+			nonce := strings.TrimPrefix(ref.Ref, prefix)
+			if _, err := hex.DecodeString(nonce); err == nil && len(nonce) == 16 && strings.HasPrefix(ref.Ref, prefix) {
 				refs = append(refs, ref.Ref)
 			}
 		}
@@ -191,9 +197,8 @@ func (s *LimitingStore) CreateCheckpoint(ctx context.Context, sessionID string, 
 			checkpoint.CheckpointID = id
 		}
 		// Escape each segment so "/" inside a composed namespace/sessionID or
-		// a caller-set CheckpointID cannot alias another object path. The
-		// literal "chk" segment namespaces checkpoint keys away from event
-		// keys (no prefix concatenation an EventID could reproduce).
+		// a caller-set CheckpointID cannot alias another object path. The "chk"
+		// segment namespaces checkpoints away from events (EventID "chk" reserved).
 		key := url.PathEscape(sessionID) + "/chk/" + url.PathEscape(checkpoint.CheckpointID)
 		size := len(checkpoint.State)
 		if err := s.objects.Put(ctx, key, checkpoint.State); err != nil {
@@ -224,6 +229,10 @@ func (s *LimitingStore) Subscribe(ctx context.Context, sessionID string, afterSe
 // event to store and the offload key ("" when no offload happened). The
 // EventID is generated before offload so the key matches the stored ID.
 func (s *LimitingStore) process(ctx context.Context, sessionID string, event Event) (Event, string, error) {
+	// "chk" is reserved: its key prefix is the checkpoint namespace.
+	if event.EventID == "chk" {
+		return Event{}, "", fmt.Errorf("event ID %q is reserved for checkpoint offload keys", event.EventID)
+	}
 	if len(event.Payload) > 0 {
 		if redacted, applied := RedactPayload(event.Payload); applied {
 			event.Payload = redacted

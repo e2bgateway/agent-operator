@@ -1085,3 +1085,91 @@ func TestLimitingStoreRetentionEventIDReuse(t *testing.T) {
 		})
 	}
 }
+
+// TestLimitingStoreChkEventIDReserved: caller-set EventID "chk" is rejected
+// by both append entry points — its key prefix would be the checkpoint
+// namespace.
+func TestLimitingStoreChkEventIDReserved(t *testing.T) {
+	for _, entry := range []string{"Append", "AppendIfAbsent"} {
+		t.Run(entry, func(t *testing.T) {
+			s := NewLimitingStore(NewMemoryStore(), NewFilesystemObjectStore(t.TempDir()), 64)
+			ctx := context.Background()
+			for _, payload := range []json.RawMessage{
+				json.RawMessage(`{"text":"small"}`),
+				largePayload(),
+			} {
+				ev := Event{EventID: "chk", Type: TypeUserMessage, Payload: payload}
+				var err error
+				if entry == "Append" {
+					_, err = s.Append(ctx, "s1", ev)
+				} else {
+					_, err = s.AppendIfAbsent(ctx, "s1", "k", ev)
+				}
+				require.Error(t, err, "caller-set EventID \"chk\" must be rejected")
+				assert.Contains(t, err.Error(), "reserved")
+			}
+			got, err := s.Read(ctx, "s1", 0, 0)
+			require.NoError(t, err)
+			assert.Empty(t, got, "nothing may be stored under the reserved ID")
+		})
+	}
+}
+
+// TestLimitingStoreChkLookalikeSparesCheckpoint: a doomed EventID-"chk" row
+// (written before the reservation existed) with an inline lookalike pointing
+// at a live offloaded checkpoint must not delete the checkpoint object — the
+// classifier requires the 16-hex nonce suffix.
+func TestLimitingStoreChkLookalikeSparesCheckpoint(t *testing.T) {
+	objects := NewFilesystemObjectStore(t.TempDir())
+	inner := NewMemoryStore()
+	s := NewLimitingStore(inner, objects, 64)
+	ctx := context.Background()
+
+	cpState := json.RawMessage(`{"data":"` + strings.Repeat("x", 100) + `"}`)
+	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "ckpt_live", Sequence: 1, State: cpState}))
+	cp, err := s.GetCheckpoint(ctx, "s1")
+	require.NoError(t, err)
+	var cpRef testPayloadRef
+	require.NoError(t, json.Unmarshal(cp.State, &cpRef))
+
+	// Bypass the reservation: write the doomed lookalike row directly to the
+	// inner store (a pre-upgrade row).
+	lookalike := json.RawMessage(`{"$ref":"` + cpRef.Ref + `","size":1}`)
+	require.LessOrEqual(t, len(lookalike), 64, "lookalike must stay inline")
+	_, err = inner.Append(ctx, "s1", Event{
+		EventID: "chk", Type: TypeUserMessage, Payload: lookalike,
+		Timestamp: time.Now().Add(-time.Hour),
+	})
+	require.NoError(t, err)
+
+	deleted, err := s.DeleteOlderThan(ctx, "s1", time.Now())
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), deleted)
+	raw, err := objects.Get(ctx, cpRef.Ref)
+	require.NoError(t, err, "retention must not delete the live checkpoint object")
+	assert.Contains(t, string(raw), strings.Repeat("x", 100))
+}
+
+// TestLimitingStoreClassifierRequiresNonceShape: a doomed inline lookalike
+// under its own event prefix but without the 16-hex nonce suffix is not an
+// offload stub and must never reach Delete.
+func TestLimitingStoreClassifierRequiresNonceShape(t *testing.T) {
+	objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
+	inner := NewMemoryStore()
+	s := NewLimitingStore(inner, objects, 64)
+	ctx := context.Background()
+
+	// 16-char suffix, but not hex: fails the nonce-shape guard.
+	lookalike := json.RawMessage(`{"$ref":"s1/evt_shape/zzzzzzzzzzzzzzzz","size":1}`)
+	require.LessOrEqual(t, len(lookalike), 64, "lookalike must stay inline")
+	_, err := inner.Append(ctx, "s1", Event{
+		EventID: "evt_shape", Type: TypeUserMessage, Payload: lookalike,
+		Timestamp: time.Now().Add(-time.Hour),
+	})
+	require.NoError(t, err)
+
+	deleted, err := s.DeleteOlderThan(ctx, "s1", time.Now())
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), deleted)
+	assert.Empty(t, objects.deletes, "a non-nonce suffix is not an offload stub")
+}

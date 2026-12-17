@@ -192,7 +192,7 @@ func (r *AgentTaskReconciler) interruptSession(ctx context.Context, t *agentv1al
 	// terminal desiredState wins over the pause.
 	if sess.Spec.DesiredState != agentv1alpha1.DesiredStatePaused {
 		nn := types.NamespacedName{Name: sess.Name, Namespace: sess.Namespace}
-		var refusal *ctrl.Result
+		var refusal bool
 		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			var cur agentv1alpha1.AgentSession
 			if err := r.Client.Get(ctx, nn, &cur); err != nil {
@@ -202,13 +202,7 @@ func (r *AgentTaskReconciler) interruptSession(ctx context.Context, t *agentv1al
 				return fmt.Errorf("session %s was replaced since the interrupt event; requeue", sess.Name)
 			}
 			if !executionInterruptible(&cur) {
-				t.Status.Attempts++
-				meta.RemoveStatusCondition(&t.Status.Conditions, agentv1alpha1.ConditionSessionNotRunning)
-				res, err := r.finishTask(ctx, t, nil, agentv1alpha1.TaskPhaseFailed, agentv1alpha1.ConditionTaskFailed, "session is not interruptible")
-				if err != nil {
-					return err
-				}
-				refusal = &res
+				refusal = true
 				return nil
 			}
 			switch cur.Spec.DesiredState {
@@ -222,8 +216,11 @@ func (r *AgentTaskReconciler) interruptSession(ctx context.Context, t *agentv1al
 		}); err != nil {
 			return ctrl.Result{}, client.IgnoreNotFound(err)
 		}
-		if refusal != nil {
-			return *refusal, nil
+		if refusal {
+			// Count the attempt once, outside the conflict retry loop.
+			t.Status.Attempts++
+			meta.RemoveStatusCondition(&t.Status.Conditions, agentv1alpha1.ConditionSessionNotRunning)
+			return r.finishTask(ctx, t, nil, agentv1alpha1.TaskPhaseFailed, agentv1alpha1.ConditionTaskFailed, "session is not interruptible")
 		}
 	}
 	return r.succeedSessionTask(ctx, t, sess, map[string]any{"interrupted": true})
