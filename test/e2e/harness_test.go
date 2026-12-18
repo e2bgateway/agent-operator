@@ -28,8 +28,8 @@ import (
 
 // Platform-harness round-trip on a real kind cluster: an append-to-session
 // user.message is consumed by a manually provisioned agent-harness Deployment
-// (PR2a — the operator does not render spec.harness yet), answered from the
-// mock LLM gateway, and maxTurns=1 completes the session.
+// (the demo agent sets no spec.harness, so harnessctrl stays out of the way),
+// answered from the mock LLM gateway, and maxTurns=1 completes the session.
 func TestHarnessSession(t *testing.T) {
 	ctx := context.Background()
 	const (

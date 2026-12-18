@@ -42,6 +42,12 @@ type ManagedAgentReconciler struct {
 	// RESTMapper probes agent-sandbox CRD presence; nil skips the check
 	// (tests that do not exercise sandboxes).
 	RESTMapper meta.RESTMapper
+	// HarnessImage is the operator-wide default harness image
+	// (--harness-image); empty means spec.harness.image is required.
+	HarnessImage string
+	// EventAPIEnabled reports whether the event store is configured;
+	// harness readiness requires it.
+	EventAPIEnabled bool
 }
 
 // +kubebuilder:rbac:groups=agent.managed.io,resources=managedagents,verbs=get;list;watch;create;update;patch;delete
@@ -237,6 +243,7 @@ func (r *ManagedAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionToolNotFound)
 	meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionQuotaExceeded)
 	meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionSandboxCRDNotInstalled)
+	r.reconcileHarnessStatus(&a)
 
 	// Re-resolve the runtime after the re-Get (cheap Get) so the condition
 	// reflects live state, then gate the Ready phase on it.

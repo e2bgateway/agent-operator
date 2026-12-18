@@ -15,7 +15,7 @@ the first failure (systematic debugging, not workaround).
 | Change type | Gates |
 | --- | --- |
 | API types (`pkg/apis`) | `make generate manifests` + `make check-api` + `make helm-sync` + `make docs` + `make bundle` + drift checks |
-| Controllers / reconcilers | `make envtest` (8 suites) + any-Go gates |
+| Controllers / reconcilers | `make envtest` (9 suites) + any-Go gates |
 | Any Go code | `make test-unit` + `make lint` |
 | Docs / markdown | cspell (Go gates may be skipped, mirroring `changed-files` CI) |
 | Workflows (`.github/workflows/`) | `bin/actionlint` + YAML parse + cspell |
@@ -52,13 +52,13 @@ Commit all regenerated artifacts with the source change — CI
 ### Controllers (envtest)
 
 ```bash
-make envtest       # alias of test-envtest; 8 suites, -count=1
+make envtest       # alias of test-envtest; 9 suites, -count=1
 ```
 
 Suites: `pkg/agent`, `pkg/tool`, `pkg/task`, `pkg/governance`,
-`pkg/apiscompat`, `pkg/environment`, `pkg/eventapi`, `pkg/agentruntime` —
-keep this list in sync with Makefile `test-envtest` and
-`.github/workflows/checks.yaml`.
+`pkg/apiscompat`, `pkg/environment`, `pkg/eventapi`, `pkg/agentruntime`,
+`pkg/harnessctrl` — keep this list in sync with Makefile `test-envtest`
+and `.github/workflows/checks.yaml`.
 The Makefile installs `setup-envtest` from the standalone `scripts/`
 module into `bin/` and sets `KUBEBUILDER_ASSETS` automatically (local
 default 1.33.x, CI 1.37.x via `.github/env`).

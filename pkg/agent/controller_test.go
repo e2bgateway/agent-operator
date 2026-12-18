@@ -396,3 +396,26 @@ func TestFirstAgentAdmittedAtAgentsLimit(t *testing.T) {
 			meta.IsStatusConditionTrue(got.Status.Conditions, agentv1alpha1.ConditionQuotaExceeded)
 	})
 }
+
+// The suite registers the agent controller without an event store
+// (EventAPIEnabled=false): a harness agent must surface HarnessReady=False
+// with reason EventAPIDisabled and status.harness.ready=false.
+func TestManagedAgentHarnessReadyEventAPIDisabled(t *testing.T) {
+	skipWithoutEnvtest(t)
+	a := testAgent()
+	a.Name = "harness-disabled"
+	a.Spec.Tools = nil
+	a.Spec.Harness = &agentv1alpha1.HarnessSpec{Version: "v1"}
+	require.NoError(t, k8sClient.Create(ctx, a))
+	nn := types.NamespacedName{Name: "harness-disabled", Namespace: "default"}
+	eventually(t, 15*time.Second, func() bool {
+		var got agentv1alpha1.ManagedAgent
+		if err := k8sClient.Get(ctx, nn, &got); err != nil {
+			return false
+		}
+		cond := meta.FindStatusCondition(got.Status.Conditions, agentv1alpha1.ConditionHarnessReady)
+		return got.Status.Harness != nil && !got.Status.Harness.Ready &&
+			got.Status.Harness.Version == "v1" &&
+			cond != nil && cond.Status == metav1.ConditionFalse && cond.Reason == "EventAPIDisabled"
+	})
+}

@@ -1,0 +1,199 @@
+// Copyright e2bgateway
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package harnessctrl
+
+import (
+	"slices"
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
+
+	agentctrl "github.com/e2bgateway/agent-operator/pkg/agent"
+	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
+	"github.com/e2bgateway/agent-operator/pkg/harness"
+	"github.com/e2bgateway/agent-operator/pkg/toolserver"
+)
+
+const (
+	// SessionLabel links harness children back to their AgentSession.
+	SessionLabel = "agent.managed.io/session"
+	// ConfigPath is the mounted harness config file (AGENT_CONFIG_PATH).
+	ConfigPath = "/etc/harness/config.yaml"
+
+	configVolumeName = "config"
+	configMountPath  = "/etc/harness"
+	healthzPort      = 8081
+)
+
+func nameFor(sessionName string) string { return sessionName + "-harness" }
+
+// HarnessName derives the per-session harness Pod/SA/Role/RoleBinding name.
+func HarnessName(s *agentv1alpha1.AgentSession) string { return nameFor(s.Name) }
+
+// ConfigMapName derives the per-session harness config ConfigMap name.
+func ConfigMapName(s *agentv1alpha1.AgentSession) string { return nameFor(s.Name) + "-config" }
+
+// BuiltinEndpoint delegates to the shared toolserver endpoint convention.
+func BuiltinEndpoint(namespace, name string) string {
+	return agentctrl.BuiltinEndpoint(namespace, name)
+}
+
+// RenderOptions carries AgentPolicy tool constraints into config rendering.
+// The zero value imposes no constraints.
+type RenderOptions struct {
+	AllowedTools []string
+	DeniedTools  []string
+}
+
+// BuildConfig renders the harness Config contract from the agent and its
+// resolved tools. The model API key stays env-only, never in the file.
+func BuildConfig(a *agentv1alpha1.ManagedAgent, tools []*agentv1alpha1.AgentTool, opts RenderOptions) (harness.Config, error) {
+	cfg := harness.Config{
+		SystemPrompt: a.Spec.SystemPrompt,
+		Model: harness.ModelConfig{
+			Name:     a.Spec.Model.Name,
+			Endpoint: a.Spec.Model.Endpoint,
+			Provider: a.Spec.Model.Provider,
+		},
+	}
+	if p := a.Spec.Model.Parameters; p != nil {
+		if p.Temperature != nil {
+			cfg.Model.Parameters.Temperature = *p.Temperature
+		}
+		if p.MaxOutputTokens != nil {
+			cfg.Model.Parameters.MaxOutputTokens = *p.MaxOutputTokens
+		}
+	}
+	if h := a.Spec.Harness; h != nil {
+		if h.MaxTurns != nil {
+			cfg.Harness.MaxTurns = *h.MaxTurns
+		}
+		if h.MaxDurationSeconds != nil {
+			cfg.Harness.MaxDurationSeconds = *h.MaxDurationSeconds
+		}
+	}
+	for _, t := range tools {
+		if t.Spec.Enabled != nil && !*t.Spec.Enabled {
+			continue
+		}
+		if len(opts.AllowedTools) > 0 && !slices.Contains(opts.AllowedTools, t.Name) {
+			continue
+		}
+		if slices.Contains(opts.DeniedTools, t.Name) {
+			continue
+		}
+		e := harness.ToolEntry{Name: t.Name, Type: t.Spec.Type}
+		switch {
+		case t.Spec.MCP != nil:
+			e.Endpoint = t.Spec.MCP.Endpoint
+		case t.Spec.HTTP != nil:
+			e.Endpoint = t.Spec.HTTP.URL
+			e.Method = t.Spec.HTTP.Method
+		case t.Spec.Builtin != nil:
+			// Runtime-facing identity is the canonical builtin name
+			// (underscores); the K8s resource name is RFC1123 (hyphens).
+			e.Name = t.Spec.Builtin.Name
+			e.Endpoint = BuiltinEndpoint(a.Namespace, t.Spec.Builtin.Name)
+			e.Method = "POST"
+		}
+		if t.Spec.InputSchema != nil {
+			e.InputSchema = t.Spec.InputSchema.Raw
+		} else if t.Spec.Builtin != nil {
+			e.InputSchema = toolserver.BuiltinSchemas[strings.ReplaceAll(t.Spec.Builtin.Name, "_", "-")]
+		}
+		cfg.Tools = append(cfg.Tools, e)
+	}
+	return cfg, nil
+}
+
+// BuildPod renders the per-session harness Pod: one container running the
+// harness image against the mounted config, restartPolicy OnFailure.
+func BuildPod(s *agentv1alpha1.AgentSession, a *agentv1alpha1.ManagedAgent, image, eventAPIURL, peerLabelKey, peerLabelValue string) *corev1.Pod {
+	name := HarnessName(s)
+	env := []corev1.EnvVar{
+		{Name: "EVENT_API_URL", Value: eventAPIURL},
+		{Name: "AGENT_SESSION_NAME", Value: s.Name},
+		{Name: "POD_NAMESPACE", ValueFrom: &corev1.EnvVarSource{
+			FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"},
+		}},
+		{Name: "AGENT_CONFIG_PATH", Value: ConfigPath},
+	}
+	if ref := a.Spec.Model.APIKeySecretRef; ref != nil {
+		env = append(env, corev1.EnvVar{
+			Name:      "AGENT_MODEL_API_KEY",
+			ValueFrom: &corev1.EnvVarSource{SecretKeyRef: ref},
+		})
+	}
+	return &corev1.Pod{
+		Name: name, Namespace: s.Namespace,
+		Labels: map[string]string{peerLabelKey: peerLabelValue, SessionLabel: s.Name},
+		Spec: corev1.PodSpec{
+			RestartPolicy:      corev1.RestartPolicyOnFailure,
+			ServiceAccountName: name,
+			Containers: []corev1.Container{{
+				Name:            "harness",
+				Image:           image,
+				ImagePullPolicy: corev1.PullIfNotPresent,
+				Env:             env,
+				Ports:           []corev1.ContainerPort{{Name: "healthz", ContainerPort: healthzPort}},
+				ReadinessProbe: &corev1.Probe{
+					HTTPGet: &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromInt32(healthzPort)},
+				},
+				VolumeMounts: []corev1.VolumeMount{{Name: configVolumeName, MountPath: configMountPath, ReadOnly: true}},
+			}},
+			Volumes: []corev1.Volume{{
+				Name:      configVolumeName,
+				ConfigMap: &corev1.ConfigMapVolumeSource{Name: ConfigMapName(s)},
+			}},
+		},
+	}
+}
+
+// BuildServiceAccount renders the per-session harness identity.
+func BuildServiceAccount(s *agentv1alpha1.AgentSession) *corev1.ServiceAccount {
+	return &corev1.ServiceAccount{Name: HarnessName(s), Namespace: s.Namespace}
+}
+
+// BuildRole grants the harness loop session reads plus spec/status writes
+// (activity touch, desiredState=Completed).
+func BuildRole(s *agentv1alpha1.AgentSession) *rbacv1.Role {
+	return &rbacv1.Role{
+		Name: HarnessName(s), Namespace: s.Namespace,
+		Rules: []rbacv1.PolicyRule{
+			{
+				APIGroups: []string{agentv1alpha1.GroupVersion.Group},
+				Resources: []string{"agentsessions"},
+				Verbs:     []string{"get", "list", "watch", "update", "patch"},
+			},
+			{
+				APIGroups: []string{agentv1alpha1.GroupVersion.Group},
+				Resources: []string{"agentsessions/status"},
+				Verbs:     []string{"get", "update", "patch"},
+			},
+		},
+	}
+}
+
+// BuildRoleBinding binds the harness ServiceAccount to its Role.
+func BuildRoleBinding(s *agentv1alpha1.AgentSession) *rbacv1.RoleBinding {
+	name := HarnessName(s)
+	return &rbacv1.RoleBinding{
+		Name: name, Namespace: s.Namespace,
+		RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: name},
+		Subjects: []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: name, Namespace: s.Namespace}},
+	}
+}

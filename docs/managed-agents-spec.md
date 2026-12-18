@@ -17,7 +17,7 @@ service:
 | Capability | Meaning | Project carrier |
 | --- | --- | --- |
 | Agent | declarative agent definition: runtime, model, tools, defaults | `ManagedAgent` |
-| Harness | platform-managed agent loop (turns, context, recovery, streaming) | `ManagedAgent.spec.harness` (reserved, Phase 3); independent AgentHarness CRD future |
+| Harness | platform-managed agent loop (turns, context, recovery, streaming) | `ManagedAgent.spec.harness` (inline image/limits wired via `pkg/harnessctrl`; context/recovery/streaming reserved); independent AgentHarness CRD future |
 | Environment | reusable execution boundary: sandbox blueprint, network, credentials, lifecycle | `AgentEnvironment` |
 | Session | long-lived, event-driven conversation/work context with declarative lifecycle | `AgentSession` (dual-track: legacy + event-mode) |
 | Events | durable, replayable transcript; append-only log + checkpoints + live stream | `pkg/events` + operator-managed `agent-event-api` (data plane) |
@@ -45,10 +45,14 @@ environmentRef (default environment for sessions); sessionDefaults
 (default AgentRuntime for task dispatch, §3); status
 phase/readyReplicas/currentRevision/conditions (incl. RuntimeReady).
 
-Reserved: harness (inline platform-harness config), harness.ref,
+Wired: harness inline image/maxTurns/maxDurationSeconds (per-session
+harness Pods, `pkg/harnessctrl`), model.provider/parameters (harness
+config), status.harness, condition HarnessReady.
+
+Reserved: harness.context/recovery/streaming, harness.ref,
 systemPromptRef, quotaRef (admission reads the namespace `default` quota),
-model.provider/parameters, status.harness/environment/endpoints, conditions
-HarnessReady/EnvironmentReady/ToolsReady/PolicyAccepted.
+status.environment/endpoints, conditions
+EnvironmentReady/ToolsReady/PolicyAccepted.
 
 Future: harness-only agents without `spec.image` (Phase 3); AgentHarness CRD.
 
@@ -171,9 +175,10 @@ The selection semantics are carried by additive fields:
    append).
 2. **`harness` set (inline)** → platform-harness mode: the platform runs the
    agent loop against the model API, consuming/producing session events.
-   *Reserved — Phase 3; the runtime (`pkg/harness`, `cmd/harness`) is
-   delivered and kind-e2e tested with manual provisioning, operator wiring
-   is PR2b. `harness.ref` points at a future AgentHarness CRD.*
+   The operator (`pkg/harnessctrl`) renders a per-session harness Pod +
+   identity + config from `spec.harness` and the agent controller reports
+   `status.harness` / `HarnessReady`; context/recovery/streaming fields
+   remain reserved. `harness.ref` points at a future AgentHarness CRD.
 3. **image only, no runtimeRef (the default)** → legacy-http: the user image
    implements the five-endpoint runtime contract (port 8080, config
    `/etc/agent/config.yaml`, sessions `/data/sessions`):

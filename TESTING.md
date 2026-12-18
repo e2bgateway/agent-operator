@@ -18,12 +18,14 @@ SSE handler tests. `pkg/sdk` (separate module) and
 
 ## envtest — real API server, no kubelet
 Controller reconcile integration tests. Binaries via setup-envtest
-(Makefile default `ENVTEST_K8S_VERSION=1.33.x`; CI uses 1.37.x). 8 suites:
+(Makefile default `ENVTEST_K8S_VERSION=1.33.x`; CI uses 1.37.x). 9 suites:
 `pkg/agent`, `pkg/tool`, `pkg/task` (legacy + event-mode session lifecycle,
 task session modes, event integration, runtimeRef dispatch),
 `pkg/governance`, `pkg/apiscompat` (CRD schema compatibility),
 `pkg/environment` (gates, NP ownership), `pkg/eventapi` (data-plane
-singleton rendering), `pkg/agentruntime` (Ready condition, watches).
+singleton rendering), `pkg/agentruntime` (Ready condition, watches),
+`pkg/harnessctrl` (per-session harness Pod/identity/config, terminal and
+delete cleanup, HarnessReady).
 
     make envtest
 

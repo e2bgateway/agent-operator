@@ -111,6 +111,8 @@ pkg/
                    runtimeRef/target resolution
   harness/         platform-harness agent loop (event-driven turns, tool
                    calls, limits/pause/completion) + runtime config loader
+  harnessctrl/     per-session harness Pod + identity + config reconciler
+                   (spec.harness; session ownerRef cascade)
   modeladapter/    Anthropic-compatible messages client (parameters,
                    tool_use) for the harness
   mockruntime/     in-process reference runtime for tests
@@ -179,7 +181,7 @@ controller behavior yet — the full list is in
 
 | Kind | Purpose | Key status |
 | --- | --- | --- |
-| ManagedAgent | agent workload definition (image, model, tools, sandbox, storage, policyRef, environmentRef, sessionDefaults, runtimeRef; harness, systemPromptRef/quotaRef reserved) | phase, readyReplicas, currentRevision, conditions (incl. RuntimeReady); harness/environment/endpoints summaries reserved |
+| ManagedAgent | agent workload definition (image, model, tools, sandbox, storage, policyRef, environmentRef, sessionDefaults, runtimeRef, harness inline image/limits; harness context/recovery/streaming, systemPromptRef/quotaRef reserved) | phase, readyReplicas, currentRevision, conditions (incl. RuntimeReady, HarnessReady), harness summary; environment/endpoints summaries reserved |
 | AgentRuntime | reusable runtime description: protocol (legacy-http/a2a/agentscope/custom), pod port or external endpoint (exactly one), per-protocol options, timeoutSeconds | conditions (Ready), observedGeneration |
 | AgentTool | tool registry entry: http / mcp / shell / builtin; enabled, approvalPolicy; version/capability/execution/audit recorded (capability/execution/audit not yet enforced) | ready, InvalidSpec condition; builtin policies rendered to toolserver config |
 | AgentTask | one-shot task: input (opaque RawExtension), retry, timeout, callback, environmentRef, execution (legacy / append-to-session / create-session, interrupt) | phase (Pending/Running/Succeeded/Failed/Timeout), attempts, output, usage, event pointers as output for session modes, conditions (QuotaExceeded/SessionNotRunning/EnvironmentNotReady/…) |
@@ -668,7 +670,10 @@ SearXNG via optional Secret/ConfigMap env refs; unconfigured → 503.
   `eventapi.Renderer` and injects
   `events.NewHTTPStore("http://agent-event-api.<ns>.svc:<port>")` into the
   session/task reconcilers. Invalid backend, postgres without a DSN Secret,
-  or a malformed `--event-api-peer-label` exit at startup.
+  or a malformed `--event-api-peer-label` exit at startup. With the store
+  enabled the manager also registers `harnessctrl.Reconciler` (per-session
+  harness Pods, §11) and passes `--harness-image` + event-store presence to
+  the agent reconciler for `HarnessReady`.
 
 ## 8. Deployment
 
@@ -697,16 +702,19 @@ storage), `dsnSecret` (Secret with key `dsn`, required for postgres), and
 `--event-store-dsn-secret`, `--event-api-disabled`, plus
 `--event-api-peer-label` (key=value operator pod label allowed ingress by the
 rendered NetworkPolicy; the chart wires it from the same name helper as the
-operator pod labels, honoring nameOverride). The memory backend keeps events
-in-process and offloaded payloads on an emptyDir: a single replica on one
-node — Pod restart loses events; use postgres for anything durable.
+operator pod labels, honoring nameOverride). Harness runtime: `harness.image`
+values feed `--harness-image`, the default image for agents whose
+`spec.harness.image` is empty (kind e2e overrides to `agent-harness:dev`).
+The memory backend keeps events in-process and offloaded payloads on an
+emptyDir: a single replica on one node — Pod restart loses events; use
+postgres for anything durable.
 
 ## 9. Testing strategy
 
 | Layer | Tooling | Scope |
 | --- | --- | --- |
 | Unit | go test | pure builders, dispatch logic, tool handlers, goruntime/metrics, session cleanup finalizer (delete/retain/CRD-absent/transient-error); runtime adapters + JobRegistry + protocol mocks, SDK (separate module), query-cli; events: shared store contract suite (memory always; postgres gated on EVENTS_POSTGRES_DSN), append-if-absent/replay, redaction, size limits + offload, HTTPStore (against a real httptest handler), event-api handler, eventapi singleton renderer |
-| Integration | envtest (setup-envtest; Makefile default 1.33.x, CI 1.37.x) | reconcilers against a real API server; sandbox status driven by hand; suites: pkg/agent, pkg/tool, pkg/task, pkg/governance, pkg/apiscompat (CRD schema: session, task/tool, agentruntime, environment, validation hardening), pkg/environment (gates, degraded → recovery, NP ownership/TOCTOU), pkg/eventapi (singleton rendering, ingress NP, image pinning), pkg/agentruntime (Ready condition, watches); session event-mode lifecycle (Starting → Running, pause/resume, cancel-over-quota, admission retention, expiry snapshot, reference loss) + task dispatch gating / session sandbox reuse / environmentRef template source; session lifecycle events + initialMessage enqueue + status pointers + EventStoreReady failure/recovery + retention sweep (running/terminal); task session modes (append-to-session/create-session/interrupt); runtimeRef dispatch (pod + external modes, annotation survival, assistant.message) |
+| Integration | envtest (setup-envtest; Makefile default 1.33.x, CI 1.37.x) | reconcilers against a real API server; sandbox status driven by hand; suites: pkg/agent, pkg/tool, pkg/task, pkg/governance, pkg/apiscompat (CRD schema: session, task/tool, agentruntime, environment, validation hardening), pkg/environment (gates, degraded → recovery, NP ownership/TOCTOU), pkg/eventapi (singleton rendering, ingress NP, image pinning), pkg/agentruntime (Ready condition, watches), pkg/harnessctrl (per-session harness Pod/identity/config, terminal/delete cleanup, steady-state UID, HarnessReady); session event-mode lifecycle (Starting → Running, pause/resume, cancel-over-quota, admission retention, expiry snapshot, reference loss) + task dispatch gating / session sandbox reuse / environmentRef template source; session lifecycle events + initialMessage enqueue + status pointers + EventStoreReady failure/recovery + retention sweep (running/terminal); task session modes (append-to-session/create-session/interrupt); runtimeRef dispatch (pod + external modes, annotation survival, assistant.message) |
 | e2e | kind + helm install + real images | 14 tests: task, session, pod-loss recovery, builtin tools, file tools, rollback, quota, sandboxed task, MCP adapter, event-mode (environment + session → Running on the real agent-sandbox controller; sandbox Pod environment label matched by the `<env>-egress` NetworkPolicy podSelector; event-api append/list/SSE via in-process port-forward; append-to-session task; pause/resume with lifecycle events in the store; initialMessage enqueued as user.message; desiredState=Completed → session.completed), native runtime dispatch (pod-mode legacy-http runtimeRef; external a2a/agentscope/custom runtimes on plain mock-runtime Deployments, assistant.message in the event store; custom fail injection → Failed) |
 
 The event-mode kind scenarios cover what envtest cannot: real sandbox Pod
@@ -1215,14 +1223,31 @@ mock model endpoint. The kind e2e `TestHarnessSession` provisions the PR2a
 harness shape manually (framework `ProvisionHarness`: ServiceAccount +
 agentsessions RBAC + ConfigMap + Deployment, all ownerRef'd to the session)
 and round-trips an append-to-session `user.message` through the mock LLM to
-`assistant.message` and maxTurns completion; PR2b's operator renders the
-same shape from `spec.harness`. Harness pods carry
+`assistant.message` and maxTurns completion. The operator renders the same
+contract from `spec.harness` (`pkg/harnessctrl`, below). Harness pods carry
 `app.kubernetes.io/name=agent-harness`, the peer label the event-api ingress
 NP admits from any session namespace (kind >= v0.24 enforces NPs).
 
+### Operator wiring (`pkg/harnessctrl`)
+
+The harness controller renders one workload per event-mode session whose
+agent sets `spec.harness`: Pod `<session>-harness` (restartPolicy OnFailure;
+the loop exits on terminal phases and the controller deletes the Pod),
+ServiceAccount/Role/RoleBinding `<session>-harness` (agentsessions
+get/list/watch/update/patch + status get/update/patch — the Loop uses
+Update, not patch-only) and ConfigMap `<session>-harness-config` (the
+harness Config rendered from the agent: systemPrompt, model
+name/endpoint/provider/parameters, tools, harness limits; the API key is
+env-only via `AGENT_MODEL_API_KEY` from `model.apiKeySecretRef`). All
+children carry a session controller ownerRef (cascade GC). Image:
+`spec.harness.image` or the operator `--harness-image` default (helm
+`harness.image`). The agent controller populates `status.harness`
+{ready,version} + `HarnessReady`: ready needs a configured image and the
+event store enabled (`EventAPIDisabled` / `ImageNotConfigured` otherwise).
+
 Conversation-state checkpoints (`checkpointEveryTurns`), streaming,
-context compaction and recovery remain unimplemented; `spec.harness`
-wiring (rendering this config + the harness Deployment) is PR2b.
+context compaction, recovery, harness-only agents (no `spec.image`) and
+harnessPods quota/policy enforcement remain unimplemented.
 
 ## 12. Compatibility guarantees
 

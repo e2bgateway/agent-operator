@@ -39,6 +39,7 @@ import (
 	"github.com/e2bgateway/agent-operator/pkg/eventapi"
 	"github.com/e2bgateway/agent-operator/pkg/events"
 	govctrl "github.com/e2bgateway/agent-operator/pkg/governance"
+	"github.com/e2bgateway/agent-operator/pkg/harnessctrl"
 	pkgruntime "github.com/e2bgateway/agent-operator/pkg/runtime"
 	taskctrl "github.com/e2bgateway/agent-operator/pkg/task"
 	toolctrl "github.com/e2bgateway/agent-operator/pkg/tool"
@@ -74,6 +75,7 @@ func main() {
 	eventStoreDSNSecret := flag.String("event-store-dsn-secret", "", "Secret (key \"dsn\") holding the event store DSN, mounted into event-api (required for postgres)")
 	eventAPIDisabled := flag.Bool("event-api-disabled", false, "disable the operator-managed event-api data plane (legacy behavior: controllers run without an event store)")
 	eventAPIPeerLabel := flag.String("event-api-peer-label", "app.kubernetes.io/name=agent-operator", "operator pod label (key=value) allowed ingress to event-api by the rendered NetworkPolicy; must match the operator pod labels (helm wires it from the same helper, honoring nameOverride)")
+	harnessImage := flag.String("harness-image", harnessctrl.DefaultImage, "default platform-harness image for agents whose spec.harness.image is empty")
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -134,7 +136,10 @@ func main() {
 		eventStore = events.NewHTTPStore(fmt.Sprintf("http://%s.%s.svc:%d", eventapi.Name, *eventAPINamespace, *eventAPIPort))
 	}
 
-	if err := (&agentctrl.ManagedAgentReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme(), RESTMapper: mgr.GetRESTMapper()}).SetupWithManager(mgr); err != nil {
+	if err := (&agentctrl.ManagedAgentReconciler{
+		Client: mgr.GetClient(), Scheme: mgr.GetScheme(), RESTMapper: mgr.GetRESTMapper(),
+		HarnessImage: *harnessImage, EventAPIEnabled: eventStore != nil,
+	}).SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to create controller", "controller", "ManagedAgent")
 		os.Exit(1)
 	}
@@ -145,6 +150,18 @@ func main() {
 	if err := (&taskctrl.AgentSessionReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme(), RESTMapper: mgr.GetRESTMapper(), Events: eventStore}).SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to create controller", "controller", "AgentSession")
 		os.Exit(1)
+	}
+	// Per-session harness pods need the event store; with the event API
+	// disabled the legacy runtime contract stays untouched.
+	if eventStore != nil {
+		if err := (&harnessctrl.Reconciler{
+			Client: mgr.GetClient(), Scheme: mgr.GetScheme(),
+			DefaultImage: *harnessImage,
+			EventAPIURL:  fmt.Sprintf("http://%s.%s.svc:%d", eventapi.Name, *eventAPINamespace, *eventAPIPort),
+		}).SetupWithManager(mgr); err != nil {
+			ctrl.Log.Error(err, "unable to create controller", "controller", "Harness")
+			os.Exit(1)
+		}
 	}
 	// One client shared by the legacy path and the registry's legacy adapter
 	// (same 10s timeout).

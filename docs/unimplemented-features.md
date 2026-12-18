@@ -14,17 +14,18 @@ boundary.
 
 ### Phase 3 — platform-harness
 
-- **platform-harness mode**: `ManagedAgent.spec.harness` (inline image,
-  maxTurns, maxDurationSeconds, context compaction, recovery, streaming) is
-  still reserved — the agent controller ignores it, `status.harness` /
-  `HarnessReady` are never populated, and `spec.image` remains required.
-  The harness runtime itself is delivered (`pkg/harness` + `cmd/harness`,
-  `agent-harness` image; see architecture §11 Platform harness) and exercised
-  on kind by `TestHarnessSession` (append-to-session user.message → mock LLM
-  → assistant.message → Completed; the framework provisions the harness
-  manually). Wiring `spec.harness` into the rendered config and a harness
-  Deployment is PR2b. `harness.ref` (a reusable AgentHarness CRD) is a
-  later-phase placeholder.
+- **platform-harness mode — operator wiring delivered**: `pkg/harnessctrl`
+  renders the per-session harness Pod + ServiceAccount/Role/RoleBinding +
+  config ConfigMap from `spec.harness` (image default: operator
+  `--harness-image`), and the agent controller populates `status.harness` /
+  `HarnessReady` (ready = image configured + event store enabled). The
+  runtime (`pkg/harness` + `cmd/harness`, `agent-harness` image; see
+  architecture §11 Platform harness) is exercised on kind by
+  `TestHarnessSession` (append-to-session user.message → mock LLM →
+  assistant.message → Completed). Still open: `spec.image` remains required
+  (harness-only agents), harnessPods quota + policy.harness enforcement,
+  context compaction, recovery, streaming. `harness.ref` (a reusable
+  AgentHarness CRD) is a later-phase placeholder.
 - **Anthropic model adapter — delivered**: `pkg/modeladapter` implements the
   Anthropic-compatible messages client (system prompt, parameters, tool_use
   aggregation) and `pkg/mockllm` is its test gateway; the harness config
@@ -121,12 +122,12 @@ additive.
 
 | Field | State |
 | --- | --- |
-| `ManagedAgent.spec.harness` (incl. `harness.ref`) | reserved (platform-harness, Phase 3); inline fields are the intended first path, `ref` a later CRD |
+| `ManagedAgent.spec.harness` (incl. `harness.ref`) | image/maxTurns/maxDurationSeconds wired (per-session harness Pods, `pkg/harnessctrl`); context/recovery/streaming reserved; `ref` a later CRD |
 | `ManagedAgent.spec.systemPromptRef` | reserved — config rendering reads only `spec.systemPrompt` |
 | `ManagedAgent.spec.quotaRef` | recorded for governance; admission always reads the namespace's `default` AgentQuota |
-| `ManagedAgent.status.harness` / `.environment` / `.endpoints` | never populated |
-| Conditions `HarnessReady` / `EnvironmentReady` / `ToolsReady` / `PolicyAccepted` | constants declared, never set |
-| `ManagedAgent.spec.model.provider` / `.parameters` | recorded + snapshotted; runtime config carries only the model name |
+| `ManagedAgent.status.harness` / `.environment` / `.endpoints` | `status.harness` populated by the agent controller; `.environment` / `.endpoints` never populated |
+| Conditions `HarnessReady` / `EnvironmentReady` / `ToolsReady` / `PolicyAccepted` | `HarnessReady` set by the agent controller; the rest never set |
+| `ManagedAgent.spec.model.provider` / `.parameters` | recorded + snapshotted; the harness config renders them, the legacy runtime config carries only the model name |
 | `ManagedAgent.spec.storage.retainOnDelete` | inert: the session PVC always carries a controller ownerReference and is garbage-collected with the agent |
 | `AgentSession.spec.execution.mode` / `.streamProtocol` | inert (PR2): presence of `execution` opts into event-mode, but mode (sync/asynchronous) and streamProtocol do not change behavior. The other sub-fields are honored: autoStart=false publishes Paused (session.paused) until first task activity; interruptible=false fails interrupt tasks terminally ("session is not interruptible"); resumable=false holds Paused until task activity in all configurations (explicit-resume wake disabled; pause or spec-change clears pre-pause activity) — wake-on-task still resumes |
 | `AgentSession.spec.retention` | `eventRetentionSeconds` enforced: per-pass `DeleteOlderThan` sweep on event-mode sessions (cadence clamp(retention/4, 10s, 5min), terminal short-circuits included; failure logs + 30s retry, never demotes the phase, status pointers never rewritten); legacy sessions never swept; `artifactRetentionSeconds` reserved (independent window, no artifact enumeration) |
