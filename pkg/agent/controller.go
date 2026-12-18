@@ -141,12 +141,24 @@ func (r *ManagedAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 	}
 
-	// Creation gate: only agents without a StatefulSet yet consume quota;
-	// existing agents keep reconciling even when the namespace is over budget.
-	// Harness-only agents have no StatefulSet and re-run the gate every
-	// reconcile; the add=0 semantics below keep them unblocked at the limit.
-	var existing appsv1.StatefulSet
-	if err := r.Client.Get(ctx, req.NamespacedName, &existing); apierrors.IsNotFound(err) {
+	// Creation gate: only agents without a revision yet consume quota;
+	// admitted agents (image or harness-only) keep reconciling even when the
+	// namespace is over budget. CurrentRevision is the fast path; the
+	// revision List covers a status reset with revisions still retained.
+	admitted := a.Status.CurrentRevision != 0
+	if !admitted {
+		var revs agentv1alpha1.AgentRevisionList
+		if err := r.Client.List(ctx, &revs, client.InNamespace(a.Namespace)); err != nil {
+			return ctrl.Result{}, err
+		}
+		for _, rev := range revs.Items {
+			if rev.Spec.AgentRef.Name == a.Name {
+				admitted = true
+				break
+			}
+		}
+	}
+	if !admitted {
 		// addAgents=0: aggregateUsage already counts this agent (it exists
 		// before its own reconcile), so adding 1 would admit only hard-1.
 		if allowed, reason, qerr := governance.CheckQuota(ctx, r.Client, a.Namespace, 0, 0, 0); qerr != nil {
@@ -166,8 +178,6 @@ func (r *ManagedAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			}
 			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 		}
-	} else if err != nil {
-		return ctrl.Result{}, err
 	}
 	meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionQuotaExceeded)
 
@@ -232,6 +242,12 @@ func (r *ManagedAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			}
 			return controllerutil.SetControllerReference(&a, pvc, r.Scheme)
 		}); err != nil {
+			return ctrl.Result{}, err
+		}
+	} else if a.Spec.Harness != nil {
+		// spec.image was removed from an image+harness agent: delete the
+		// orphaned runtime children; harness config and revisions stay.
+		if err := r.deleteRuntimeChildren(ctx, &a); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -334,6 +350,23 @@ func (r *ManagedAgentReconciler) applySSA(ctx context.Context, a *agentv1alpha1.
 	}
 	//nolint:staticcheck // SA1019: client.Apply SSA patch is the established path on controller-runtime v0.25.3; migrating to Client.Apply is out of scope here.
 	return r.Client.Patch(ctx, obj, client.Apply, client.FieldOwner("agent-operator"), client.ForceOwnership)
+}
+
+// deleteRuntimeChildren removes the runtime workload (StatefulSet, both
+// Services, session PVC) of an agent that dropped spec.image. NotFound is
+// ignored so the cleanup is idempotent.
+func (r *ManagedAgentReconciler) deleteRuntimeChildren(ctx context.Context, a *agentv1alpha1.ManagedAgent) error {
+	for _, obj := range []client.Object{
+		BuildStatefulSet(a),
+		BuildHeadlessService(a),
+		BuildService(a),
+		BuildPVC(a),
+	} {
+		if err := r.Client.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+	return nil
 }
 
 // mapRuntimeToAgents wakes the agents referencing a changed AgentRuntime, so

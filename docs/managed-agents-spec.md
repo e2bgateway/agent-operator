@@ -197,8 +197,10 @@ The selection semantics are carried by additive fields:
    reference implementation. Dispatch is byte-identical to pre-2.5.
 
 `spec.image` is optional since Phase 3: a spec-level CEL rule requires at
-least one of image or harness. Legacy image-only objects validate and
-render unchanged.
+least one of non-empty image or harness (`image: ""` without harness is
+rejected). Legacy image-only objects validate and render unchanged.
+Removing `spec.image` from an image+harness agent deletes the orphaned
+runtime StatefulSet/Services/PVC; harness config and revisions stay.
 
 ## 4. Session state machine (as implemented)
 
@@ -514,7 +516,7 @@ API is a separate stateless data-plane process with its own image
 3. **Legacy AgentTask contract** — POST /tasks → poll → callback/finalizer/
    retry/timeout unchanged; `spec.input` stays opaque RawExtension.
 4. **`ManagedAgent.spec.image` is optional since Phase 3** — CEL requires
-   image or harness; legacy image-only objects are unchanged.
+   non-empty image or harness; legacy image-only objects are unchanged.
 5. **`AgentPolicy.spec.egress` stays `[]EgressRule`** (CIDR); domains via the
    additive `allowedEgressDomains` field.
 6. **KAL conventions** — durations `*Seconds int64` (no metav1.Duration/"2h"

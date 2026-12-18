@@ -17,6 +17,9 @@ package apiscompat
 import (
 	"testing"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 )
 
@@ -194,6 +197,57 @@ func TestManagedAgentSchema(t *testing.T) {
 	} {
 		t.Run(tc.Scenario, func(t *testing.T) {
 			createSchemaObject(t, tc.Build(), tc.ExpectInvalid)
+		})
+	}
+}
+
+// TestManagedAgentEmptyImageCEL pins the non-empty image CEL rule with raw
+// unstructured objects: the typed client's omitempty drops image:"" before
+// it reaches the API server, so only a raw map exercises the empty string.
+func TestManagedAgentEmptyImageCEL(t *testing.T) {
+	skipWithoutEnvtest(t)
+	for _, tc := range []struct {
+		Scenario      string
+		Name          string
+		Harness       bool
+		ExpectInvalid bool
+	}{
+		{
+			Scenario:      "empty image without harness rejected",
+			Name:          "empty-image-no-harness",
+			ExpectInvalid: true,
+		},
+		{
+			Scenario: "empty image with harness admitted",
+			Name:     "empty-image-harness",
+			Harness:  true,
+		},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			spec := map[string]any{
+				"image": "",
+				"model": map[string]any{"endpoint": "http://m:8000/v1", "name": "test"},
+			}
+			if tc.Harness {
+				spec["harness"] = map[string]any{"image": "harness:1"}
+			}
+			u := &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "agent.managed.io/v1alpha1",
+				"kind":       "ManagedAgent",
+				"metadata":   map[string]any{"name": tc.Name, "namespace": "default"},
+				"spec":       spec,
+			}}
+			err := k8sClient.Create(ctx, u)
+			if tc.ExpectInvalid {
+				if !apierrors.IsInvalid(err) {
+					t.Fatalf("expected Invalid rejection, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("must be accepted: %v", err)
+			}
+			cleanupObject(t, u)
 		})
 	}
 }

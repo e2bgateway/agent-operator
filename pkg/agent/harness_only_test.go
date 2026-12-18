@@ -158,3 +158,96 @@ func TestHarnessOnlyAgentAtQuotaLimitStaysReady(t *testing.T) {
 	require.Nil(t, meta.FindStatusCondition(got.Status.Conditions, agentv1alpha1.ConditionQuotaExceeded))
 }
 
+// Removing spec.image from an image+harness agent deletes the orphaned
+// runtime children (StatefulSet, both Services, session PVC); the harness
+// ConfigMap, revision and ready status stay intact.
+func TestImageRemovedDeletesRuntimeChildren(t *testing.T) {
+	s := harnessOnlyScheme(t)
+	a := harnessOnlyAgent("image-removed")
+	a.Spec.Image = "mock-runtime:dev"
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(a).WithStatusSubresource(a).Build()
+	r := &ManagedAgentReconciler{Client: c, Scheme: s, EventAPIEnabled: true}
+	nn := types.NamespacedName{Name: a.Name, Namespace: a.Namespace}
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: nn})
+	require.NoError(t, err)
+	var sts appsv1.StatefulSet
+	require.NoError(t, c.Get(context.Background(), nn, &sts))
+
+	require.NoError(t, c.Get(context.Background(), nn, a))
+	a.Spec.Image = ""
+	require.NoError(t, c.Update(context.Background(), a))
+	_, err = r.Reconcile(context.Background(), ctrl.Request{NamespacedName: nn})
+	require.NoError(t, err)
+
+	for _, obj := range []client.Object{
+		&appsv1.StatefulSet{},
+		&corev1.Service{},
+	} {
+		err := c.Get(context.Background(), nn, obj)
+		require.True(t, apierrors.IsNotFound(err), "orphaned runtime child must be deleted: %T", obj)
+	}
+	var hsvc corev1.Service
+	err = c.Get(context.Background(), types.NamespacedName{Name: a.Name + "-headless", Namespace: a.Namespace}, &hsvc)
+	require.True(t, apierrors.IsNotFound(err), "orphaned headless Service must be deleted")
+	var pvc corev1.PersistentVolumeClaim
+	err = c.Get(context.Background(), types.NamespacedName{Name: PVCName(a), Namespace: a.Namespace}, &pvc)
+	require.True(t, apierrors.IsNotFound(err), "orphaned session PVC must be deleted")
+
+	var cm corev1.ConfigMap
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: ConfigMapName(a), Namespace: a.Namespace}, &cm))
+	var got agentv1alpha1.ManagedAgent
+	require.NoError(t, c.Get(context.Background(), nn, &got))
+	require.Equal(t, agentv1alpha1.PhaseReady, got.Status.Phase)
+	require.True(t, meta.IsStatusConditionTrue(got.Status.Conditions, agentv1alpha1.ConditionHarnessReady))
+	require.NotNil(t, got.Status.Harness)
+	require.True(t, got.Status.Harness.Ready)
+}
+
+// An admitted harness-only agent (revision exists) skips the creation quota
+// gate: a namespace that later goes over budget must not flip it Degraded.
+func TestHarnessOnlyAgentOverBudgetAfterAdmissionStaysReady(t *testing.T) {
+	s := harnessOnlyScheme(t)
+	a := harnessOnlyAgent("admitted-then-over")
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(a).WithStatusSubresource(a).Build()
+	r := &ManagedAgentReconciler{Client: c, Scheme: s, EventAPIEnabled: true}
+	nn := types.NamespacedName{Name: a.Name, Namespace: a.Namespace}
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: nn})
+	require.NoError(t, err)
+
+	// Namespace goes over budget after admission: a second agent plus a
+	// hard.agents=1 quota put used.Agents=2 > 1.
+	require.NoError(t, c.Create(context.Background(), harnessOnlyAgent("later-agent")))
+	q := &agentv1alpha1.AgentQuota{
+		Name: "default", Namespace: "default",
+		Spec: agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{Agents: 1}},
+	}
+	require.NoError(t, c.Create(context.Background(), q))
+	_, err = r.Reconcile(context.Background(), ctrl.Request{NamespacedName: nn})
+	require.NoError(t, err)
+
+	var got agentv1alpha1.ManagedAgent
+	require.NoError(t, c.Get(context.Background(), nn, &got))
+	require.Equal(t, agentv1alpha1.PhaseReady, got.Status.Phase)
+	require.Nil(t, meta.FindStatusCondition(got.Status.Conditions, agentv1alpha1.ConditionQuotaExceeded))
+}
+
+// A NEW harness-only agent (no revision yet) over budget is still denied by
+// the creation gate: Degraded + QuotaExceeded.
+func TestNewHarnessOnlyAgentOverBudgetDenied(t *testing.T) {
+	s := harnessOnlyScheme(t)
+	a := harnessOnlyAgent("new-over-budget")
+	other := harnessOnlyAgent("existing-agent")
+	q := &agentv1alpha1.AgentQuota{
+		Name: "default", Namespace: "default",
+		Spec: agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{Agents: 1}},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(a, other, q).WithStatusSubresource(a).Build()
+	r := &ManagedAgentReconciler{Client: c, Scheme: s, EventAPIEnabled: true}
+	nn := types.NamespacedName{Name: a.Name, Namespace: a.Namespace}
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: nn})
+	require.NoError(t, err)
+	var got agentv1alpha1.ManagedAgent
+	require.NoError(t, c.Get(context.Background(), nn, &got))
+	require.Equal(t, agentv1alpha1.PhaseDegraded, got.Status.Phase)
+	require.True(t, meta.IsStatusConditionTrue(got.Status.Conditions, agentv1alpha1.ConditionQuotaExceeded))
+}

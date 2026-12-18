@@ -217,12 +217,16 @@ Reconcile order (`controller.go`):
 3. **Policy resolution** — `spec.policyRef` supplies AllowedTools /
    DeniedTools / OutputFilter / ResourceCaps. A missing policy imposes no
    constraints (no condition surfaced).
-4. **Creation-only quota gate** — only agents without a StatefulSet yet
-   consume quota (`CheckQuota(addAgents=0, addTasks=0)`: the agent already
-   exists in the aggregation). Existing agents keep reconciling over budget.
-   Denied → Degraded + QuotaExceeded, 30s requeue.
+4. **Creation-only quota gate** — only agents without a revision yet
+   (`status.currentRevision` unset and no AgentRevision retained) consume
+   quota (`CheckQuota(addAgents=0, addTasks=0)`: the agent already exists in
+   the aggregation). Admitted agents — image or harness-only — keep
+   reconciling over budget. Denied → Degraded + QuotaExceeded, 30s requeue.
 5. **Children** — ConfigMap (runtime config) always; harness-only agents
    (no `spec.image`) stop here plus revisions — no runtime workload.
+   Removing `spec.image` from an image+harness agent deletes the orphaned
+   runtime children (StatefulSet, both Services, session PVC); the harness
+   ConfigMap and revisions stay.
    Otherwise session PVC via CreateOrUpdate (PVC spec is immutable:
    populated only on create); StatefulSet and both Services (headless +
    ClusterIP) via server-side apply
@@ -1256,14 +1260,16 @@ labeled `app.kubernetes.io/name=agent-harness` and gates Pod creation
 running). `policy.harness.allowedImages` is a prefix whitelist on the
 resolved image (rejected → no Pod), `maxTurns` caps the rendered config at
 min(spec, policy), and `maxToolCalls` is recorded for harness-side
-enforcement (later task). Harness-only agents re-run the agent creation
-quota gate every reconcile (no StatefulSet marks them existing); the gate
-adds 0 for the caller, so usage at exactly the limit never blocks them.
+enforcement (later task). The agent creation quota gate is keyed on
+revision admission (§4 step 4): admitted harness-only agents skip it and
+keep reconciling over budget; new agents are gated with add=0, so usage at
+exactly the limit never blocks them.
 
 Harness-only agents (no `spec.image`) are admitted since Phase 3: CEL
-requires image or harness, and the agent controller skips the runtime
-StatefulSet/Services/PVC — ConfigMap + revisions still render and the
-Ready phase gates on HarnessReady. Conversation-state checkpoints
+requires non-empty image or harness, and the agent controller skips the
+runtime StatefulSet/Services/PVC — ConfigMap + revisions still render and
+the Ready phase gates on HarnessReady. Removing `spec.image` from an
+image+harness agent deletes the orphaned runtime children (§4 step 5). Conversation-state checkpoints
 (`checkpointEveryTurns`), streaming, context compaction and recovery
 remain unimplemented.
 

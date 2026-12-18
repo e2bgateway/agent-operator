@@ -448,8 +448,8 @@ spec:
             - model
             type: object
             x-kubernetes-validations:
-            - message: at least one of image or harness must be set
-              rule: has(self.image) || has(self.harness)
+            - message: at least one of non-empty image or harness must be set
+              rule: (has(self.image) && self.image != '') || has(self.harness)
           status:
             description: status reports the observed agent state.
             properties:
