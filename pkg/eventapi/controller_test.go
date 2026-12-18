@@ -170,10 +170,12 @@ func TestEnsureCreatesDeploymentAndService(t *testing.T) {
 }
 
 // TestEnsureIngressNetworkPolicy: the renderer applies <name>-ingress
-// allowing ingress only from operator pods (default label
+// allowing ingress from operator pods (default label
 // app.kubernetes.io/name=agent-operator) in the peer namespace (default:
-// the target namespace) on the listen port (TCP). The Event API is
-// unauthenticated until Phase 4; this NP is the pre-Phase-4 network boundary.
+// the target namespace) and from platform-harness pods
+// (app.kubernetes.io/name=agent-harness) in any session namespace, on the
+// listen port (TCP). The Event API is unauthenticated until Phase 4; this NP
+// is the pre-Phase-4 network boundary.
 func TestEnsureIngressNetworkPolicy(t *testing.T) {
 	skipWithoutEnvtest(t)
 	ns := newTestNamespace(t)
@@ -187,12 +189,18 @@ func TestEnsureIngressNetworkPolicy(t *testing.T) {
 	assert.Equal(t, []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}, np.Spec.PolicyTypes)
 	require.Len(t, np.Spec.Ingress, 1)
 	rule := np.Spec.Ingress[0]
-	require.Len(t, rule.From, 1)
+	require.Len(t, rule.From, 2)
 	require.NotNil(t, rule.From[0].PodSelector)
 	assert.Equal(t, map[string]string{"app.kubernetes.io/name": "agent-operator"}, rule.From[0].PodSelector.MatchLabels)
 	require.NotNil(t, rule.From[0].NamespaceSelector, "peer namespace must be pinned explicitly (operator ns may differ from the event-api ns)")
 	assert.Equal(t, map[string]string{"kubernetes.io/metadata.name": ns}, rule.From[0].NamespaceSelector.MatchLabels)
 	assert.Nil(t, rule.From[0].IPBlock)
+	// Harness pods run in session namespaces: the label selects them cluster-wide.
+	require.NotNil(t, rule.From[1].PodSelector)
+	assert.Equal(t, map[string]string{"app.kubernetes.io/name": "agent-harness"}, rule.From[1].PodSelector.MatchLabels)
+	require.NotNil(t, rule.From[1].NamespaceSelector)
+	assert.Empty(t, rule.From[1].NamespaceSelector.MatchLabels, "empty namespace selector admits harness pods in any session namespace")
+	assert.Nil(t, rule.From[1].IPBlock)
 	require.Len(t, rule.Ports, 1)
 	require.NotNil(t, rule.Ports[0].Protocol)
 	assert.Equal(t, corev1.ProtocolTCP, *rule.Ports[0].Protocol)
@@ -209,21 +217,24 @@ func TestEnsureIngressNetworkPolicyCustomPeer(t *testing.T) {
 	ns := newTestNamespace(t)
 	peerNS := newTestNamespace(t)
 	opts := Options{
-		Image:          "example.test/agent-event-api:v9",
-		Namespace:      ns,
-		PeerLabelKey:   "app.kubernetes.io/name",
-		PeerLabelValue: "renamed-operator",
-		PeerNamespace:  peerNS,
+		Image:                 "example.test/agent-event-api:v9",
+		Namespace:             ns,
+		PeerLabelKey:          "app.kubernetes.io/name",
+		PeerLabelValue:        "renamed-operator",
+		PeerNamespace:         peerNS,
+		HarnessPeerLabelKey:   "app.kubernetes.io/component",
+		HarnessPeerLabelValue: "renamed-harness",
 	}
 	require.NoError(t, Ensure(ctx, k8sClient, opts))
 
 	np := getNetworkPolicy(t, ns)
 	rule := np.Spec.Ingress[0]
-	require.Len(t, rule.From, 1)
+	require.Len(t, rule.From, 2)
 	require.NotNil(t, rule.From[0].PodSelector)
 	assert.Equal(t, map[string]string{"app.kubernetes.io/name": "renamed-operator"}, rule.From[0].PodSelector.MatchLabels)
 	require.NotNil(t, rule.From[0].NamespaceSelector)
 	assert.Equal(t, map[string]string{"kubernetes.io/metadata.name": peerNS}, rule.From[0].NamespaceSelector.MatchLabels)
+	assert.Equal(t, map[string]string{"app.kubernetes.io/component": "renamed-harness"}, rule.From[1].PodSelector.MatchLabels)
 
 	// Drift: widen the peer to another label and namespace; re-apply must
 	// restore the configured peer identity (SSA field ownership).
@@ -234,6 +245,7 @@ func TestEnsureIngressNetworkPolicyCustomPeer(t *testing.T) {
 	np = getNetworkPolicy(t, ns)
 	assert.Equal(t, map[string]string{"app.kubernetes.io/name": "renamed-operator"}, np.Spec.Ingress[0].From[0].PodSelector.MatchLabels)
 	assert.Equal(t, map[string]string{"kubernetes.io/metadata.name": peerNS}, np.Spec.Ingress[0].From[0].NamespaceSelector.MatchLabels)
+	assert.Equal(t, map[string]string{"app.kubernetes.io/component": "renamed-harness"}, np.Spec.Ingress[0].From[1].PodSelector.MatchLabels)
 }
 
 // TestPeerOptionsDefaults: peer identity defaults to
@@ -246,11 +258,16 @@ func TestPeerOptionsDefaults(t *testing.T) {
 	assert.Equal(t, "app.kubernetes.io/name", d.PeerLabelKey)
 	assert.Equal(t, "agent-operator", d.PeerLabelValue)
 	assert.Equal(t, DefaultNamespace, d.PeerNamespace)
+	assert.Equal(t, "app.kubernetes.io/name", d.HarnessPeerLabelKey)
+	assert.Equal(t, HarnessPeerName, d.HarnessPeerLabelValue)
 
-	custom := Options{Namespace: "events-ns", PeerLabelKey: "team.io/app", PeerLabelValue: "ops", PeerNamespace: "operator-ns"}.withDefaults()
+	custom := Options{Namespace: "events-ns", PeerLabelKey: "team.io/app", PeerLabelValue: "ops", PeerNamespace: "operator-ns",
+		HarnessPeerLabelKey: "team.io/component", HarnessPeerLabelValue: "runner"}.withDefaults()
 	assert.Equal(t, "team.io/app", custom.PeerLabelKey)
 	assert.Equal(t, "ops", custom.PeerLabelValue)
 	assert.Equal(t, "operator-ns", custom.PeerNamespace)
+	assert.Equal(t, "team.io/component", custom.HarnessPeerLabelKey)
+	assert.Equal(t, "runner", custom.HarnessPeerLabelValue)
 
 	// Unset peer namespace falls back to the (defaulted) target namespace.
 	assert.Equal(t, "events-ns", Options{Namespace: "events-ns"}.withDefaults().PeerNamespace)

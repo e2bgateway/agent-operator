@@ -148,6 +148,7 @@
     "jsontags",
     "keepalive",
     "kerrors",
+    "kindnet",
     "kindnetd",
     "klog",
     "kubeapilinter",

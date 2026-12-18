@@ -171,7 +171,9 @@ The selection semantics are carried by additive fields:
    append).
 2. **`harness` set (inline)** → platform-harness mode: the platform runs the
    agent loop against the model API, consuming/producing session events.
-   *Reserved — Phase 3; `harness.ref` points at a future AgentHarness CRD.*
+   *Reserved — Phase 3; the runtime (`pkg/harness`, `cmd/harness`) is
+   delivered and kind-e2e tested with manual provisioning, operator wiring
+   is PR2b. `harness.ref` points at a future AgentHarness CRD.*
 3. **image only, no runtimeRef (the default)** → legacy-http: the user image
    implements the five-endpoint runtime contract (port 8080, config
    `/etc/agent/config.yaml`, sessions `/data/sessions`):
@@ -475,11 +477,13 @@ API is a separate stateless data-plane process with its own image
 - Controllers use `events.HTTPStore` against
   `http://agent-event-api.<ns>.svc:<port>`; tests inject a memory store.
   `--event-api-disabled` → Events=nil everywhere, no data plane (legacy).
-- Ingress boundary: `agent-event-api-ingress` NP admits only pods with the
+- Ingress boundary: `agent-event-api-ingress` NP admits pods with the
   configured operator label (`--event-api-peer-label`, helm wires the name
   helper so nameOverride stays consistent) in the operator's own namespace
-  (which may differ from the event-api namespace), on the listen port only.
-  kindnetd does not enforce NPs; port-forward bypasses via the kubelet.
+  (which may differ from the event-api namespace) plus harness pods
+  (`app.kubernetes.io/name=agent-harness`) in any namespace, on the listen
+  port only. kind >= v0.24 enforces NPs; port-forward bypasses via the
+  kubelet.
 - Helm values `eventAPI.enabled/image/backend/dsnSecret/port` map 1:1 to
   operator flags; the chart renders no data-plane objects itself.
 - Durability: memory backend + emptyDir offload = single-node, volatile;

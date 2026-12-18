@@ -18,10 +18,13 @@ boundary.
   maxTurns, maxDurationSeconds, context compaction, recovery, streaming) is
   still reserved — the agent controller ignores it, `status.harness` /
   `HarnessReady` are never populated, and `spec.image` remains required.
-  The harness runtime itself now exists (`pkg/harness`, see architecture
-  §11 Platform harness); wiring `spec.harness` into the rendered config and
-  a harness Deployment is PR2b. `harness.ref` (a reusable AgentHarness CRD)
-  is a later-phase placeholder.
+  The harness runtime itself is delivered (`pkg/harness` + `cmd/harness`,
+  `agent-harness` image; see architecture §11 Platform harness) and exercised
+  on kind by `TestHarnessSession` (append-to-session user.message → mock LLM
+  → assistant.message → Completed; the framework provisions the harness
+  manually). Wiring `spec.harness` into the rendered config and a harness
+  Deployment is PR2b. `harness.ref` (a reusable AgentHarness CRD) is a
+  later-phase placeholder.
 - **Anthropic model adapter — delivered**: `pkg/modeladapter` implements the
   Anthropic-compatible messages client (system prompt, parameters, tool_use
   aggregation) and `pkg/mockllm` is its test gateway; the harness config
@@ -171,13 +174,14 @@ Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
   retry window, then skip-on-full applies — skipped events are recoverable
   via afterSequence replay, never silently lost from the store. Timestamps
   round-trip at microsecond (TIMESTAMPTZ) precision.
-- **kindnetd does not enforce NetworkPolicies**: in kind e2e the event-api
-  ingress boundary (and any egress NP) is not actually enforced.
-  kubectl/client-go port-forward traverses the kubelet and is unaffected by
-  the ingress NP anywhere.
+- **kind enforces NetworkPolicies since v0.24** (kube-network-policies in
+  kindnet): the kind e2e exercises the event-api ingress boundary and egress
+  NPs for real. kubectl/client-go port-forward traverses the kubelet and is
+  unaffected by the ingress NP anywhere.
 - **External Event API clients need port-forward until Phase 4**: the ingress
-  NP admits only the configured operator pods; there is no authentication
-  story for external clients yet, so no external ingress is rendered.
+  NP admits only the configured operator pods and labeled harness pods;
+  there is no authentication story for external clients yet, so no external
+  ingress is rendered.
 - **AgentPolicy NP cleanup is single-policy scoped**: the policy controller
   deletes any unmatched `*-egress` NetworkPolicy in the namespace
   (environment-labeled NPs exempt). Multiple policies per namespace can

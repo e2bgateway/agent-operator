@@ -962,14 +962,15 @@ still applies) — a declared boundary.
 No authentication until Phase 4 (capability tokens); the rendered
 `agent-event-api-ingress` NetworkPolicy is the boundary until then — the
 DELETE events route is a destructive surface under that same NP-only
-boundary. Only
-pods carrying the configured operator label
+boundary. Pods carrying the configured operator label
 (`--event-api-peer-label`, default `app.kubernetes.io/name=agent-operator`)
 in the configured peer namespace (the operator's own POD_NAMESPACE, which
-may differ from `--event-api-namespace`) may reach the listen port/TCP.
-kindnetd does not enforce NetworkPolicies, and kubectl/client-go port-forward
-traverses the kubelet, so neither is affected by this NP. External clients
-need port-forward until Phase 4.
+may differ from `--event-api-namespace`), plus platform-harness pods
+(`app.kubernetes.io/name=agent-harness`) in any session namespace, may reach
+the listen port/TCP. kind >= v0.24 enforces NetworkPolicies by default
+(kube-network-policies in kindnet); kubectl/client-go port-forward traverses
+the kubelet and is unaffected by this NP. External clients need port-forward
+until Phase 4.
 
 `cmd/event-api` flags: `--bind-address` (:8082), `--store-backend`
 (memory|postgres), `--store-dsn` / `--store-dsn-file` (mounted Secret),
@@ -1204,6 +1205,20 @@ is the test gateway).
   (poll until Running/Cancelled; mid-turn pause is not yet handled);
   `desiredState=Cancelled`/`Completed` or a terminal phase exits. A
   deleted+recreated session (UID mismatch) exits.
+
+The `cmd/harness` binary (`agent-harness` image) runs one Loop per pod:
+config/event-API/session/namespace come from `AGENT_CONFIG_PATH`,
+`EVENT_API_URL`, `AGENT_SESSION_NAME`, `POD_NAMESPACE` (or flags), healthz
+serves on `--addr` (default `:8081`), Kubernetes access is in-cluster.
+`--mock-llm`/`--mock-text` instead serve the `pkg/mockllm` gateway — the e2e
+mock model endpoint. The kind e2e `TestHarnessSession` provisions the PR2a
+harness shape manually (framework `ProvisionHarness`: ServiceAccount +
+agentsessions RBAC + ConfigMap + Deployment, all ownerRef'd to the session)
+and round-trips an append-to-session `user.message` through the mock LLM to
+`assistant.message` and maxTurns completion; PR2b's operator renders the
+same shape from `spec.harness`. Harness pods carry
+`app.kubernetes.io/name=agent-harness`, the peer label the event-api ingress
+NP admits from any session namespace (kind >= v0.24 enforces NPs).
 
 Conversation-state checkpoints (`checkpointEveryTurns`), streaming,
 context compaction and recovery remain unimplemented; `spec.harness`

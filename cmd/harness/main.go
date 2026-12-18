@@ -14,6 +14,7 @@
 
 // harness runs one platform-harness agent loop (pkg/harness) against the
 // Event API and the in-cluster Kubernetes API; the operator renders its Pod.
+// With --mock-llm it instead serves the pkg/mockllm gateway (e2e mock model).
 package main
 
 import (
@@ -37,15 +38,23 @@ import (
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 	"github.com/e2bgateway/agent-operator/pkg/events"
 	"github.com/e2bgateway/agent-operator/pkg/harness"
+	"github.com/e2bgateway/agent-operator/pkg/mockllm"
 )
 
 func main() {
 	addr := flag.String("addr", ":8081", "healthz listen address")
+	mockLLM := flag.Bool("mock-llm", false, "serve the mock LLM gateway (pkg/mockllm) instead of the harness loop")
+	mockText := flag.String("mock-text", "hello from the mock model", "canned assistant reply text for --mock-llm")
 	configPath := flag.String("config", os.Getenv("AGENT_CONFIG_PATH"), "harness config file (defaults to AGENT_CONFIG_PATH)")
 	eventAPIURL := flag.String("event-api-url", os.Getenv("EVENT_API_URL"), "Event API base URL (defaults to EVENT_API_URL)")
 	namespace := flag.String("namespace", os.Getenv("POD_NAMESPACE"), "session namespace (defaults to POD_NAMESPACE)")
 	session := flag.String("session", os.Getenv("AGENT_SESSION_NAME"), "AgentSession name (defaults to AGENT_SESSION_NAME)")
 	flag.Parse()
+
+	if *mockLLM {
+		runMockLLM(*addr, *mockText)
+		return
+	}
 
 	if *configPath == "" || *eventAPIURL == "" || *session == "" {
 		log.Fatal("--config/AGENT_CONFIG_PATH, --event-api-url/EVENT_API_URL and --session/AGENT_SESSION_NAME are required")
@@ -110,5 +119,33 @@ func main() {
 	log.Printf("harness starting (session=%s/%s, event-api=%s, healthz=%s)", *namespace, *session, *eventAPIURL, *addr)
 	if err := loop.Run(ctx); err != nil && ctx.Err() == nil {
 		log.Fatalf("harness loop: %v", err)
+	}
+}
+
+// mockLLMHandler serves one canned text script on /v1/messages (+ /healthz).
+func mockLLMHandler(text string) http.Handler {
+	return mockllm.NewServer(mockllm.Script{Text: text, InputTokens: 1, OutputTokens: 1})
+}
+
+// runMockLLM serves the mock gateway on addr until SIGINT/SIGTERM.
+func runMockLLM(addr, text string) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           mockLLMHandler(text),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			_ = srv.Close()
+		}
+	}()
+	log.Printf("mock LLM listening on %s", addr)
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatalf("mock LLM server: %v", err)
 	}
 }
