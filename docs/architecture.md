@@ -221,9 +221,11 @@ Reconcile order (`controller.go`):
    consume quota (`CheckQuota(addAgents=0, addTasks=0)`: the agent already
    exists in the aggregation). Existing agents keep reconciling over budget.
    Denied → Degraded + QuotaExceeded, 30s requeue.
-5. **Children** — ConfigMap (runtime config) and session PVC via
-   CreateOrUpdate (PVC spec is immutable: populated only on create);
-   StatefulSet and both Services (headless + ClusterIP) via server-side apply
+5. **Children** — ConfigMap (runtime config) always; harness-only agents
+   (no `spec.image`) stop here plus revisions — no runtime workload.
+   Otherwise session PVC via CreateOrUpdate (PVC spec is immutable:
+   populated only on create); StatefulSet and both Services (headless +
+   ClusterIP) via server-side apply
    (field manager `agent-operator`, force ownership) so API-server defaults
    survive and steady-state reconciles issue no full-spec updates. A resolved
    pod-mode AgentRuntime (`spec.port`) additively exposes the protocol port
@@ -238,7 +240,9 @@ Reconcile order (`controller.go`):
    annotation restores a snapshot's spec and clears the annotation in the
    same Update.
 7. **Status** — phase Ready when `readyReplicas == spec.replicas` AND the
-   RuntimeReady gate passes, else Pending. With `spec.runtimeRef` set, the
+   RuntimeReady gate passes, else Pending; harness-only agents have
+   readyReplicas 0 and gate Ready on HarnessReady instead. With
+   `spec.runtimeRef` set, the
    referenced AgentRuntime must resolve and be Ready (condition
    `RuntimeReady`, reason RuntimeNotReady otherwise); without a ref the
    condition is absent. AgentRuntime changes wake referencing agents
@@ -1245,8 +1249,11 @@ children carry a session controller ownerRef (cascade GC). Image:
 {ready,version} + `HarnessReady`: ready needs a configured image and the
 event store enabled (`EventAPIDisabled` / `ImageNotConfigured` otherwise).
 
-Conversation-state checkpoints (`checkpointEveryTurns`), streaming,
-context compaction, recovery, harness-only agents (no `spec.image`) and
+Harness-only agents (no `spec.image`) are admitted since Phase 3: CEL
+requires image or harness, and the agent controller skips the runtime
+StatefulSet/Services/PVC — ConfigMap + revisions still render and the
+Ready phase gates on HarnessReady. Conversation-state checkpoints
+(`checkpointEveryTurns`), streaming, context compaction, recovery and
 harnessPods quota/policy enforcement remain unimplemented.
 
 ## 12. Compatibility guarantees
@@ -1265,7 +1272,8 @@ harnessPods quota/policy enforcement remain unimplemented.
   (pinned by apiscompat + snapshot key-absence tests); a set but
   unresolvable/not-Ready ref requeues RuntimeNotReady — never a silent
   legacy fallback.
-- **`spec.image` stays required** (harness-only agents are Phase 3).
+- **`spec.image` is optional since Phase 3** (CEL: image or harness);
+  legacy image-only rendering is byte-identical.
 - **`AgentPolicy.spec.egress` stays `[]EgressRule` (CIDR)**; the domain
   whitelist is the additive `allowedEgressDomains` field.
 - **High-frequency events never enter CRD status** — pointers/summaries only.

@@ -37,7 +37,7 @@ never live in CRD status — only pointers and summaries.
 
 ### ManagedAgent
 
-Implemented: image (required), replicas, model (endpoint/name/apiKeySecretRef),
+Implemented: image (optional when harness is set), replicas, model (endpoint/name/apiKeySecretRef),
 systemPrompt, tools (toolRef + required marker), sandbox.templateRef,
 policyRef, storage (session PVC), resources, revisionHistoryLimit;
 environmentRef (default environment for sessions); sessionDefaults
@@ -54,7 +54,7 @@ systemPromptRef, quotaRef (admission reads the namespace `default` quota),
 status.environment/endpoints, conditions
 EnvironmentReady/ToolsReady/PolicyAccepted.
 
-Future: harness-only agents without `spec.image` (Phase 3); AgentHarness CRD.
+Future: AgentHarness CRD.
 
 ### AgentEnvironment
 
@@ -179,6 +179,9 @@ The selection semantics are carried by additive fields:
    identity + config from `spec.harness` and the agent controller reports
    `status.harness` / `HarnessReady`; context/recovery/streaming fields
    remain reserved. `harness.ref` points at a future AgentHarness CRD.
+   With `spec.image` empty (harness-only) the agent renders ConfigMap +
+   revisions but no runtime StatefulSet/Services/PVC; the Ready phase
+   gates on HarnessReady instead of runtime replicas.
 3. **image only, no runtimeRef (the default)** → legacy-http: the user image
    implements the five-endpoint runtime contract (port 8080, config
    `/etc/agent/config.yaml`, sessions `/data/sessions`):
@@ -187,8 +190,9 @@ The selection semantics are carried by additive fields:
    `pkg/runtime/client.go` is the operator client; `pkg/mockruntime` the
    reference implementation. Dispatch is byte-identical to pre-2.5.
 
-`spec.image` remains required in all phases implemented so far; the
-harness-only shape (no runtime image) is a Phase 3 additive change.
+`spec.image` is optional since Phase 3: a spec-level CEL rule requires at
+least one of image or harness. Legacy image-only objects validate and
+render unchanged.
 
 ## 4. Session state machine (as implemented)
 
@@ -503,7 +507,8 @@ API is a separate stateless data-plane process with its own image
    ContextPath/BoundPod/LastActiveTime path unchanged.
 3. **Legacy AgentTask contract** — POST /tasks → poll → callback/finalizer/
    retry/timeout unchanged; `spec.input` stays opaque RawExtension.
-4. **`ManagedAgent.spec.image` stays required** until Phase 3.
+4. **`ManagedAgent.spec.image` is optional since Phase 3** — CEL requires
+   image or harness; legacy image-only objects are unchanged.
 5. **`AgentPolicy.spec.egress` stays `[]EgressRule`** (CIDR); domains via the
    additive `allowedEgressDomains` field.
 6. **KAL conventions** — durations `*Seconds int64` (no metav1.Duration/"2h"

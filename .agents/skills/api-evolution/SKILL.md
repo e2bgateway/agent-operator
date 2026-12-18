@@ -16,9 +16,10 @@ Red lines: `docs/architecture.md` §12 and
 - **Never**: remove or rename fields, change the semantics of an
   existing field, make an optional field required, tighten validation
   so previously-valid objects are rejected.
-- `ManagedAgent.spec.image` stays required until Phase 3;
-  `AgentPolicy.spec.egress` stays `[]EgressRule` (CIDR) — the domain
-  whitelist is the additive `allowedEgressDomains` field.
+- `ManagedAgent.spec.image` is optional since Phase 3 (spec-level CEL:
+  image or harness); `AgentPolicy.spec.egress` stays `[]EgressRule`
+  (CIDR) — the domain whitelist is the additive `allowedEgressDomains`
+  field.
 - High-frequency events never enter CRD status — pointers/summaries
   only (`sessionID`, `eventSequence`, `lastEventID`, token usage).
 

@@ -37,9 +37,10 @@ func managedAgentWithTemperature(name, temperature string) *agentv1alpha1.Manage
 }
 
 // TestManagedAgentSchema covers the branch-new ManagedAgent validation
-// hardening: the temperature decimal-string Pattern and Minimum=1 on the
-// harness bounds. (Enum rejection for AgentSession/AgentTask/AgentEnvironment
-// lives in the per-kind schema tables.)
+// hardening: the temperature decimal-string Pattern, Minimum=1 on the
+// harness bounds, and the image-or-harness CEL rule (harness-only agents).
+// (Enum rejection for AgentSession/AgentTask/AgentEnvironment lives in the
+// per-kind schema tables.)
 func TestManagedAgentSchema(t *testing.T) {
 	skipWithoutEnvtest(t)
 	for _, tc := range []struct {
@@ -137,6 +138,58 @@ func TestManagedAgentSchema(t *testing.T) {
 				}
 			},
 			ExpectInvalid: true,
+		},
+		// spec.image is optional since Phase 3: a harness-only agent is
+		// admitted, neither image nor harness is rejected by the spec-level
+		// CEL rule, and the legacy image shapes stay accepted.
+		{
+			Scenario: "harness-only agent without image admitted",
+			Build: func() *agentv1alpha1.ManagedAgent {
+				return &agentv1alpha1.ManagedAgent{
+					Name: "harness-only-ok", Namespace: "default",
+					Spec: agentv1alpha1.ManagedAgentSpec{
+						Model:   agentv1alpha1.ModelSpec{Endpoint: "http://m:8000/v1", Name: "test"},
+						Harness: &agentv1alpha1.HarnessSpec{Image: "harness:1"},
+					},
+				}
+			},
+		},
+		{
+			Scenario: "agent with neither image nor harness rejected",
+			Build: func() *agentv1alpha1.ManagedAgent {
+				return &agentv1alpha1.ManagedAgent{
+					Name: "neither-image-nor-harness", Namespace: "default",
+					Spec: agentv1alpha1.ManagedAgentSpec{
+						Model: agentv1alpha1.ModelSpec{Endpoint: "http://m:8000/v1", Name: "test"},
+					},
+				}
+			},
+			ExpectInvalid: true,
+		},
+		{
+			Scenario: "image-only legacy agent admitted",
+			Build: func() *agentv1alpha1.ManagedAgent {
+				return &agentv1alpha1.ManagedAgent{
+					Name: "image-only-ok", Namespace: "default",
+					Spec: agentv1alpha1.ManagedAgentSpec{
+						Image: "runtime:1",
+						Model: agentv1alpha1.ModelSpec{Endpoint: "http://m:8000/v1", Name: "test"},
+					},
+				}
+			},
+		},
+		{
+			Scenario: "image and harness both admitted",
+			Build: func() *agentv1alpha1.ManagedAgent {
+				return &agentv1alpha1.ManagedAgent{
+					Name: "image-harness-ok", Namespace: "default",
+					Spec: agentv1alpha1.ManagedAgentSpec{
+						Image:   "runtime:1",
+						Model:   agentv1alpha1.ModelSpec{Endpoint: "http://m:8000/v1", Name: "test"},
+						Harness: &agentv1alpha1.HarnessSpec{Image: "harness:1"},
+					},
+				}
+			},
 		},
 	} {
 		t.Run(tc.Scenario, func(t *testing.T) {

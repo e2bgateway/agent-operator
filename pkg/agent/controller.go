@@ -192,40 +192,44 @@ func (r *ManagedAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, err
 	}
 
-	desiredSTS := BuildStatefulSet(&a)
-	if len(caps) > 0 {
-		// Caps overlay the built workload rather than mutating the spec, so
-		// revision snapshots keep the user's declared resources.
-		applyResourceCaps(&desiredSTS.Spec.Template.Spec.Containers[0].Resources, caps)
-	}
-	desiredSTS.TypeMeta = metav1.TypeMeta{APIVersion: "apps/v1", Kind: "StatefulSet"}
-	if err := r.applySSA(ctx, &a, desiredSTS); err != nil {
-		return ctrl.Result{}, err
-	}
-
-	for _, desired := range []*corev1.Service{BuildHeadlessService(&a), BuildService(&a)} {
-		if rt != nil && rt.Spec.Port != nil {
-			// Pod mode: expose the protocol port additively. External mode
-			// (endpoint, no port) leaves the Services unchanged.
-			desired = WithRuntimePort(desired, *rt.Spec.Port)
+	// Harness-only agents (no spec.image) run no runtime workload: the
+	// per-session harness Pods (pkg/harnessctrl) are their only compute.
+	if a.Spec.Image != "" {
+		desiredSTS := BuildStatefulSet(&a)
+		if len(caps) > 0 {
+			// Caps overlay the built workload rather than mutating the spec, so
+			// revision snapshots keep the user's declared resources.
+			applyResourceCaps(&desiredSTS.Spec.Template.Spec.Containers[0].Resources, caps)
 		}
-		desired.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "Service"}
-		if err := r.applySSA(ctx, &a, desired); err != nil {
+		desiredSTS.TypeMeta = metav1.TypeMeta{APIVersion: "apps/v1", Kind: "StatefulSet"}
+		if err := r.applySSA(ctx, &a, desiredSTS); err != nil {
 			return ctrl.Result{}, err
 		}
-	}
 
-	desiredPVC := BuildPVC(&a)
-	pvc := &corev1.PersistentVolumeClaim{Name: desiredPVC.Name, Namespace: desiredPVC.Namespace}
-	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, pvc, func() error {
-		pvc.Labels = desiredPVC.Labels
-		if pvc.ResourceVersion == "" {
-			// PVC spec is immutable after creation; only populate it on create.
-			pvc.Spec = desiredPVC.Spec
+		for _, desired := range []*corev1.Service{BuildHeadlessService(&a), BuildService(&a)} {
+			if rt != nil && rt.Spec.Port != nil {
+				// Pod mode: expose the protocol port additively. External mode
+				// (endpoint, no port) leaves the Services unchanged.
+				desired = WithRuntimePort(desired, *rt.Spec.Port)
+			}
+			desired.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "Service"}
+			if err := r.applySSA(ctx, &a, desired); err != nil {
+				return ctrl.Result{}, err
+			}
 		}
-		return controllerutil.SetControllerReference(&a, pvc, r.Scheme)
-	}); err != nil {
-		return ctrl.Result{}, err
+
+		desiredPVC := BuildPVC(&a)
+		pvc := &corev1.PersistentVolumeClaim{Name: desiredPVC.Name, Namespace: desiredPVC.Namespace}
+		if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, pvc, func() error {
+			pvc.Labels = desiredPVC.Labels
+			if pvc.ResourceVersion == "" {
+				// PVC spec is immutable after creation; only populate it on create.
+				pvc.Spec = desiredPVC.Spec
+			}
+			return controllerutil.SetControllerReference(&a, pvc, r.Scheme)
+		}); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	if err := r.reconcileRevision(ctx, &a); err != nil {
@@ -265,23 +269,34 @@ func (r *ManagedAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionRuntimeReady)
 	}
 
-	// Status from StatefulSet.
-	var live appsv1.StatefulSet
-	if err := r.Client.Get(ctx, req.NamespacedName, &live); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
-	}
-	a.Status.ReadyReplicas = live.Status.ReadyReplicas
 	a.Status.ObservedGeneration = a.Generation
-	want := int32(1)
-	if a.Spec.Replicas != nil {
-		want = *a.Spec.Replicas
-	}
 	runtimeBlocks := a.Spec.RuntimeRef != nil &&
 		!meta.IsStatusConditionTrue(a.Status.Conditions, agentv1alpha1.ConditionRuntimeReady)
-	if live.Status.ReadyReplicas == want && !runtimeBlocks {
-		a.Status.Phase = agentv1alpha1.PhaseReady
+	if a.Spec.Image == "" {
+		// Harness-only: no runtime StatefulSet to gate on; readiness comes
+		// from the HarnessReady condition.
+		a.Status.ReadyReplicas = 0
+		if meta.IsStatusConditionTrue(a.Status.Conditions, agentv1alpha1.ConditionHarnessReady) && !runtimeBlocks {
+			a.Status.Phase = agentv1alpha1.PhaseReady
+		} else {
+			a.Status.Phase = agentv1alpha1.PhasePending
+		}
 	} else {
-		a.Status.Phase = agentv1alpha1.PhasePending
+		// Status from StatefulSet.
+		var live appsv1.StatefulSet
+		if err := r.Client.Get(ctx, req.NamespacedName, &live); err != nil {
+			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		a.Status.ReadyReplicas = live.Status.ReadyReplicas
+		want := int32(1)
+		if a.Spec.Replicas != nil {
+			want = *a.Spec.Replicas
+		}
+		if live.Status.ReadyReplicas == want && !runtimeBlocks {
+			a.Status.Phase = agentv1alpha1.PhaseReady
+		} else {
+			a.Status.Phase = agentv1alpha1.PhasePending
+		}
 	}
 	if err := r.Client.Status().Update(ctx, &a); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)

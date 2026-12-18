@@ -22,10 +22,12 @@ boundary.
   runtime (`pkg/harness` + `cmd/harness`, `agent-harness` image; see
   architecture §11 Platform harness) is exercised on kind by
   `TestHarnessSession` (append-to-session user.message → mock LLM →
-  assistant.message → Completed). Still open: `spec.image` remains required
-  (harness-only agents), harnessPods quota + policy.harness enforcement,
-  context compaction, recovery, streaming. `harness.ref` (a reusable
-  AgentHarness CRD) is a later-phase placeholder.
+  assistant.message → Completed). Harness-only agents (no `spec.image`)
+  are admitted: CEL requires image or harness, and the agent controller
+  skips the runtime StatefulSet/Services/PVC (ConfigMap + revisions still
+  render; Ready gates on HarnessReady). Still open: harnessPods quota +
+  policy.harness enforcement, context compaction, recovery, streaming.
+  `harness.ref` (a reusable AgentHarness CRD) is a later-phase placeholder.
 - **Anthropic model adapter — delivered**: `pkg/modeladapter` implements the
   Anthropic-compatible messages client (system prompt, parameters, tool_use
   aggregation) and `pkg/mockllm` is its test gateway; the harness config

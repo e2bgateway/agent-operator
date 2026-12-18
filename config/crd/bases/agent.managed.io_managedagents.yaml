@@ -155,7 +155,9 @@ spec:
                     type: string
                 type: object
               image:
-                description: image is the agent runtime container image.
+                description: |-
+                  image is the agent runtime container image. Optional for harness-only
+                  agents (spec.harness set): no runtime StatefulSet is rendered then.
                 type: string
               model:
                 description: model configures the LLM backend the runtime talks to.
@@ -443,9 +445,11 @@ spec:
                   type: object
                 type: array
             required:
-            - image
             - model
             type: object
+            x-kubernetes-validations:
+            - message: at least one of image or harness must be set
+              rule: has(self.image) || has(self.harness)
           status:
             description: status reports the observed agent state.
             properties:

@@ -25,7 +25,8 @@ import (
 // ManagedAgentSpecApplyConfiguration represents a declarative configuration of the ManagedAgentSpec type for use
 // with apply.
 type ManagedAgentSpecApplyConfiguration struct {
-	// image is the agent runtime container image.
+	// image is the agent runtime container image. Optional for harness-only
+	// agents (spec.harness set): no runtime StatefulSet is rendered then.
 	Image *string `json:"image,omitempty"`
 	// replicas is the desired number of runtime Pods.
 	Replicas *int32 `json:"replicas,omitempty"`

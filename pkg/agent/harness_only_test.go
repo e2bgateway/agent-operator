@@ -1,0 +1,129 @@
+// Copyright e2bgateway
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package agent
+
+import (
+	"context"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
+)
+
+// harnessOnlyAgent builds an agent without spec.image; harness opts it into
+// platform-harness mode (the only workload is the per-session harness Pod).
+func harnessOnlyAgent(name string) *agentv1alpha1.ManagedAgent {
+	return &agentv1alpha1.ManagedAgent{
+		Name: name, Namespace: "default",
+		Spec: agentv1alpha1.ManagedAgentSpec{
+			Model:   agentv1alpha1.ModelSpec{Endpoint: "http://llm:8000/v1", Name: "m"},
+			Harness: &agentv1alpha1.HarnessSpec{Image: "harness:1", Version: "v1"},
+		},
+	}
+}
+
+func harnessOnlyScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	s := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(s))
+	require.NoError(t, agentv1alpha1.AddToScheme(s))
+	return s
+}
+
+// A harness-only agent renders ConfigMap + revision but no runtime
+// StatefulSet/Services/PVC; with the harness ready its phase is Ready and
+// readyReplicas stays 0 (no runtime Pods exist).
+func TestHarnessOnlyAgentSkipsRuntimeWorkload(t *testing.T) {
+	s := harnessOnlyScheme(t)
+	a := harnessOnlyAgent("harness-only")
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(a).WithStatusSubresource(a).Build()
+	r := &ManagedAgentReconciler{Client: c, Scheme: s, EventAPIEnabled: true}
+	nn := types.NamespacedName{Name: a.Name, Namespace: a.Namespace}
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: nn})
+	require.NoError(t, err)
+
+	for _, obj := range []client.Object{
+		&appsv1.StatefulSet{},
+		&corev1.Service{},
+	} {
+		err := c.Get(context.Background(), nn, obj)
+		require.True(t, apierrors.IsNotFound(err), "runtime workload must not be rendered: %T", obj)
+	}
+	var hsvc corev1.Service
+	err = c.Get(context.Background(), types.NamespacedName{Name: a.Name + "-headless", Namespace: a.Namespace}, &hsvc)
+	require.True(t, apierrors.IsNotFound(err), "headless Service must not be rendered")
+	var pvc corev1.PersistentVolumeClaim
+	err = c.Get(context.Background(), types.NamespacedName{Name: PVCName(a), Namespace: a.Namespace}, &pvc)
+	require.True(t, apierrors.IsNotFound(err), "session PVC must not be rendered")
+
+	var cm corev1.ConfigMap
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: ConfigMapName(a), Namespace: a.Namespace}, &cm))
+	var rev agentv1alpha1.AgentRevision
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: a.Name + "-rev-1", Namespace: a.Namespace}, &rev))
+
+	var got agentv1alpha1.ManagedAgent
+	require.NoError(t, c.Get(context.Background(), nn, &got))
+	require.Equal(t, agentv1alpha1.PhaseReady, got.Status.Phase)
+	require.Zero(t, got.Status.ReadyReplicas)
+	require.True(t, meta.IsStatusConditionTrue(got.Status.Conditions, agentv1alpha1.ConditionHarnessReady))
+	require.NotNil(t, got.Status.Harness)
+	require.True(t, got.Status.Harness.Ready)
+}
+
+// Without a ready harness (event API disabled) a harness-only agent stays
+// Pending: there is no runtime StatefulSet to gate readiness on.
+func TestHarnessOnlyAgentPendingWhenHarnessNotReady(t *testing.T) {
+	s := harnessOnlyScheme(t)
+	a := harnessOnlyAgent("harness-only-pending")
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(a).WithStatusSubresource(a).Build()
+	r := &ManagedAgentReconciler{Client: c, Scheme: s, EventAPIEnabled: false}
+	nn := types.NamespacedName{Name: a.Name, Namespace: a.Namespace}
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: nn})
+	require.NoError(t, err)
+	var got agentv1alpha1.ManagedAgent
+	require.NoError(t, c.Get(context.Background(), nn, &got))
+	require.Equal(t, agentv1alpha1.PhasePending, got.Status.Phase)
+	require.Zero(t, got.Status.ReadyReplicas)
+	require.False(t, meta.IsStatusConditionTrue(got.Status.Conditions, agentv1alpha1.ConditionHarnessReady))
+}
+
+// With spec.image set (even alongside harness) the runtime StatefulSet is
+// still rendered with the declared image — the legacy path is unchanged.
+func TestImageAndHarnessAgentStillRendersWorkload(t *testing.T) {
+	s := harnessOnlyScheme(t)
+	a := harnessOnlyAgent("image-harness")
+	a.Spec.Image = "mock-runtime:dev"
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(a).WithStatusSubresource(a).Build()
+	r := &ManagedAgentReconciler{Client: c, Scheme: s, EventAPIEnabled: true}
+	nn := types.NamespacedName{Name: a.Name, Namespace: a.Namespace}
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: nn})
+	require.NoError(t, err)
+	var sts appsv1.StatefulSet
+	require.NoError(t, c.Get(context.Background(), nn, &sts))
+	require.Equal(t, "mock-runtime:dev", sts.Spec.Template.Spec.Containers[0].Image)
+	var pvc corev1.PersistentVolumeClaim
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: PVCName(a), Namespace: a.Namespace}, &pvc))
+}
