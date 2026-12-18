@@ -119,7 +119,7 @@ func (r *AgentTaskReconciler) reconcileSessionMode(ctx context.Context, t *agent
 	meta.RemoveStatusCondition(&t.Status.Conditions, agentv1alpha1.ConditionSessionNotRunning)
 
 	// Quota admission applies to appended work exactly as to dispatch.
-	if allowed, reason, err := governance.CheckQuota(ctx, r.Client, t.Namespace, 0, 1); err != nil {
+	if allowed, reason, err := governance.CheckQuota(ctx, r.Client, t.Namespace, 0, 1, 0); err != nil {
 		return ctrl.Result{}, err
 	} else if !allowed {
 		return r.conditionRequeue(ctx, t, agentv1alpha1.ConditionQuotaExceeded, reason, notReadyRequeue)

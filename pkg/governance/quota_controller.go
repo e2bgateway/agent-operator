@@ -18,12 +18,21 @@ import (
 	"context"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
+)
+
+// Harness pod peer label, mirrored inline from eventapi.HarnessPeerName /
+// harnessctrl (same pattern as the agent labels in policy_controller):
+// governance stays free of workload-package imports.
+const (
+	harnessPodLabelKey   = "app.kubernetes.io/name"
+	harnessPodLabelValue = "agent-harness"
 )
 
 // AgentQuotaReconciler aggregates namespace usage into AgentQuota status.
@@ -36,6 +45,7 @@ type AgentQuotaReconciler struct {
 // +kubebuilder:rbac:groups=agent.managed.io,resources=agentquotas/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=agent.managed.io,resources=agenttasks,verbs=get;list;watch
 // +kubebuilder:rbac:groups=agent.managed.io,resources=agentsessions,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 
 func (r *AgentQuotaReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var q agentv1alpha1.AgentQuota
@@ -97,14 +107,19 @@ func aggregateUsage(ctx context.Context, c client.Client, ns string) (agentv1alp
 			used.ConcurrentSessions++
 		}
 	}
+	var pods corev1.PodList
+	if err := c.List(ctx, &pods, client.InNamespace(ns),
+		client.MatchingLabels{harnessPodLabelKey: harnessPodLabelValue}); err != nil {
+		return used, err
+	}
+	used.HarnessPods = int64(len(pods.Items))
 	return used, nil
 }
 
-// CheckQuota reports whether adding the given counts stays within the namespace quota.
-// It reads the AgentQuota named "default" in the namespace; no such object →
-// allowed, and a hard field of 0 means unlimited. Uses live aggregation (not
-// status) to avoid staleness races.
-func CheckQuota(ctx context.Context, c client.Client, ns string, addAgents, addTasks int64) (bool, string, error) {
+// CheckQuota reports whether adding the given counts stays within the
+// namespace quota (AgentQuota "default"; absent → allowed, hard 0 →
+// unlimited). Uses live aggregation (not status) to avoid staleness races.
+func CheckQuota(ctx context.Context, c client.Client, ns string, addAgents, addTasks, addHarnessPods int64) (bool, string, error) {
 	var q agentv1alpha1.AgentQuota
 	err := c.Get(ctx, types.NamespacedName{Name: "default", Namespace: ns}, &q)
 	if err != nil {
@@ -125,6 +140,9 @@ func CheckQuota(ctx context.Context, c client.Client, ns string, addAgents, addT
 	}
 	if q.Spec.Hard.GPU > 0 && used.GPU > q.Spec.Hard.GPU {
 		return false, "gpu quota exceeded", nil
+	}
+	if q.Spec.Hard.HarnessPods > 0 && used.HarnessPods+addHarnessPods > q.Spec.Hard.HarnessPods {
+		return false, "harnessPods quota exceeded", nil
 	}
 	return true, "", nil
 }

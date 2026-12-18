@@ -15,6 +15,7 @@
 package harnessctrl
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
@@ -312,5 +314,139 @@ func TestHarnessSteadyStateKeepsPodUID(t *testing.T) {
 	consistently(t, 3*time.Second, func() bool {
 		var pod corev1.Pod
 		return k8sClient.Get(ctx, nn, &pod) == nil && pod.UID == uid
+	})
+}
+
+// attachPolicy points the agent at the named policy (retry on conflict with
+// the agent controller's status writes).
+func attachPolicy(t *testing.T, agentName, policyName string) {
+	t.Helper()
+	eventually(t, 10*time.Second, func() bool {
+		var a agentv1alpha1.ManagedAgent
+		if k8sClient.Get(ctx, types.NamespacedName{Name: agentName, Namespace: "default"}, &a) != nil {
+			return false
+		}
+		a.Spec.PolicyRef = &corev1.LocalObjectReference{Name: policyName}
+		return k8sClient.Update(ctx, &a) == nil
+	})
+}
+
+// hard.harnessPods gates Pod creation: over budget keeps the Pod absent and
+// surfaces QuotaExceeded on the session; freeing a slot admits the Pod.
+func TestHarnessQuotaDeniesPodCreation(t *testing.T) {
+	skipWithoutEnvtest(t)
+	q := &agentv1alpha1.AgentQuota{
+		Name: "default", Namespace: "default",
+		Spec: agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{HarnessPods: 1}},
+	}
+	require.NoError(t, k8sClient.Create(ctx, q))
+	cleanup(t, q)
+	filler := &corev1.Pod{
+		Name: "quota-filler", Namespace: "default",
+		Labels: map[string]string{"app.kubernetes.io/name": "agent-harness"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "harness", Image: "agent-harness:test"}},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, filler))
+	cleanup(t, filler)
+
+	s := fixture(t, "qd", &agentv1alpha1.HarnessSpec{})
+	waitRunning(t, s.Name)
+	nn := types.NamespacedName{Name: s.Name + "-harness", Namespace: "default"}
+	eventually(t, 30*time.Second, func() bool {
+		cond := meta.FindStatusCondition(getSession(t, s.Name).Status.Conditions, agentv1alpha1.ConditionQuotaExceeded)
+		return cond != nil && cond.Status == metav1.ConditionTrue && strings.Contains(cond.Message, "harnessPods")
+	})
+	consistently(t, 2*time.Second, func() bool {
+		var pod corev1.Pod
+		return apierrors.IsNotFound(k8sClient.Get(ctx, nn, &pod))
+	})
+
+	// Free the slot: the requeue admits the Pod and clears the condition.
+	require.NoError(t, k8sClient.Delete(ctx, filler))
+	eventually(t, 30*time.Second, func() bool {
+		var pod corev1.Pod
+		return k8sClient.Get(ctx, nn, &pod) == nil &&
+			meta.FindStatusCondition(getSession(t, s.Name).Status.Conditions, agentv1alpha1.ConditionQuotaExceeded) == nil
+	})
+}
+
+// policy.harness.allowedImages rejects a non-matching harness image:
+// HarnessReady=False PolicyRejected on the agent and no Pod; widening the
+// whitelist admits the Pod (policy watch).
+func TestHarnessPolicyRejectsImage(t *testing.T) {
+	skipWithoutEnvtest(t)
+	pol := &agentv1alpha1.AgentPolicy{
+		Name: "img-policy", Namespace: "default",
+		Spec: agentv1alpha1.AgentPolicySpec{
+			Selector: metav1.LabelSelector{},
+			Harness:  &agentv1alpha1.HarnessPolicy{AllowedImages: []string{"registry.example.com/"}},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, pol))
+	cleanup(t, pol)
+	s := fixture(t, "polrej", &agentv1alpha1.HarnessSpec{Image: "evil-harness:v1"})
+	attachPolicy(t, "polrej-agent", pol.Name)
+	waitRunning(t, s.Name)
+
+	agentNN := types.NamespacedName{Name: "polrej-agent", Namespace: "default"}
+	eventually(t, 30*time.Second, func() bool {
+		var a agentv1alpha1.ManagedAgent
+		if k8sClient.Get(ctx, agentNN, &a) != nil {
+			return false
+		}
+		cond := meta.FindStatusCondition(a.Status.Conditions, agentv1alpha1.ConditionHarnessReady)
+		return a.Status.Harness != nil && !a.Status.Harness.Ready &&
+			cond != nil && cond.Status == metav1.ConditionFalse && cond.Reason == "PolicyRejected"
+	})
+	nn := types.NamespacedName{Name: s.Name + "-harness", Namespace: "default"}
+	consistently(t, 2*time.Second, func() bool {
+		var pod corev1.Pod
+		return apierrors.IsNotFound(k8sClient.Get(ctx, nn, &pod))
+	})
+
+	// Widen the whitelist: the policy change wakes both controllers.
+	eventually(t, 10*time.Second, func() bool {
+		var live agentv1alpha1.AgentPolicy
+		if k8sClient.Get(ctx, types.NamespacedName{Name: pol.Name, Namespace: "default"}, &live) != nil {
+			return false
+		}
+		live.Spec.Harness.AllowedImages = append(live.Spec.Harness.AllowedImages, "evil-harness")
+		return k8sClient.Update(ctx, &live) == nil
+	})
+	eventually(t, 30*time.Second, func() bool {
+		var pod corev1.Pod
+		return k8sClient.Get(ctx, nn, &pod) == nil
+	})
+}
+
+// policy.harness.maxTurns caps the rendered config at min(spec, policy);
+// maxToolCalls is recorded for harness-side enforcement.
+func TestHarnessPolicyCapsConfig(t *testing.T) {
+	skipWithoutEnvtest(t)
+	p3, p5, p10 := int32(3), int32(5), int32(10)
+	pol := &agentv1alpha1.AgentPolicy{
+		Name: "caps-policy", Namespace: "default",
+		Spec: agentv1alpha1.AgentPolicySpec{
+			Selector: metav1.LabelSelector{},
+			Harness:  &agentv1alpha1.HarnessPolicy{MaxTurns: &p3, MaxToolCalls: &p5},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, pol))
+	cleanup(t, pol)
+	s := fixture(t, "polcap", &agentv1alpha1.HarnessSpec{MaxTurns: &p10})
+	attachPolicy(t, "polcap-agent", pol.Name)
+	waitRunning(t, s.Name)
+	eventually(t, 30*time.Second, func() bool {
+		var cm corev1.ConfigMap
+		if k8sClient.Get(ctx, types.NamespacedName{Name: s.Name + "-harness-config", Namespace: "default"}, &cm) != nil {
+			return false
+		}
+		var cfg harness.Config
+		if yaml.Unmarshal([]byte(cm.Data["config.yaml"]), &cfg) != nil {
+			return false
+		}
+		return cfg.Harness.MaxTurns == 3 && cfg.Harness.MaxToolCalls == 5
 	})
 }

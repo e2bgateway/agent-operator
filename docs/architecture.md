@@ -188,8 +188,8 @@ controller behavior yet — the full list is in
 | AgentSession | dual-track: legacy PVC continuity (Active/Idle) + event-mode state machine opted into via environmentRef/execution, driven by desiredState (Running/Paused/Cancelled/Completed); runtimeRef overrides the agent's runtime for bound tasks | phase (Pending/Starting/Running/Paused/Resuming, recoverable Failed, terminal Cancelled/Completed/Expired), sandbox (name/phase/endpoint), event pointers (sessionID/eventSequence/lastEventID/lastCheckpointID), usage, expiryTime snapshot, lastPauseTime/activityRevision/pauseActivityRevision/initialMessageEnqueuedTime markers, conditions (incl. EventStoreReady) |
 | AgentEnvironment | reusable execution environment: mode, sandbox templateRef, network boundary (allowedCIDRs enforced, allowedDomains recorded), lifecycle (idleTimeout/maxLifetime/cleanupPolicy); credentials/filesystem/resources recorded | phase (Ready/Degraded), sandboxTemplateReady, networkPolicyReady, conditions |
 | AgentRevision | immutable spec snapshot `<agent>-rev-<n>` (full ManagedAgentSpec JSON — new spec fields are covered automatically) | hash-deduplicated, pruned to revisionHistoryLimit |
-| AgentPolicy | selector + allowedTools whitelist + deniedTools + CIDR egress rules; allowedEgressDomains/session/harness/credentials/approvals recorded | appliedAgents; NetworkPolicies rendered |
-| AgentQuota | namespace budgets named `default`: agents/concurrentTasks/tokensPerDay/gpu/sessions/concurrentSessions enforced; harnessPods/sandboxes/toolCallsPerHour/eventsPerSession/storageBytes/estimatedCostPerDay recorded | usage accounting (30s aggregation) |
+| AgentPolicy | selector + allowedTools whitelist + deniedTools + CIDR egress rules + harness caps (allowedImages/maxTurns enforced, maxToolCalls recorded); allowedEgressDomains/session/credentials/approvals recorded | appliedAgents; NetworkPolicies rendered |
+| AgentQuota | namespace budgets named `default`: agents/concurrentTasks/tokensPerDay/gpu/sessions/concurrentSessions/harnessPods enforced; sandboxes/toolCallsPerHour/eventsPerSession/storageBytes/estimatedCostPerDay recorded | usage accounting (30s aggregation) |
 
 API conventions are enforced by kube-api-linter (`.golangci-kal.yml`, 15/17
 prom-op linters). Documented exemptions: `nobools` (AgentToolSpec.Enabled
@@ -1246,15 +1246,26 @@ env-only via `AGENT_MODEL_API_KEY` from `model.apiKeySecretRef`). All
 children carry a session controller ownerRef (cascade GC). Image:
 `spec.harness.image` or the operator `--harness-image` default (helm
 `harness.image`). The agent controller populates `status.harness`
-{ready,version} + `HarnessReady`: ready needs a configured image and the
-event store enabled (`EventAPIDisabled` / `ImageNotConfigured` otherwise).
+{ready,version} + `HarnessReady`: ready needs a configured image, the
+event store enabled, and policy allowedImages to admit the resolved image
+(`EventAPIDisabled` / `ImageNotConfigured` / `PolicyRejected` otherwise).
+
+Governance gates the harness workload: `hard.harnessPods` counts Pods
+labeled `app.kubernetes.io/name=agent-harness` and gates Pod creation
+(denied → `QuotaExceeded` on the session + 10s requeue; existing Pods keep
+running). `policy.harness.allowedImages` is a prefix whitelist on the
+resolved image (rejected → no Pod), `maxTurns` caps the rendered config at
+min(spec, policy), and `maxToolCalls` is recorded for harness-side
+enforcement (later task). Harness-only agents re-run the agent creation
+quota gate every reconcile (no StatefulSet marks them existing); the gate
+adds 0 for the caller, so usage at exactly the limit never blocks them.
 
 Harness-only agents (no `spec.image`) are admitted since Phase 3: CEL
 requires image or harness, and the agent controller skips the runtime
 StatefulSet/Services/PVC — ConfigMap + revisions still render and the
 Ready phase gates on HarnessReady. Conversation-state checkpoints
-(`checkpointEveryTurns`), streaming, context compaction, recovery and
-harnessPods quota/policy enforcement remain unimplemented.
+(`checkpointEveryTurns`), streaming, context compaction and recovery
+remain unimplemented.
 
 ## 12. Compatibility guarantees
 

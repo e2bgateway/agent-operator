@@ -67,6 +67,9 @@ func (m *ModelConfig) UnmarshalJSON(data []byte) error {
 type Limits struct {
 	MaxTurns           int32 `json:"maxTurns,omitempty"`
 	MaxDurationSeconds int64 `json:"maxDurationSeconds,omitempty"`
+	// maxToolCalls is rendered from policy.harness; the loop does not
+	// enforce it yet (harness-side enforcement is a later task).
+	MaxToolCalls int32 `json:"maxToolCalls,omitempty"`
 }
 
 // Config is the harness runtime config file (AGENT_CONFIG_PATH): the agent

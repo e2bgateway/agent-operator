@@ -259,7 +259,7 @@ func (r *AgentTaskReconciler) dispatch(ctx context.Context, t *agentv1alpha1.Age
 
 	// Admission gate: a denied task stays Pending with QuotaExceeded and is
 	// retried on the not-ready cadence until budget frees up.
-	if allowed, reason, err := governance.CheckQuota(ctx, r.Client, t.Namespace, 0, 1); err != nil {
+	if allowed, reason, err := governance.CheckQuota(ctx, r.Client, t.Namespace, 0, 1, 0); err != nil {
 		return ctrl.Result{}, err
 	} else if !allowed {
 		return r.conditionRequeue(ctx, t, agentv1alpha1.ConditionQuotaExceeded, reason, notReadyRequeue)

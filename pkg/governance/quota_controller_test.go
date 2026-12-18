@@ -65,14 +65,14 @@ func TestCheckQuotaDeniesOverLimit(t *testing.T) {
 	}
 	require.NoError(t, k8sClient.Create(ctx, a))
 	// CheckQuota aggregates live, so the new agent is visible immediately.
-	allowed, reason, err := CheckQuota(ctx, k8sClient, "tight", 1, 0)
+	allowed, reason, err := CheckQuota(ctx, k8sClient, "tight", 1, 0, 0)
 	require.NoError(t, err)
 	require.False(t, allowed)
 	require.Contains(t, reason, "agents")
-	allowed, _, err = CheckQuota(ctx, k8sClient, "tight", 0, 0)
+	allowed, _, err = CheckQuota(ctx, k8sClient, "tight", 0, 0, 0)
 	require.NoError(t, err)
 	require.True(t, allowed)
-	allowed, _, err = CheckQuota(ctx, k8sClient, "no-quota-ns", 0, 1)
+	allowed, _, err = CheckQuota(ctx, k8sClient, "no-quota-ns", 0, 1, 0)
 	require.NoError(t, err)
 	require.True(t, allowed)
 }

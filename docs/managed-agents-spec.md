@@ -134,9 +134,13 @@ Pinned by snapshot-completeness regression tests.
 
 Implemented: selector, allowedTools whitelist, deniedTools blacklist
 (enforced in config rendering), CIDR egress → NetworkPolicies,
-resourceCaps overlay, outputFilter passthrough.
+resourceCaps overlay, outputFilter passthrough, harness block
+(allowedImages prefix whitelist on the resolved harness image →
+HarnessReady=False PolicyRejected + no Pod; maxTurns capped at
+min(spec, policy) in the rendered config; maxToolCalls recorded,
+harness-side enforcement later).
 
-Reserved: allowedEgressDomains, session/harness/credentials/approvals
+Reserved: allowedEgressDomains, session/credentials/approvals
 blocks. Deviation from the original spec YAML (additive principle wins):
 `spec.egress` stays `[]EgressRule` (CIDR); the domain whitelist is the new
 `allowedEgressDomains` field, not `egress.allowedDomains`.
@@ -144,11 +148,13 @@ blocks. Deviation from the original spec YAML (additive principle wins):
 ### AgentQuota
 
 Implemented: hard/used counters agents, concurrentTasks, tokensPerDay
-(rolling 24h), gpu, sessions, concurrentSessions; admission gates for agent
-creation, task dispatch, and session admission (gate-once, §4).
+(rolling 24h), gpu, sessions, concurrentSessions, harnessPods (Pods labeled
+app.kubernetes.io/name=agent-harness); admission gates for agent creation,
+task dispatch, session admission (gate-once, §4), and harness Pod creation
+(denied → QuotaExceeded on the session + requeue).
 
-Reserved: harnessPods (Phase 3), sandboxes (Phase 4), toolCallsPerHour,
-eventsPerSession, storageBytes, estimatedCostPerDay.
+Reserved: sandboxes (Phase 4), toolCallsPerHour, eventsPerSession,
+storageBytes, estimatedCostPerDay.
 
 ### Not yet CRDs
 

@@ -127,6 +127,7 @@ func (r *ManagedAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// no constraints (no condition surfaced for it).
 	var opts RenderOptions
 	var caps corev1.ResourceList
+	var resolvedPol *agentv1alpha1.AgentPolicy
 	if a.Spec.PolicyRef != nil {
 		var pol agentv1alpha1.AgentPolicy
 		if err := r.Client.Get(ctx, types.NamespacedName{Name: a.Spec.PolicyRef.Name, Namespace: a.Namespace}, &pol); err == nil {
@@ -134,6 +135,7 @@ func (r *ManagedAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			opts.OutputFilter = pol.Spec.OutputFilter
 			opts.DeniedTools = pol.Spec.DeniedTools
 			caps = pol.Spec.ResourceCaps
+			resolvedPol = &pol
 		} else if !apierrors.IsNotFound(err) {
 			return ctrl.Result{}, err
 		}
@@ -141,11 +143,13 @@ func (r *ManagedAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request
 
 	// Creation gate: only agents without a StatefulSet yet consume quota;
 	// existing agents keep reconciling even when the namespace is over budget.
+	// Harness-only agents have no StatefulSet and re-run the gate every
+	// reconcile; the add=0 semantics below keep them unblocked at the limit.
 	var existing appsv1.StatefulSet
 	if err := r.Client.Get(ctx, req.NamespacedName, &existing); apierrors.IsNotFound(err) {
 		// addAgents=0: aggregateUsage already counts this agent (it exists
 		// before its own reconcile), so adding 1 would admit only hard-1.
-		if allowed, reason, qerr := governance.CheckQuota(ctx, r.Client, a.Namespace, 0, 0); qerr != nil {
+		if allowed, reason, qerr := governance.CheckQuota(ctx, r.Client, a.Namespace, 0, 0, 0); qerr != nil {
 			return ctrl.Result{}, qerr
 		} else if !allowed {
 			meta.SetStatusCondition(&a.Status.Conditions, metav1.Condition{
@@ -247,7 +251,7 @@ func (r *ManagedAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionToolNotFound)
 	meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionQuotaExceeded)
 	meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionSandboxCRDNotInstalled)
-	r.reconcileHarnessStatus(&a)
+	r.reconcileHarnessStatus(&a, resolvedPol)
 
 	// Re-resolve the runtime after the re-Get (cheap Get) so the condition
 	// reflects live state, then gate the Ready phase on it.
@@ -372,6 +376,22 @@ func (r *ManagedAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 								Name: a.Name, Namespace: a.Namespace})
 							break
 						}
+					}
+				}
+				return reqs
+			})).
+		// Policy edits re-evaluate the harness image whitelist (HarnessReady).
+		Watches(&agentv1alpha1.AgentPolicy{}, handler.EnqueueRequestsFromMapFunc(
+			func(ctx context.Context, obj client.Object) []reconcile.Request {
+				var agents agentv1alpha1.ManagedAgentList
+				if err := r.Client.List(ctx, &agents, client.InNamespace(obj.GetNamespace())); err != nil {
+					return nil
+				}
+				var reqs []reconcile.Request
+				for _, a := range agents.Items {
+					if a.Spec.PolicyRef != nil && a.Spec.PolicyRef.Name == obj.GetName() {
+						reqs = append(reqs, reconcile.Request{
+							Name: a.Name, Namespace: a.Namespace})
 					}
 				}
 				return reqs

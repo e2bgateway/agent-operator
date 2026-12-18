@@ -25,8 +25,10 @@ boundary.
   assistant.message → Completed). Harness-only agents (no `spec.image`)
   are admitted: CEL requires image or harness, and the agent controller
   skips the runtime StatefulSet/Services/PVC (ConfigMap + revisions still
-  render; Ready gates on HarnessReady). Still open: harnessPods quota +
-  policy.harness enforcement, context compaction, recovery, streaming.
+  render; Ready gates on HarnessReady). harnessPods quota and policy.harness
+  (allowedImages/maxTurns) are enforced; policy maxToolCalls is rendered into
+  the config but not yet enforced by the loop. Still open: context
+  compaction, recovery, streaming.
   `harness.ref` (a reusable AgentHarness CRD) is a later-phase placeholder.
 - **Anthropic model adapter — delivered**: `pkg/modeladapter` implements the
   Anthropic-compatible messages client (system prompt, parameters, tool_use
@@ -150,13 +152,13 @@ additive.
 | `AgentEnvironment.spec.credentials` | reserved — no projection (Phase 4) |
 | `AgentEnvironment.spec.network.allowedDomains` | recorded, not enforced (egress gateway) |
 | `AgentPolicy.spec.allowedEgressDomains` | recorded, not enforced (egress gateway) |
-| `AgentPolicy.spec.session` / `.harness` / `.credentials` / `.approvals` | recorded, not enforced |
-| `AgentQuota.spec.hard.harnessPods` | reserved (Phase 3) |
+| `AgentPolicy.spec.session` / `.credentials` / `.approvals` | recorded, not enforced |
+| `AgentPolicy.spec.harness.maxToolCalls` | recorded in the rendered config; harness-side enforcement later (allowedImages/maxTurns are enforced) |
 | `AgentQuota.spec.hard.sandboxes` | reserved (Phase 4) |
 | `AgentQuota.spec.hard.toolCallsPerHour` / `.eventsPerSession` / `.storageBytes` / `.estimatedCostPerDay` | reserved — not aggregated, not enforced |
 
 Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
-(rolling 24h), `gpu`, `sessions`, `concurrentSessions`
+(rolling 24h), `gpu`, `sessions`, `concurrentSessions`, `harnessPods`
 (`pkg/governance/quota_controller.go`).
 
 ## 3. Declared limitations (implemented behavior, bounded)

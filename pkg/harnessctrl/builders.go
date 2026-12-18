@@ -52,11 +52,14 @@ func BuiltinEndpoint(namespace, name string) string {
 	return agentctrl.BuiltinEndpoint(namespace, name)
 }
 
-// RenderOptions carries AgentPolicy tool constraints into config rendering.
+// RenderOptions carries AgentPolicy constraints into config rendering.
 // The zero value imposes no constraints.
 type RenderOptions struct {
 	AllowedTools []string
 	DeniedTools  []string
+	// MaxTurns/MaxToolCalls carry the policy.harness caps.
+	MaxTurns     *int32
+	MaxToolCalls *int32
 }
 
 // BuildConfig renders the harness Config contract from the agent and its
@@ -85,6 +88,14 @@ func BuildConfig(a *agentv1alpha1.ManagedAgent, tools []*agentv1alpha1.AgentTool
 		if h.MaxDurationSeconds != nil {
 			cfg.Harness.MaxDurationSeconds = *h.MaxDurationSeconds
 		}
+	}
+	// Policy caps maxTurns at min(spec, policy); an unset spec limit (0 =
+	// unlimited) takes the policy value. maxToolCalls is recorded only.
+	if opts.MaxTurns != nil && (cfg.Harness.MaxTurns == 0 || *opts.MaxTurns < cfg.Harness.MaxTurns) {
+		cfg.Harness.MaxTurns = *opts.MaxTurns
+	}
+	if opts.MaxToolCalls != nil {
+		cfg.Harness.MaxToolCalls = *opts.MaxToolCalls
 	}
 	for _, t := range tools {
 		if t.Spec.Enabled != nil && !*t.Spec.Enabled {

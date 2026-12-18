@@ -124,6 +124,35 @@ func TestBuildConfigUnsetLimits(t *testing.T) {
 	assert.Equal(t, harness.Limits{}, cfg.Harness)
 }
 
+// policy.harness caps maxTurns at min(spec, policy) and records maxToolCalls.
+func TestBuildConfigPolicyCaps(t *testing.T) {
+	p3, p4, p5, p7 := int32(3), int32(4), int32(5), int32(7)
+	cases := []struct {
+		name         string
+		specTurns    *int32
+		policyTurns  *int32
+		policyTools  *int32
+		wantTurns    int32
+		wantToolCall int32
+	}{
+		{name: "policy caps spec", specTurns: &p5, policyTurns: &p3, wantTurns: 3},
+		{name: "spec below policy", specTurns: &p3, policyTurns: &p5, wantTurns: 3},
+		{name: "spec unset takes policy", policyTurns: &p4, wantTurns: 4},
+		{name: "policy unset keeps spec", specTurns: &p3, wantTurns: 3},
+		{name: "maxToolCalls recorded", specTurns: &p5, policyTurns: &p3, policyTools: &p7, wantTurns: 3, wantToolCall: 7},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := testAgent()
+			a.Spec.Harness.MaxTurns = tc.specTurns
+			cfg, err := BuildConfig(a, nil, RenderOptions{MaxTurns: tc.policyTurns, MaxToolCalls: tc.policyTools})
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantTurns, cfg.Harness.MaxTurns)
+			assert.Equal(t, tc.wantToolCall, cfg.Harness.MaxToolCalls)
+		})
+	}
+}
+
 func TestBuildPodShape(t *testing.T) {
 	a := testAgent()
 	s := testSession()

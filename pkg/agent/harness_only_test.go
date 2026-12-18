@@ -127,3 +127,34 @@ func TestImageAndHarnessAgentStillRendersWorkload(t *testing.T) {
 	var pvc corev1.PersistentVolumeClaim
 	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: PVCName(a), Namespace: a.Namespace}, &pvc))
 }
+
+// Usage at exactly the limit (agents=1 counts itself, harnessPods=1 counts
+// a live harness Pod) must not block a harness-only agent or flap
+// QuotaExceeded: the creation gate adds 0 for the caller.
+func TestHarnessOnlyAgentAtQuotaLimitStaysReady(t *testing.T) {
+	s := harnessOnlyScheme(t)
+	a := harnessOnlyAgent("quota-regate")
+	q := &agentv1alpha1.AgentQuota{
+		Name: "default", Namespace: "default",
+		Spec: agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{Agents: 1, HarnessPods: 1}},
+	}
+	pod := &corev1.Pod{
+		Name: "regate-harness", Namespace: "default",
+		Labels: map[string]string{"app.kubernetes.io/name": "agent-harness"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "harness", Image: "harness:1"}},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(a, q, pod).WithStatusSubresource(a).Build()
+	r := &ManagedAgentReconciler{Client: c, Scheme: s, EventAPIEnabled: true}
+	nn := types.NamespacedName{Name: a.Name, Namespace: a.Namespace}
+	for range 2 {
+		_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: nn})
+		require.NoError(t, err)
+	}
+	var got agentv1alpha1.ManagedAgent
+	require.NoError(t, c.Get(context.Background(), nn, &got))
+	require.Equal(t, agentv1alpha1.PhaseReady, got.Status.Phase)
+	require.Nil(t, meta.FindStatusCondition(got.Status.Conditions, agentv1alpha1.ConditionQuotaExceeded))
+}
+
