@@ -538,6 +538,47 @@ func TestMCPToolDispatch(t *testing.T) {
 	require.Contains(t, reqs[1].Messages[len(reqs[1].Messages)-1].Content, `"echo":"ping"`)
 }
 
+// TestMCPToolPreservesLargeNumbers: tool arguments keep JSON number precision
+// through MCP dispatch (a map[string]any round-trip would lose integers above
+// 2^53 to float64), and the harness sessionId stays authoritative.
+func TestMCPToolPreservesLargeNumbers(t *testing.T) {
+	var mu sync.Mutex
+	var rawArgs []json.RawMessage
+	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Params struct {
+				Arguments json.RawMessage `json:"arguments"`
+			} `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		rawArgs = append(rawArgs, req.Params.Arguments)
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok"}],"isError":false}}`))
+	}))
+	t.Cleanup(mcpSrv.Close)
+
+	f := newLoopFixture(t,
+		mockllm.Script{Text: "calling", ToolUses: []modeladapter.ToolUse{
+			{ID: "tu1", Name: "echo", Input: json.RawMessage(`{"big":9007199254740993,"sessionId":"sess_other"}`)},
+		}},
+		mockllm.Script{Text: "done"},
+	)
+	f.appendUser(t, "use echo")
+	f.run(t, f.loop(Config{Tools: []ToolEntry{{Name: "echo", Type: "mcp", Endpoint: mcpSrv.URL}}}))
+
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 2 })
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, rawArgs, 1)
+	require.Contains(t, string(rawArgs[0]), "9007199254740993", "large integer must survive exactly")
+	require.Contains(t, string(rawArgs[0]), `"sessionId":"sess_s1"`)
+	require.NotContains(t, string(rawArgs[0]), "sess_other")
+}
+
 // TestMCPToolProtocolError: a JSON-RPC error returned with HTTP 200 is a tool
 // failure, not a successful result.
 func TestMCPToolProtocolError(t *testing.T) {

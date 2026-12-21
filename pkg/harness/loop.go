@@ -769,16 +769,22 @@ func (l *Loop) postTool(ctx context.Context, sess *agentv1alpha1.AgentSession, t
 	if entry == nil || entry.Endpoint == "" {
 		return nil, fmt.Errorf("tool %s not in harness config", tu.Name)
 	}
-	body := map[string]any{}
+	// RawMessage values keep schema numbers exact (a map[string]any round-trip
+	// would lose integers above 2^53 to float64).
+	body := map[string]json.RawMessage{}
 	if len(tu.Input) > 0 {
-		var args map[string]any
+		var args map[string]json.RawMessage
 		if err := json.Unmarshal(tu.Input, &args); err == nil {
 			maps.Copy(body, args)
 		}
 	}
 	// Assigned after the copy: model arguments must not reroute the call to
 	// another session's directory.
-	body["sessionId"] = sess.Status.SessionID
+	sid, err := json.Marshal(sess.Status.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	body["sessionId"] = sid
 	if entry.Type == "mcp" {
 		return l.postMCPTool(ctx, entry, tu.Name, body)
 	}
@@ -812,7 +818,7 @@ func (l *Loop) postTool(ctx context.Context, sess *agentv1alpha1.AgentSession, t
 
 // postMCPTool dispatches one JSON-RPC tools/call request. Protocol errors
 // (returned with HTTP 200) and isError results are tool failures, not results.
-func (l *Loop) postMCPTool(ctx context.Context, entry *ToolEntry, name string, args map[string]any) ([]byte, error) {
+func (l *Loop) postMCPTool(ctx context.Context, entry *ToolEntry, name string, args map[string]json.RawMessage) ([]byte, error) {
 	data, err := json.Marshal(map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
 		"params": map[string]any{"name": name, "arguments": args},

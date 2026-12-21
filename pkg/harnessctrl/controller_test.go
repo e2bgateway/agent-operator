@@ -491,6 +491,90 @@ func TestHarnessConfigChangeRollsPod(t *testing.T) {
 	assert.Equal(t, int32(5), cfg.Harness.MaxTurns)
 }
 
+// A config roll must not drop the working Pod when the quota no longer admits
+// a replacement: the existing producer stays Running (same UID) and
+// QuotaExceeded surfaces until a slot frees.
+func TestHarnessConfigRollKeepsPodWhenQuotaFull(t *testing.T) {
+	skipWithoutEnvtest(t)
+	p3 := int32(3)
+	s := fixture(t, "rollq", &agentv1alpha1.HarnessSpec{MaxTurns: &p3})
+	waitRunning(t, s.Name)
+	nn := types.NamespacedName{Name: s.Name + "-harness", Namespace: "default"}
+	var first corev1.Pod
+	eventually(t, 30*time.Second, func() bool {
+		return k8sClient.Get(ctx, nn, &first) == nil
+	})
+
+	q := &agentv1alpha1.AgentQuota{
+		Name: "default", Namespace: "default",
+		Spec: agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{HarnessPods: 1}},
+	}
+	require.NoError(t, k8sClient.Create(ctx, q))
+	cleanup(t, q)
+	filler := &corev1.Pod{
+		Name: "rollq-filler", Namespace: "default",
+		Labels: map[string]string{"app.kubernetes.io/name": "agent-harness"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "harness", Image: "agent-harness:test"}},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, filler))
+	cleanup(t, filler)
+
+	eventually(t, 10*time.Second, func() bool {
+		var a agentv1alpha1.ManagedAgent
+		if k8sClient.Get(ctx, types.NamespacedName{Name: "rollq-agent", Namespace: "default"}, &a) != nil {
+			return false
+		}
+		p5 := int32(5)
+		a.Spec.Harness.MaxTurns = &p5
+		return k8sClient.Update(ctx, &a) == nil
+	})
+	eventually(t, 30*time.Second, func() bool {
+		cond := meta.FindStatusCondition(getSession(t, s.Name).Status.Conditions, agentv1alpha1.ConditionQuotaExceeded)
+		return cond != nil && cond.Status == metav1.ConditionTrue && strings.Contains(cond.Message, "harnessPods")
+	})
+	consistently(t, 2*time.Second, func() bool {
+		var pod corev1.Pod
+		return k8sClient.Get(ctx, nn, &pod) == nil && pod.UID == first.UID
+	})
+}
+
+// A config roll at exactly the cap must still proceed: the replacement is
+// net-zero (the rolled Pod already holds the only slot), so the gate must not
+// deadlock the roll.
+func TestHarnessConfigRollProceedsAtCap(t *testing.T) {
+	skipWithoutEnvtest(t)
+	q := &agentv1alpha1.AgentQuota{
+		Name: "default", Namespace: "default",
+		Spec: agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{HarnessPods: 1}},
+	}
+	require.NoError(t, k8sClient.Create(ctx, q))
+	cleanup(t, q)
+	p3 := int32(3)
+	s := fixture(t, "rollcap", &agentv1alpha1.HarnessSpec{MaxTurns: &p3})
+	waitRunning(t, s.Name)
+	nn := types.NamespacedName{Name: s.Name + "-harness", Namespace: "default"}
+	var first corev1.Pod
+	eventually(t, 30*time.Second, func() bool {
+		return k8sClient.Get(ctx, nn, &first) == nil
+	})
+
+	eventually(t, 10*time.Second, func() bool {
+		var a agentv1alpha1.ManagedAgent
+		if k8sClient.Get(ctx, types.NamespacedName{Name: "rollcap-agent", Namespace: "default"}, &a) != nil {
+			return false
+		}
+		p5 := int32(5)
+		a.Spec.Harness.MaxTurns = &p5
+		return k8sClient.Update(ctx, &a) == nil
+	})
+	eventually(t, 30*time.Second, func() bool {
+		var pod corev1.Pod
+		return k8sClient.Get(ctx, nn, &pod) == nil && pod.UID != first.UID
+	})
+}
+
 // An externally deleted Pod (crash, eviction, restart) must be healed: the
 // Owns(Pod) watch re-reconciles and recreates the create-only Pod so a
 // recovery-enabled harness resumes from its checkpoint on a still-Running session.

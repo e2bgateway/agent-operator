@@ -449,6 +449,7 @@ func TestTaskSyncCreateSessionReuseResolves(t *testing.T) {
 	require.NoError(t, json.Unmarshal(live.Status.Output.Raw, &out))
 	require.Equal(t, "create sync reply", out["assistantMessage"])
 	require.Equal(t, "tmc-task-sess", out["sessionRef"])
+	require.Equal(t, "tmc-task-sess", out["sessionName"], "resumed create-session output matches the initial")
 	require.Nil(t, meta.FindStatusCondition(live.Status.Conditions, conditionSyncWaiting))
 }
 

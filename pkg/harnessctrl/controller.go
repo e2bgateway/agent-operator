@@ -281,6 +281,18 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 	// it via delete + recreate on the Owns(Pod) watch. Pods created before
 	// the annotation existed carry "" and roll once on the first reconcile.
 	if live.Spec.Containers[0].Image != image || live.Annotations[configHashAnnotation] != hash {
+		// Check quota BEFORE dropping the working Pod: a roll is a net-zero
+		// replacement, so refuse only when usage is strictly over the cap (the
+		// rolled Pod already holds a slot). Keep the existing producer running
+		// rather than losing it until a slot frees.
+		if allowed, reason, qerr := governance.CheckHarnessReplacement(ctx, r.Client, s.Namespace); qerr != nil {
+			return ctrl.Result{}, qerr
+		} else if !allowed {
+			if err := r.setQuotaCondition(ctx, s, reason); err != nil {
+				return ctrl.Result{}, err
+			}
+			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+		}
 		// Force-delete (grace 0) drops the stale Pod promptly; the rolled Pod
 		// recovers a still-Running session (shutdown never completes it). The
 		// shared deletePod guard spares a same-named foreign-owned Pod.

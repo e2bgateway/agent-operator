@@ -1139,9 +1139,11 @@ enumeration).
   expiry fails the task terminally (TaskFailed "sync execution timed out ...
   awaiting assistant reply"). A reply STORED after the trigger deadline is
   rejected (store clocks on both sides); one stored before expiry still
-  succeeds when read after a restart. If store reads keep failing, the
-  durable SyncWaiting condition's age enforces the same deadline so an
-  outage cannot suspend the bound. A create-session task reusing a sync
+  succeeds when read after a restart. If store reads keep failing AFTER
+  SyncWaiting is recorded, the condition's age (not the trigger timestamp)
+  enforces the bound so an outage cannot suspend it; a read failure before the
+  condition exists has no deadline yet — only controller backoff.
+  A create-session task reusing a sync
   `<task>-sess` resolves that name on the wait fast path (it carries no
   sessionRef). asynchronous (default) succeeds on the stored event,
   unchanged.
@@ -1309,9 +1311,11 @@ is the test gateway).
   cap remaining tool calls of the turn are dropped) and `maxDurationSeconds`
   (active processing time only — paused time never counts; the remaining
   budget also deadlines a pending model call and bounds append retries, so a
-  hanging endpoint or a sustained store outage completes the session at expiry
-  rather than keeping it Running — an already-running tool POST still finishes
-  durably) set
+  hanging endpoint or a sustained store outage during a run completes the
+  session at expiry rather than keeping it Running — an already-running tool
+  POST still finishes durably; a startup checkpoint read error exits for Pod
+  restart and a corrupt checkpoint starts fresh — neither is budget
+  completion) set
   `spec.desiredState=Completed` via Update (implicit resourceVersion lock,
   conflict-retried, UID-guarded; the owner's Cancelled/Completed intent
   wins) and exit. Shutdown (Pod deletion/roll/restart, ctx cancel) leaves the

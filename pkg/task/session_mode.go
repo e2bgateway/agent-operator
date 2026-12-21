@@ -266,6 +266,18 @@ func (r *AgentTaskReconciler) reconcileSyncWait(ctx context.Context, t *agentv1a
 		"sequence":   trigger.Sequence,
 		"sessionRef": sess.Name,
 	}
+	// create-session tasks carry no sessionRef; match the initial output's
+	// sessionName so a resumed wait reconstructs the same result.
+	if t.Spec.SessionRef == nil {
+		out["sessionName"] = sess.Name
+	}
+	// Restore the wake obligation only when idle-paused: an interruption
+	// between committing SyncWaiting and the initial activity touch must not
+	// leave an idle-paused session asleep while the wait polls. Touching a
+	// Running session every poll would churn its status needlessly.
+	if sess.Status.Phase == agentv1alpha1.SessionPhasePaused && sess.Spec.DesiredState == agentv1alpha1.DesiredStateRunning {
+		r.touchSession(ctx, &sess)
+	}
 	return r.awaitSyncReply(ctx, t, &sess, *trigger, out)
 }
 

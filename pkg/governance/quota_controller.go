@@ -157,6 +157,25 @@ func CheckQuota(ctx context.Context, c client.Client, ns string, addAgents, addT
 	return true, "", nil
 }
 
+// CheckHarnessReplacement gates a net-zero harness Pod replacement (config or
+// image roll): the rolled Pod already occupies a slot, so refuse only when
+// usage is strictly over the cap (e.g. the cap was lowered). At cap the
+// replacement is net-zero and proceeds, so a roll never deadlocks itself.
+func CheckHarnessReplacement(ctx context.Context, c client.Client, ns string) (bool, string, error) {
+	var q agentv1alpha1.AgentQuota
+	if err := c.Get(ctx, types.NamespacedName{Name: "default", Namespace: ns}, &q); err != nil {
+		return true, "", client.IgnoreNotFound(err)
+	}
+	used, err := aggregateUsage(ctx, c, ns)
+	if err != nil {
+		return false, "", err
+	}
+	if q.Spec.Hard.HarnessPods > 0 && used.HarnessPods > q.Spec.Hard.HarnessPods {
+		return false, "harnessPods quota exceeded", nil
+	}
+	return true, "", nil
+}
+
 // CheckSessionAdmission gates a session that is not yet admitted (phase "" or
 // Pending). Like CheckQuota it reads the "default" AgentQuota and aggregates
 // live usage. Such a caller is not counted by aggregateUsage's concurrent
