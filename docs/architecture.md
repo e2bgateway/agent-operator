@@ -634,8 +634,8 @@ governed dispatch: it resolves the named AgentSession (auto-creating an
 event-mode session when absent), submits the prompt as a session-bound
 AgentTask in the **default dispatch mode**, waits for the terminal phase,
 and prints `status.output`. It does NOT use append-to-session — that mode
-only stores a `user.message` event until Phase 3 and never reaches the
-runtime. Auto-created sessions stay Pending without an environmentRef, and
+stores a `user.message` event for the platform harness to answer (Phase 3)
+instead of dispatching a runtime task. Auto-created sessions stay Pending without an environmentRef, and
 each auto-create yields a fresh generated-name session (no cross-call
 continuity).
 

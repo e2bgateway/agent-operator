@@ -146,6 +146,7 @@
     "interruptible",
     "intstr",
     "iotamixing",
+    "isready",
     "jsontags",
     "keepalive",
     "kerrors",

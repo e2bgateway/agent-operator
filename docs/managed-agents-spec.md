@@ -574,16 +574,22 @@ Condensed from the former `docs/managed-agents-gap-analysis.md` (baseline
   on task success; cross-resource watches; protocol mocks + mock-runtime
   `--protocol`; pkg/sdk Go module; query-cli + three native examples; e2e
   10 → 14 tests. Limitations: unimplemented-features.md §3.
+- **Phase 3 (platform-harness + session behavior)** — session-side:
+  initialMessage enqueue, execution gates (autoStart/interruptible/resumable),
+  terminal callback, desiredState=Completed, visibility filtering + cursor
+  pagination, eventRetentionSeconds sweep. Harness-side: inline `spec.harness`
+  (harness-only agents, harnessPods quota + policy caps), per-session harness
+  Pod (SA/Role/RBAC/ConfigMap, HarnessReady/HarnessFailed, config-hash roll),
+  Anthropic model adapter + mockllm SSE, assistant/tool/streaming event
+  production, conversation checkpoints + restart recovery, mid-run interrupt,
+  sync execution mode, session-Failed promotion; e2e 14 → 16 tests.
+  Limitations: unimplemented-features.md §3.
 
 ## 11. Phased roadmap (forward)
 
 Detailed scope, reserved-field inventory and declared limitations:
 [unimplemented-features.md](unimplemented-features.md).
 
-- **Phase 3** — platform-harness (inline `spec.harness`), Anthropic model
-  adapter, assistant/tool event production, checkpoint-driven wake/recovery,
-  session retention behavior (initialMessage, execution gates, terminal
-  callback and the eventRetentionSeconds sweep already landed).
 - **Phase 4** — capability tokens + Event API authentication, credential
   projection enforcement, MCP tunnel, tool audit/approval state machine,
   domain egress enforcement, sandboxes quota.
