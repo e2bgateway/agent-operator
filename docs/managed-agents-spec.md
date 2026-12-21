@@ -141,8 +141,9 @@ Implemented: selector, allowedTools whitelist, deniedTools blacklist
 resourceCaps overlay, outputFilter passthrough, harness block
 (allowedImages prefix whitelist on the resolved harness image →
 HarnessReady=False PolicyRejected + no Pod; maxTurns capped at
-min(spec, policy) in the rendered config; maxToolCalls recorded,
-harness-side enforcement later).
+min(spec, policy) in the rendered config; maxToolCalls enforced per wake
+by the harness loop — graceful completion at the cap, remaining tool
+calls dropped).
 
 Reserved: allowedEgressDomains, session/credentials/approvals
 blocks. Deviation from the original spec YAML (additive principle wins):

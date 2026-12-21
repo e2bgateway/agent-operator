@@ -55,9 +55,10 @@ const (
 
 // Loop drives one session: it consumes user.message events, calls the model
 // adapter, executes tool_use requests and appends assistant/tool events.
-// It completes the session only on maxTurns/maxDuration; a plain assistant
-// reply leaves the session Running awaiting the next message, and shutdown
-// (Pod deletion/roll/restart) leaves it Running so recovery can resume.
+// It completes the session only on maxTurns/maxToolCalls/maxDuration; a
+// plain assistant reply leaves the session Running awaiting the next
+// message, and shutdown (Pod deletion/roll/restart) leaves it Running so
+// recovery can resume.
 type Loop struct {
 	Store       events.EventStore
 	Kube        client.Client
@@ -77,10 +78,12 @@ type Loop struct {
 // an append was retrying; Run exits cleanly on it.
 var errStopped = errors.New("session stopped during append retry")
 
-// runState carries the per-run turn counter, stream cursor and active-time
-// accounting (maxDuration counts active processing only, never paused time).
+// runState carries the per-run turn/tool counters, stream cursor and
+// active-time accounting (maxDuration counts active processing only, never
+// paused time). toolCalls is per wake: a restart starts it at zero.
 type runState struct {
 	turns       int32
+	toolCalls   int32
 	lastSeq     int64
 	active      time.Duration
 	activeSince time.Time
@@ -467,10 +470,17 @@ func (l *Loop) turn(ctx context.Context, sess *agentv1alpha1.AgentSession, strea
 			msgs = append(msgs, modeladapter.Message{Role: "assistant", Content: resp.Text})
 		}
 		for _, tu := range resp.ToolUses {
+			if l.limitsHit(st) {
+				// Tool cap reached: remaining tool_uses are dropped (the
+				// assistant text is already recorded); the outer loop
+				// completes the session gracefully, as with maxTurns.
+				break
+			}
 			content, err := l.callTool(ctx, sess, streamKey, st, triggerID, tu)
 			if err != nil {
 				return err
 			}
+			st.toolCalls++
 			msgs = append(msgs, modeladapter.Message{Role: "user", Content: content})
 		}
 	}
@@ -839,7 +849,8 @@ func (l *Loop) appendWithRetry(ctx context.Context, sess *agentv1alpha1.AgentSes
 }
 
 func (l *Loop) limitsHit(st *runState) bool {
-	return l.Cfg.Harness.MaxTurns > 0 && st.turns >= l.Cfg.Harness.MaxTurns
+	return l.Cfg.Harness.MaxTurns > 0 && st.turns >= l.Cfg.Harness.MaxTurns ||
+		l.Cfg.Harness.MaxToolCalls > 0 && st.toolCalls >= l.Cfg.Harness.MaxToolCalls
 }
 
 // expired reports whether the ACTIVE (non-paused) processing time has

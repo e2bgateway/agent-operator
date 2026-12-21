@@ -67,8 +67,8 @@ func (m *ModelConfig) UnmarshalJSON(data []byte) error {
 type Limits struct {
 	MaxTurns           int32 `json:"maxTurns,omitempty"`
 	MaxDurationSeconds int64 `json:"maxDurationSeconds,omitempty"`
-	// maxToolCalls is rendered from policy.harness; the loop does not
-	// enforce it yet (harness-side enforcement is a later task).
+	// MaxToolCalls caps tool invocations per wake (harness run); the loop
+	// completes the session gracefully when the cap is reached.
 	MaxToolCalls int32 `json:"maxToolCalls,omitempty"`
 	// CheckpointEveryTurns snapshots conversation state every N model turns
 	// (0 disables); Recovery bounds restart-from-checkpoint behavior.

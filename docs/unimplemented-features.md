@@ -19,7 +19,8 @@ Phase 3 is complete: the platform-harness runtime (`pkg/harness` +
 harness-only agents, the Anthropic model adapter (`pkg/modeladapter` +
 `pkg/mockllm`), conversation checkpoints + restart-from-checkpoint recovery,
 streaming, sync execution mode, mid-run interrupt, harnessPods quota and
-policy.harness caps are all implemented and exercised on kind
+policy.harness caps (maxTurns, per-wake maxToolCalls with graceful
+completion) are all implemented and exercised on kind
 (`TestHarnessSession` + `TestHarnessOperator`). Behavior and boundaries live
 in architecture §11 (Platform harness / Operator wiring) and the completed
 history below; the reserved-field table (§2) tracks what stays inert.
@@ -31,8 +32,6 @@ Still open within the harness surface (reserved fields or future work):
 - **`harness.ref` / AgentHarness CRD**: a reusable harness definition is a
   post-Phase-3 placeholder; today the harness config is rendered inline from
   `spec.harness`.
-- **`policy.harness.maxToolCalls` enforcement**: rendered into the config but
-  not yet enforced by the loop (allowedImages/maxTurns are enforced).
 - **Tool approval events**: configured harness tools are approval-free;
   `tool.call.approval_required`/`approved`/`rejected` are never produced
   (Phase 4 approval state machine).
@@ -120,7 +119,6 @@ additive.
 | `AgentEnvironment.spec.network.allowedDomains` | recorded, not enforced (egress gateway) |
 | `AgentPolicy.spec.allowedEgressDomains` | recorded, not enforced (egress gateway) |
 | `AgentPolicy.spec.session` / `.credentials` / `.approvals` | recorded, not enforced |
-| `AgentPolicy.spec.harness.maxToolCalls` | recorded in the rendered config; harness-side enforcement later (allowedImages/maxTurns are enforced) |
 | `AgentQuota.spec.hard.sandboxes` | reserved (Phase 4) |
 | `AgentQuota.spec.hard.toolCallsPerHour` / `.eventsPerSession` / `.storageBytes` / `.estimatedCostPerDay` | reserved — not aggregated, not enforced |
 

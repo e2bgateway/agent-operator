@@ -188,7 +188,7 @@ controller behavior yet — the full list is in
 | AgentSession | dual-track: legacy PVC continuity (Active/Idle) + event-mode state machine opted into via environmentRef/execution, driven by desiredState (Running/Paused/Cancelled/Completed); runtimeRef overrides the agent's runtime for bound tasks | phase (Pending/Starting/Running/Paused/Resuming, recoverable Failed, terminal Cancelled/Completed/Expired), sandbox (name/phase/endpoint), event pointers (sessionID/eventSequence/lastEventID/lastCheckpointID), usage, expiryTime snapshot, lastPauseTime/activityRevision/pauseActivityRevision/initialMessageEnqueuedTime markers, conditions (incl. EventStoreReady) |
 | AgentEnvironment | reusable execution environment: mode, sandbox templateRef, network boundary (allowedCIDRs enforced, allowedDomains recorded), lifecycle (idleTimeout/maxLifetime/cleanupPolicy); credentials/filesystem/resources recorded | phase (Ready/Degraded), sandboxTemplateReady, networkPolicyReady, conditions |
 | AgentRevision | immutable spec snapshot `<agent>-rev-<n>` (full ManagedAgentSpec JSON — new spec fields are covered automatically) | hash-deduplicated, pruned to revisionHistoryLimit |
-| AgentPolicy | selector + allowedTools whitelist + deniedTools + CIDR egress rules + harness caps (allowedImages/maxTurns enforced, maxToolCalls recorded); allowedEgressDomains/session/credentials/approvals recorded | appliedAgents; NetworkPolicies rendered |
+| AgentPolicy | selector + allowedTools whitelist + deniedTools + CIDR egress rules + harness caps (allowedImages/maxTurns/maxToolCalls enforced); allowedEgressDomains/session/credentials/approvals recorded | appliedAgents; NetworkPolicies rendered |
 | AgentQuota | namespace budgets named `default`: agents/concurrentTasks/tokensPerDay/gpu/sessions/concurrentSessions/harnessPods enforced; sandboxes/toolCallsPerHour/eventsPerSession/storageBytes/estimatedCostPerDay recorded | usage accounting (30s aggregation) |
 
 API conventions are enforced by kube-api-linter (`.golangci-kal.yml`, 15/17
@@ -1278,7 +1278,9 @@ is the test gateway).
   the tool context is in-memory; across turns replay carries user/assistant
   text only — full `tool_use`/`tool_result` block fidelity is a follow-up
   (adapter Message extension).
-- **Limits and completion**: `maxTurns` and `maxDurationSeconds` (active
+- **Limits and completion**: `maxTurns`, `maxToolCalls` (per wake; at the
+  cap remaining tool calls of the turn are dropped) and
+  `maxDurationSeconds` (active
   processing time only — paused time never counts) set
   `spec.desiredState=Completed` via Update (implicit resourceVersion lock,
   conflict-retried, UID-guarded; the owner's Cancelled/Completed intent
@@ -1354,9 +1356,10 @@ gates Pod creation (denied → `QuotaExceeded` on the session + 10s requeue;
 existing Pods keep running; terminal/policy-rejected sessions clear a stale
 denial). `policy.harness.allowedImages` is a prefix whitelist on the
 resolved image (rejected → no Pod), `maxTurns` caps the rendered config at
-min(spec, policy), and `maxToolCalls` is recorded for harness-side
-enforcement (later task). The agent creation quota gate is keyed on
-revision admission (§4 step 4): admitted harness-only agents skip it and
+min(spec, policy), and `maxToolCalls` takes the policy value and is enforced
+by the harness loop per wake: at the cap the session completes gracefully
+(like maxTurns) and remaining tool calls in the turn are dropped. The agent
+creation quota gate is keyed on revision admission (§4 step 4): admitted harness-only agents skip it and
 keep reconciling over budget; new agents are gated with add=0, so usage at
 exactly the limit never blocks them.
 

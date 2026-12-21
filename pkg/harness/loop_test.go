@@ -440,6 +440,156 @@ func TestUnknownToolFeedsErrorBack(t *testing.T) {
 	require.Contains(t, reqs[1].Messages[len(reqs[1].Messages)-1].Content, "nope")
 }
 
+// countingToolServer records POST bodies and replies with a fixed JSON result.
+func countingToolServer(t *testing.T) (string, func() []map[string]any) {
+	t.Helper()
+	var mu sync.Mutex
+	var got []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		got = append(got, body)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"echo":"ok"}`))
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL, func() []map[string]any {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]map[string]any(nil), got...)
+	}
+}
+
+func TestMaxToolCallsCompletes(t *testing.T) {
+	url, bodies := countingToolServer(t)
+	f := newLoopFixture(t, mockllm.Script{Text: "calling", ToolUses: []modeladapter.ToolUse{
+		{ID: "tu1", Name: "echo", Input: json.RawMessage(`{"text":"a"}`)},
+		{ID: "tu2", Name: "echo", Input: json.RawMessage(`{"text":"b"}`)},
+	}})
+	f.appendUser(t, "go")
+	done := f.run(t, f.loop(Config{
+		Harness: Limits{MaxToolCalls: 1},
+		Tools:   []ToolEntry{{Name: "echo", Endpoint: url}},
+	}))
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("loop did not exit at maxToolCalls")
+	}
+	require.Equal(t, agentv1alpha1.DesiredStateCompleted, f.session(t).Spec.DesiredState)
+	results := f.eventsOfType(t, events.TypeToolCallResult)
+	require.Len(t, results, 1)
+	require.Equal(t, "harness-tool-result:uid-s1:1:tu1", results[0].IdempotencyKey)
+	require.Len(t, bodies(), 1, "second tool must never be POSTed")
+	require.Len(t, f.llm.Requests(), 1, "no model call after the cap")
+	// The assistant text of the capped turn is still recorded.
+	require.Len(t, f.eventsOfType(t, events.TypeAssistantMessage), 1)
+}
+
+func TestMaxToolCallsAcrossTurns(t *testing.T) {
+	url, bodies := countingToolServer(t)
+	f := newLoopFixture(t,
+		mockllm.Script{Text: "one", ToolUses: []modeladapter.ToolUse{
+			{ID: "tu1", Name: "echo", Input: json.RawMessage(`{"text":"a"}`)},
+		}},
+		mockllm.Script{Text: "two", ToolUses: []modeladapter.ToolUse{
+			{ID: "tu2", Name: "echo", Input: json.RawMessage(`{"text":"b"}`)},
+		}},
+	)
+	f.appendUser(t, "go")
+	done := f.run(t, f.loop(Config{
+		Harness: Limits{MaxToolCalls: 2},
+		Tools:   []ToolEntry{{Name: "echo", Endpoint: url}},
+	}))
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("loop did not exit at the second tool call")
+	}
+	require.Equal(t, agentv1alpha1.DesiredStateCompleted, f.session(t).Spec.DesiredState)
+	require.Len(t, f.eventsOfType(t, events.TypeToolCallResult), 2)
+	require.Len(t, bodies(), 2)
+	require.Len(t, f.llm.Requests(), 2, "cap completes before a third model call")
+}
+
+func TestMaxToolCallsZeroUnlimited(t *testing.T) {
+	url, bodies := countingToolServer(t)
+	f := newLoopFixture(t,
+		mockllm.Script{Text: "calling", ToolUses: []modeladapter.ToolUse{
+			{ID: "tu1", Name: "echo", Input: json.RawMessage(`{"text":"a"}`)},
+			{ID: "tu2", Name: "echo", Input: json.RawMessage(`{"text":"b"}`)},
+		}},
+		mockllm.Script{Text: "done"},
+	)
+	f.appendUser(t, "go")
+	done := f.run(t, f.loop(Config{Tools: []ToolEntry{{Name: "echo", Endpoint: url}}}))
+
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 2 })
+	require.Len(t, f.eventsOfType(t, events.TypeToolCallResult), 2)
+	require.Len(t, bodies(), 2)
+	require.Equal(t, agentv1alpha1.DesiredStateRunning, f.session(t).Spec.DesiredState)
+	select {
+	case err := <-done:
+		t.Fatalf("loop exited with unlimited tool calls: %v", err)
+	default:
+	}
+}
+
+// TestMaxToolCallsResetOnRestart pins per-wake semantics: a restarted harness
+// (new Run on a still-Running session) starts the tool counter at zero.
+func TestMaxToolCallsResetOnRestart(t *testing.T) {
+	url, bodies := countingToolServer(t)
+	f := newLoopFixture(t,
+		mockllm.Script{Text: "one", ToolUses: []modeladapter.ToolUse{
+			{ID: "tu1", Name: "echo", Input: json.RawMessage(`{"text":"a"}`)},
+		}},
+		mockllm.Script{Text: "settled"},
+		mockllm.Script{Text: "two", ToolUses: []modeladapter.ToolUse{
+			{ID: "tu2", Name: "echo", Input: json.RawMessage(`{"text":"b"}`)},
+			{ID: "tu3", Name: "echo", Input: json.RawMessage(`{"text":"c"}`)},
+		}},
+	)
+	cfg := Config{
+		Harness: Limits{MaxToolCalls: 2},
+		Tools:   []ToolEntry{{Name: "echo", Endpoint: url}},
+	}
+	f.appendUser(t, "wake one")
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	done1 := make(chan error, 1)
+	go func() { done1 <- f.loop(cfg).Run(ctx1) }()
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 2 })
+	cancel1()
+	select {
+	case err := <-done1:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("first run did not exit")
+	}
+	require.Equal(t, agentv1alpha1.DesiredStateRunning, f.session(t).Spec.DesiredState)
+
+	f.appendUser(t, "wake two")
+	done := f.run(t, f.loop(cfg))
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("second run did not exit at maxToolCalls")
+	}
+	require.Equal(t, agentv1alpha1.DesiredStateCompleted, f.session(t).Spec.DesiredState)
+	// Counter reset: wake two executes BOTH tools (1+2=3 overall) before the cap.
+	require.Len(t, f.eventsOfType(t, events.TypeToolCallResult), 3)
+	require.Len(t, bodies(), 3)
+}
+
 // flakyStore fails the first limit assistant appends, then delegates.
 type flakyStore struct {
 	events.EventStore

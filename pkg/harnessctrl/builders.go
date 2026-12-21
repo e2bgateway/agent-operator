@@ -104,7 +104,8 @@ func BuildConfig(a *agentv1alpha1.ManagedAgent, tools []*agentv1alpha1.AgentTool
 		}
 	}
 	// Policy caps maxTurns at min(spec, policy); an unset spec limit (0 =
-	// unlimited) takes the policy value. maxToolCalls is recorded only.
+	// unlimited) takes the policy value. maxToolCalls is passed through
+	// verbatim; the loop enforces it per wake.
 	if opts.MaxTurns != nil && (cfg.Harness.MaxTurns == 0 || *opts.MaxTurns < cfg.Harness.MaxTurns) {
 		cfg.Harness.MaxTurns = *opts.MaxTurns
 	}
