@@ -15,6 +15,8 @@
 package harnessctrl
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -35,6 +37,32 @@ import (
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 	"github.com/e2bgateway/agent-operator/pkg/harness"
 )
+
+// TestDefaultImagePinnedToVersion guards against a mutable :latest default:
+// the compiled-in harness image tag and the helm values tag must both equal
+// the repo VERSION file content (mirrors pkg/eventapi's guard).
+func TestDefaultImagePinnedToVersion(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "VERSION"))
+	require.NoError(t, err)
+	version := strings.TrimSpace(string(data))
+	require.NotEmpty(t, version)
+
+	assert.Equal(t, "ghcr.io/e2bgateway/agent-harness:"+version, DefaultImage)
+	assert.NotContains(t, DefaultImage, ":latest", "default harness image must be version-pinned")
+
+	// Helm values must carry the same pinned tag (chart-only wiring path).
+	valuesData, err := os.ReadFile(filepath.Join("..", "..", "helm", "agent-operator", "values.yaml"))
+	require.NoError(t, err)
+	var values struct {
+		Harness struct {
+			Image struct {
+				Tag string `json:"tag"`
+			} `json:"image"`
+		} `json:"harness"`
+	}
+	require.NoError(t, yaml.Unmarshal(valuesData, &values))
+	assert.Equal(t, version, values.Harness.Image.Tag, "helm harness.image.tag must match VERSION")
+}
 
 // cleanup deletes obj after the test (envtest has no GC; explicit deletes
 // keep the shared "default" namespace tidy between tests).
