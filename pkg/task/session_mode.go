@@ -169,10 +169,9 @@ func sessionSyncMode(sess *agentv1alpha1.AgentSession) bool {
 	return sess.Spec.Execution != nil && sess.Spec.Execution.Mode == sessionModeSync
 }
 
-// awaitSyncReply keeps a sync-session task Running until the assistant.message
-// correlated to its user.message lands, then succeeds with the reply in the
-// output. The wait is bounded from the user.message append timestamp; expiry
-// fails the task terminally. Requeue polling never blocks the worker.
+// awaitSyncReply keeps a sync-session task Running until the correlated
+// assistant.message lands, then succeeds with the reply. The wait is bounded
+// from the trigger timestamp; expiry fails terminally without blocking.
 func (r *AgentTaskReconciler) awaitSyncReply(ctx context.Context, t *agentv1alpha1.AgentTask, sess *agentv1alpha1.AgentSession, trigger events.Event, out map[string]any) (ctrl.Result, error) {
 	reply, text, err := r.findSyncReply(ctx, sess, trigger)
 	if err != nil {
@@ -237,7 +236,13 @@ func (r *AgentTaskReconciler) reconcileSyncWait(ctx context.Context, t *agentv1a
 		return ctrl.Result{}, err
 	}
 	if trigger == nil {
-		return r.conditionRequeue(ctx, t, agentv1alpha1.ConditionSessionNotRunning, "sync trigger event not found", notReadyRequeue)
+		// The trigger was durably stored before SyncWaiting was set, so its
+		// absence is permanent: retention swept it, or a replacement session
+		// (new UID → new sessionID → fresh stream) took the name. Fail closed.
+		t.Status.Attempts++
+		meta.RemoveStatusCondition(&t.Status.Conditions, conditionSyncWaiting)
+		return r.finishTask(ctx, t, nil, agentv1alpha1.TaskPhaseFailed, agentv1alpha1.ConditionTaskFailed,
+			"sync trigger event no longer exists in the session stream")
 	}
 	out := map[string]any{
 		"eventId":    trigger.EventID,
@@ -247,9 +252,11 @@ func (r *AgentTaskReconciler) reconcileSyncWait(ctx context.Context, t *agentv1a
 	return r.awaitSyncReply(ctx, t, &sess, *trigger, out)
 }
 
-// syncTrigger locates the task's stored user.message (correlationId = task
-// name, producer agent-operator) by paging the session stream.
+// syncTrigger locates the task's stored user.message by its UID-scoped
+// idempotency key (task:<UID>, as the append path stores it), so a recreated
+// same-name task never resolves the deleted task's trigger.
 func (r *AgentTaskReconciler) syncTrigger(ctx context.Context, t *agentv1alpha1.AgentTask, sess *agentv1alpha1.AgentSession) (*events.Event, error) {
+	key := "task:" + string(t.UID)
 	var after int64
 	for {
 		evs, err := r.Events.Read(ctx, sessionStreamKey(sess), after, 1000)
@@ -259,7 +266,7 @@ func (r *AgentTaskReconciler) syncTrigger(ctx context.Context, t *agentv1alpha1.
 		for i := range evs {
 			ev := &evs[i]
 			after = ev.Sequence
-			if ev.Type == events.TypeUserMessage && ev.Producer == "agent-operator" && ev.CorrelationID == t.Name {
+			if ev.Type == events.TypeUserMessage && ev.Producer == "agent-operator" && ev.IdempotencyKey == key {
 				return ev, nil
 			}
 		}

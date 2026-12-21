@@ -21,8 +21,11 @@ import (
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 	"github.com/e2bgateway/agent-operator/pkg/events"
@@ -64,8 +67,8 @@ func newSyncTask(t *testing.T, prefix string) {
 }
 
 // appendSyncReply appends the assistant.message correlated to the task's
-// user.message, standing in for the harness reply.
-func appendSyncReply(t *testing.T, prefix, reply string) {
+// user.message, standing in for the harness reply; returns its event ID.
+func appendSyncReply(t *testing.T, prefix, reply string) string {
 	t.Helper()
 	sess := getSession(t, prefix+"-sess")
 	var trigger events.Event
@@ -78,16 +81,77 @@ func appendSyncReply(t *testing.T, prefix, reply string) {
 		}
 		return false
 	})
+	return appendReplyTo(t, sess, trigger.EventID, reply)
+}
+
+// appendReplyTo appends a harness assistant.message correlated to triggerID.
+func appendReplyTo(t *testing.T, sess *agentv1alpha1.AgentSession, triggerID, reply string) string {
+	t.Helper()
 	payload, err := json.Marshal(map[string]string{"message": reply})
 	require.NoError(t, err)
-	_, err = suiteEvents.Append(ctx, sessionStreamKey(sess), events.Event{
+	id, err := suiteEvents.Append(ctx, sessionStreamKey(sess), events.Event{
 		Type:          events.TypeAssistantMessage,
 		Producer:      "agent-harness",
-		CorrelationID: trigger.EventID,
+		CorrelationID: triggerID,
 		Visibility:    events.VisibilityUser,
 		Payload:       payload,
 	})
 	require.NoError(t, err)
+	return id
+}
+
+// appendTaskTrigger appends the task's user.message exactly as the operator
+// append path does (UID-scoped idempotency key); returns its event ID.
+func appendTaskTrigger(t *testing.T, sess *agentv1alpha1.AgentSession, taskName string, uid types.UID, msg string) string {
+	t.Helper()
+	payload, err := json.Marshal(map[string]string{"message": msg})
+	require.NoError(t, err)
+	id, err := suiteEvents.AppendIfAbsent(ctx, sessionStreamKey(sess), "task:"+string(uid), events.Event{
+		Type:          events.TypeUserMessage,
+		Producer:      "agent-operator",
+		CorrelationID: taskName,
+		Payload:       payload,
+	})
+	require.NoError(t, err)
+	return id
+}
+
+// enterSyncWait pokes a task into the durable sync-wait state (Running +
+// SyncWaiting) without a registered reconciler, as it would be persisted
+// before an operator restart.
+func enterSyncWait(t *testing.T, name string) {
+	t.Helper()
+	pokeStatus(t, &agentv1alpha1.AgentTask{Name: name, Namespace: "default"}, func(live *agentv1alpha1.AgentTask) {
+		live.Status.Phase = agentv1alpha1.TaskPhaseRunning
+		live.Status.ObservedGeneration = live.Generation
+		meta.SetStatusCondition(&live.Status.Conditions, metav1.Condition{
+			Type:               conditionSyncWaiting,
+			Status:             metav1.ConditionTrue,
+			Reason:             "AwaitingAssistantReply",
+			Message:            "waiting for the assistant reply",
+			ObservedGeneration: live.Generation,
+		})
+	})
+}
+
+// newFreshSyncReconciler builds an UNREGISTERED reconciler on the suite event
+// store — a stand-in for a restarted operator process picking up a wait.
+func newFreshSyncReconciler() *AgentTaskReconciler {
+	d := &Dispatcher{Runtime: pkgruntime.NewClient(2 * time.Second), URLFor: func(*corev1.Pod) string { return "" }}
+	return newSuiteTaskReconciler(d)
+}
+
+// requireSyncTerminalFailed asserts the terminal-failure shape shared by the
+// trigger-absent and session-gone legs.
+func requireSyncTerminalFailed(t *testing.T, name, msgPart string) {
+	t.Helper()
+	live := getTaskObj(t, name)
+	require.NotNil(t, live.Status.CompletionTime)
+	cond := meta.FindStatusCondition(live.Status.Conditions, agentv1alpha1.ConditionTaskFailed)
+	require.NotNil(t, cond)
+	require.Equal(t, metav1.ConditionTrue, cond.Status)
+	require.Contains(t, cond.Message, msgPart)
+	require.Nil(t, meta.FindStatusCondition(live.Status.Conditions, conditionSyncWaiting))
 }
 
 // TestTaskSyncReturnsReply: a sync-session append-to-session task stays
@@ -113,7 +177,7 @@ func TestTaskSyncReturnsReply(t *testing.T) {
 	_, submitted := f.submitted("tms-task")
 	require.False(t, submitted, "sync session tasks never submit to the runtime")
 
-	appendSyncReply(t, "tms", "sync reply")
+	replyID := appendSyncReply(t, "tms", "sync reply")
 	eventually(t, 30*time.Second, func() bool { return taskPhase(t, "tms-task") == agentv1alpha1.TaskPhaseSucceeded })
 
 	live := getTaskObj(t, "tms-task")
@@ -121,9 +185,146 @@ func TestTaskSyncReturnsReply(t *testing.T) {
 	var out map[string]any
 	require.NoError(t, json.Unmarshal(live.Status.Output.Raw, &out))
 	require.Equal(t, "sync reply", out["assistantMessage"])
-	require.NotEmpty(t, out["assistantEventId"])
+	require.Equal(t, replyID, out["assistantEventId"])
 	require.NotEmpty(t, out["eventId"])
 	require.Equal(t, "tms-sess", out["sessionRef"])
+	replyEv, err := suiteEvents.Get(ctx, sessionStreamKey(getSession(t, "tms-sess")), replyID)
+	require.NoError(t, err)
+	require.InDelta(t, replyEv.Sequence, out["assistantSequence"], 0)
+}
+
+// TestTaskSyncRestartResolvesByUID: after a completed sync exchange, a
+// recreated same-name task (new UID) restarting mid-wait must resolve its
+// OWN trigger — never return the deleted task's stale reply.
+func TestTaskSyncRestartResolvesByUID(t *testing.T) {
+	skipWithoutEnvtest(t)
+	newSyncSessionFixture(t, "tmr", "10.1.7.4")
+	newSyncTask(t, "tmr")
+	sess := getSession(t, "tmr-sess")
+
+	// The first task completes a full sync exchange (U1/A1).
+	first := getTaskObj(t, "tmr-task")
+	u1 := appendTaskTrigger(t, sess, "tmr-task", first.UID, "first question")
+	appendReplyTo(t, sess, u1, "stale reply")
+	require.NoError(t, k8sClient.Delete(ctx, first))
+	eventually(t, 15*time.Second, func() bool {
+		var got agentv1alpha1.AgentTask
+		return apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: "tmr-task", Namespace: "default"}, &got))
+	})
+
+	// Recreate the same name (new UID), append U2, restart mid-wait with a
+	// fresh reconciler instance.
+	newSyncTask(t, "tmr")
+	second := getTaskObj(t, "tmr-task")
+	require.NotEqual(t, first.UID, second.UID)
+	u2 := appendTaskTrigger(t, sess, "tmr-task", second.UID, "second question")
+	enterSyncWait(t, "tmr-task")
+	r := newFreshSyncReconciler()
+
+	// U2 has no reply yet: the fresh reconciler must keep waiting.
+	var res ctrl.Result
+	eventually(t, 10*time.Second, func() bool {
+		var err error
+		res, err = reconcileTask(t, r, "tmr-task")
+		return err == nil
+	})
+	require.Positive(t, res.RequeueAfter)
+	require.Equal(t, agentv1alpha1.TaskPhaseRunning, taskPhase(t, "tmr-task"))
+
+	// Only the fresh reply completes the restarted task.
+	a2 := appendReplyTo(t, sess, u2, "fresh reply")
+	eventually(t, 10*time.Second, func() bool {
+		_, _ = reconcileTask(t, r, "tmr-task")
+		return taskPhase(t, "tmr-task") == agentv1alpha1.TaskPhaseSucceeded
+	})
+	live := getTaskObj(t, "tmr-task")
+	var out map[string]any
+	require.NoError(t, json.Unmarshal(live.Status.Output.Raw, &out))
+	require.Equal(t, "fresh reply", out["assistantMessage"])
+	require.Equal(t, a2, out["assistantEventId"])
+	require.Equal(t, u2, out["eventId"])
+	replyEv, err := suiteEvents.Get(ctx, sessionStreamKey(sess), a2)
+	require.NoError(t, err)
+	require.InDelta(t, replyEv.Sequence, out["assistantSequence"], 0)
+}
+
+// TestTaskSyncTriggerDeletedFails: retention deleting the trigger mid-wait
+// must fail the task terminally, not requeue forever with SyncWaiting set.
+func TestTaskSyncTriggerDeletedFails(t *testing.T) {
+	skipWithoutEnvtest(t)
+	newSyncSessionFixture(t, "tmd", "10.1.7.5")
+	newSyncTask(t, "tmd")
+	sess := getSession(t, "tmd-sess")
+	task := getTaskObj(t, "tmd-task")
+	appendTaskTrigger(t, sess, "tmd-task", task.UID, "question")
+	enterSyncWait(t, "tmd-task")
+	deleted, err := suiteEvents.DeleteOlderThan(ctx, sessionStreamKey(sess), time.Now().Add(time.Minute))
+	require.NoError(t, err)
+	require.Positive(t, deleted)
+
+	r := newFreshSyncReconciler()
+	eventually(t, 15*time.Second, func() bool {
+		// A stale suite reconciler's in-flight append can re-store the trigger
+		// once (the sweep freed its key); keep sweeping until the wait fails.
+		_, _ = suiteEvents.DeleteOlderThan(ctx, sessionStreamKey(sess), time.Now().Add(time.Minute))
+		_, _ = reconcileTask(t, r, "tmd-task")
+		return taskPhase(t, "tmd-task") == agentv1alpha1.TaskPhaseFailed
+	})
+	requireSyncTerminalFailed(t, "tmd-task", "trigger")
+}
+
+// TestTaskSyncSessionReplacedFails: a deleted+recreated same-name session
+// (new UID, fresh stream) must fail the waiting task like a deleted one.
+func TestTaskSyncSessionReplacedFails(t *testing.T) {
+	skipWithoutEnvtest(t)
+	newSyncSessionFixture(t, "tmx", "10.1.7.6")
+	newSyncTask(t, "tmx")
+	sess := getSession(t, "tmx-sess")
+	task := getTaskObj(t, "tmx-task")
+	appendTaskTrigger(t, sess, "tmx-task", task.UID, "question")
+	enterSyncWait(t, "tmx-task")
+
+	require.NoError(t, k8sClient.Delete(ctx, sess))
+	eventually(t, 15*time.Second, func() bool {
+		var got agentv1alpha1.AgentSession
+		return apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: "tmx-sess", Namespace: "default"}, &got))
+	})
+	replacement := sess.DeepCopy()
+	replacement.ResourceVersion = ""
+	replacement.UID = ""
+	require.NoError(t, k8sClient.Create(ctx, replacement))
+
+	r := newFreshSyncReconciler()
+	eventually(t, 10*time.Second, func() bool {
+		_, _ = reconcileTask(t, r, "tmx-task")
+		return taskPhase(t, "tmx-task") == agentv1alpha1.TaskPhaseFailed
+	})
+	requireSyncTerminalFailed(t, "tmx-task", "trigger")
+}
+
+// TestTaskSyncSessionDeletedFails: deleting the session mid-wait fails the
+// task terminally — no reply can ever land.
+func TestTaskSyncSessionDeletedFails(t *testing.T) {
+	skipWithoutEnvtest(t)
+	newSyncSessionFixture(t, "tmz", "10.1.7.7")
+	newSyncTask(t, "tmz")
+	sess := getSession(t, "tmz-sess")
+	task := getTaskObj(t, "tmz-task")
+	appendTaskTrigger(t, sess, "tmz-task", task.UID, "question")
+	enterSyncWait(t, "tmz-task")
+
+	require.NoError(t, k8sClient.Delete(ctx, sess))
+	eventually(t, 15*time.Second, func() bool {
+		var got agentv1alpha1.AgentSession
+		return apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: "tmz-sess", Namespace: "default"}, &got))
+	})
+
+	r := newFreshSyncReconciler()
+	eventually(t, 10*time.Second, func() bool {
+		_, _ = reconcileTask(t, r, "tmz-task")
+		return taskPhase(t, "tmz-task") == agentv1alpha1.TaskPhaseFailed
+	})
+	requireSyncTerminalFailed(t, "tmz-task", "session deleted")
 }
 
 // TestTaskSyncTimeoutFails: without an assistant reply the bounded sync wait

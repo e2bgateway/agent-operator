@@ -104,7 +104,7 @@ type sseEvent struct {
 			OutputTokens int64 `json:"output_tokens"`
 		} `json:"usage"`
 	} `json:"message"`
-	Usage struct {
+	Usage *struct {
 		InputTokens  int64 `json:"input_tokens"`
 		OutputTokens int64 `json:"output_tokens"`
 	} `json:"usage"`
@@ -120,6 +120,7 @@ func parseSSE(r io.Reader, onDelta func(Delta) error) (Response, error) {
 	var text, thinking strings.Builder
 	blocks := make(map[int]*streamBlock)
 	var inTok, outTok int64
+	var stopped bool
 
 	emit := func(kind, chunk string) error {
 		if onDelta == nil {
@@ -170,7 +171,12 @@ func parseSSE(r io.Reader, onDelta func(Delta) error) (Response, error) {
 				}
 			}
 		case "message_delta":
-			outTok = ev.Usage.OutputTokens
+			// A delta without usage must not zero the accumulated tokens.
+			if ev.Usage != nil {
+				outTok = ev.Usage.OutputTokens
+			}
+		case "message_stop":
+			stopped = true
 		case "error":
 			return fmt.Errorf("anthropic stream: %s: %s", ev.Error.Type, ev.Error.Message)
 		}
@@ -178,8 +184,12 @@ func parseSSE(r io.Reader, onDelta func(Delta) error) (Response, error) {
 	}
 
 	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64*1024), 1024*1024)
-	for sc.Scan() {
+	// Generous line cap: a single data line can carry a large tool input
+	// (Complete reads unbounded).
+	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	// message_stop ends the stream even if the server keeps the connection
+	// open; anything after it is ignored.
+	for !stopped && sc.Scan() {
 		line := sc.Text()
 		switch {
 		case line == "":
@@ -194,8 +204,10 @@ func parseSSE(r io.Reader, onDelta func(Delta) error) (Response, error) {
 	if err := sc.Err(); err != nil {
 		return Response{}, fmt.Errorf("anthropic stream: read: %w", err)
 	}
-	if err := flush(); err != nil {
-		return Response{}, err
+	if !stopped {
+		if err := flush(); err != nil {
+			return Response{}, err
+		}
 	}
 
 	var uses []ToolUse

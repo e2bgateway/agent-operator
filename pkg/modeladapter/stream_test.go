@@ -20,7 +20,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -157,4 +159,62 @@ func TestCompleteStreamNonOK(t *testing.T) {
 	_, err := c.CompleteStream(context.Background(), userRequest(), nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "429")
+}
+
+// TestCompleteStreamStopsAtMessageStop: message_stop ends the parse even if
+// the server keeps the connection open; post-stop events are never consumed.
+func TestCompleteStreamStopsAtMessageStop(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, sseBody)
+		w.(http.Flusher).Flush()
+		// A late event after message_stop must not reach the response.
+		_, _ = io.WriteString(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"LATE\"}}\n\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done() // hold the connection open until the client leaves
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resp, err := c.CompleteStream(ctx, userRequest(), nil)
+	require.NoError(t, err)
+	assert.Equal(t, "Hello world", resp.Text)
+	assert.Equal(t, int64(42), resp.OutputTokens)
+}
+
+// TestCompleteStreamDeltaWithoutUsage: a message_delta carrying no usage
+// must not zero the tokens accumulated from message_start.
+func TestCompleteStreamDeltaWithoutUsage(t *testing.T) {
+	body := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":25,\"output_tokens\":7}}}\n\n" +
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n" +
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n" +
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+	c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, body)
+	})
+	resp, err := c.CompleteStream(context.Background(), userRequest(), nil)
+	require.NoError(t, err)
+	assert.Equal(t, "ok", resp.Text)
+	assert.Equal(t, int64(25), resp.InputTokens)
+	assert.Equal(t, int64(7), resp.OutputTokens)
+}
+
+// TestCompleteStreamLargeDataLine: a single SSE data line above the old 1MB
+// scanner cap must parse (Complete reads unbounded).
+func TestCompleteStreamLargeDataLine(t *testing.T) {
+	big := strings.Repeat("a", 2*1024*1024)
+	payload, err := json.Marshal(map[string]any{
+		"type":  "content_block_delta",
+		"index": 0,
+		"delta": map[string]string{"type": "text_delta", "text": big},
+	})
+	require.NoError(t, err)
+	body := "data: " + string(payload) + "\n\n"
+	c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, body)
+	})
+	resp, err := c.CompleteStream(context.Background(), userRequest(), nil)
+	require.NoError(t, err)
+	assert.Equal(t, big, resp.Text)
 }
