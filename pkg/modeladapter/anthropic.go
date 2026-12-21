@@ -103,7 +103,12 @@ func (c *Client) httpClient() (*http.Client, error) {
 	}
 	if hc.CheckRedirect == nil {
 		cp := *hc
-		cp.CheckRedirect = func(req *http.Request, _ []*http.Request) error {
+		cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			// Preserve Go's default ten-redirect limit (overriding CheckRedirect
+			// otherwise removes it); a credentialed cycle must not hang.
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
 			if !secureForCredentials(req.URL) {
 				return fmt.Errorf("refusing redirect to %q: the API key must not travel over plaintext", req.URL)
 			}

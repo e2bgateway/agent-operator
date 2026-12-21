@@ -20,6 +20,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -81,6 +82,24 @@ func TestCompleteRefusesPlaintextRedirect(t *testing.T) {
 	_, err := c.Complete(context.Background(), userRequest())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "plaintext")
+}
+
+// TestCompleteStopsRedirectCycle: overriding CheckRedirect must not remove Go's
+// default ten-redirect limit — a credentialed HTTPS redirect cycle stops, not
+// hangs until cancellation.
+func TestCompleteStopsRedirectCycle(t *testing.T) {
+	var hops atomic.Int64
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hops.Add(1)
+		w.Header().Set("Location", "/v1/messages")
+		w.WriteHeader(http.StatusFound)
+	}))
+	t.Cleanup(srv.Close)
+	c := &Client{Endpoint: srv.URL, Model: "m", APIKey: "secret", HTTP: srv.Client()}
+	_, err := c.Complete(context.Background(), userRequest())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "10 redirects")
+	assert.LessOrEqual(t, hops.Load(), int64(11), "must stop at the ten-redirect limit")
 }
 
 func TestCompleteTextRoundTrip(t *testing.T) {

@@ -404,6 +404,12 @@ func TestTaskSyncCreateSessionReuseResolves(t *testing.T) {
 	createReadyAgent(t, "tmc-agent")
 	cleanupAgent(t, "tmc-agent", "default")
 	cleanupSession(t, "tmc-task-sess", "default")
+	// A prior run's session may still be deleting (finalizer); wait for it to
+	// disappear so Create does not race an AlreadyExists.
+	eventually(t, 30*time.Second, func() bool {
+		err := k8sClient.Get(ctx, types.NamespacedName{Name: "tmc-task-sess", Namespace: "default"}, &agentv1alpha1.AgentSession{})
+		return apierrors.IsNotFound(err)
+	})
 	s := &agentv1alpha1.AgentSession{
 		Name: "tmc-task-sess", Namespace: "default",
 		Labels: map[string]string{taskSessionLabel: "tmc-task"},

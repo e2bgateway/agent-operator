@@ -73,7 +73,7 @@ func (l *Loop) saveCheckpoint(ctx context.Context, sess *agentv1alpha1.AgentSess
 		Producer:   producer,
 		Visibility: events.VisibilityInternal,
 		Payload:    l.payload(map[string]string{"checkpointId": cpID, "turn": strconv.Itoa(int(st.turns))}),
-	})
+	}, true)
 }
 
 // recover restores conversation state from the latest harness_ checkpoint,
@@ -140,7 +140,7 @@ func (l *Loop) recover(ctx context.Context, sess *agentv1alpha1.AgentSession, st
 			"turn":         strconv.Itoa(int(cs.Turns)),
 			"sequence":     strconv.FormatInt(cp.Sequence, 10),
 		}),
-	})
+	}, true)
 }
 
 // failedAppendBudget bounds the best-effort session.failed append so a store
@@ -179,7 +179,7 @@ func (l *Loop) appendFailed(ctx context.Context, sess *agentv1alpha1.AgentSessio
 		Payload: l.payload(map[string]string{
 			"reason": fmt.Sprintf("recovery attempts exhausted (%d/%d)", attempts, l.Cfg.Harness.Recovery.maxAttempts()),
 		}),
-	}); err != nil {
+	}, true); err != nil {
 		log.FromContext(ctx).Error(err, "session.failed append on exhaustion failed", "session", l.SessionName)
 	}
 }

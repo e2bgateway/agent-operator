@@ -872,6 +872,37 @@ func TestMaxDurationBoundsAppendRetry(t *testing.T) {
 	})
 }
 
+// graceStore fails assistant-message appends until opened, to exercise the
+// completed-work grace period past the active-time budget.
+type graceStore struct {
+	events.EventStore
+	open atomic.Bool
+}
+
+func (s *graceStore) AppendIfAbsent(ctx context.Context, sessionID, key string, ev events.Event) (string, error) {
+	if strings.HasPrefix(key, "harness-assistant:") && !s.open.Load() {
+		return "", errors.New("store down")
+	}
+	return s.EventStore.AppendIfAbsent(ctx, sessionID, key, ev)
+}
+
+// TestCompletedWorkSurvivesBudgetExpiry: an assistant.message whose append
+// fails past maxDurationSeconds is still stored within the completed-work
+// grace period — completed work is not silently dropped at budget expiry.
+func TestCompletedWorkSurvivesBudgetExpiry(t *testing.T) {
+	f := newLoopFixture(t, mockllm.Script{Text: "durable"})
+	f.appendUser(t, "hello")
+	gs := &graceStore{EventStore: f.store}
+	l := f.loop(Config{Harness: Limits{MaxDurationSeconds: 1}})
+	l.Store = gs
+	f.run(t, l)
+	// Let the 1s budget expire while the assistant append keeps failing.
+	time.Sleep(1500 * time.Millisecond)
+	gs.open.Store(true) // recover within the 30s completed-work grace
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 1 })
+	require.Equal(t, "durable", payloadString(t, f.eventsOfType(t, events.TypeAssistantMessage)[0], "message"))
+}
+
 // appendFailed is best-effort: on a sustained store outage it must give up
 // within its bounded budget, not block the exhaustion exit indefinitely.
 func TestAppendFailedBoundedOnStoreOutage(t *testing.T) {

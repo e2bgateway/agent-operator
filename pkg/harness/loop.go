@@ -166,7 +166,7 @@ func (l *Loop) run(ctx context.Context) error {
 		Producer:   producer,
 		Visibility: events.VisibilityInternal,
 		Payload:    l.payload(map[string]string{"session": l.SessionName, "model": l.Cfg.Model.Name}),
-	}); err != nil {
+	}, false); err != nil {
 		if errors.Is(err, errBudgetExhausted) {
 			return l.completeSession(ctx, sess)
 		}
@@ -557,7 +557,7 @@ func (l *Loop) deltaAppender(ctx context.Context, sess *agentv1alpha1.AgentSessi
 				CorrelationID: triggerID,
 				Visibility:    events.VisibilityInternal,
 				Payload:       l.payload(map[string]string{"model": l.Cfg.Model.Name}),
-			}); err != nil {
+			}, false); err != nil {
 				return err
 			}
 		}
@@ -569,7 +569,7 @@ func (l *Loop) deltaAppender(ctx context.Context, sess *agentv1alpha1.AgentSessi
 			CorrelationID: triggerID,
 			Visibility:    events.VisibilityInternal,
 			Payload:       l.payload(map[string]string{"kind": d.Kind, "delta": d.Text, "model": l.Cfg.Model.Name}),
-		})
+		}, false)
 	}
 }
 
@@ -584,7 +584,7 @@ func (l *Loop) appendTurnEvents(ctx context.Context, sess *agentv1alpha1.AgentSe
 			Producer:   producer,
 			Visibility: events.VisibilityInternal,
 			Payload:    l.payload(map[string]string{"thinking": resp.Thinking, "model": l.Cfg.Model.Name}),
-		}); err != nil {
+		}, true); err != nil {
 			return err
 		}
 	}
@@ -595,7 +595,7 @@ func (l *Loop) appendTurnEvents(ctx context.Context, sess *agentv1alpha1.AgentSe
 			CorrelationID: triggerID,
 			Visibility:    events.VisibilityUser,
 			Payload:       l.payload(map[string]string{"message": resp.Text, "model": l.Cfg.Model.Name}),
-		}); err != nil {
+		}, true); err != nil {
 			return err
 		}
 	}
@@ -703,7 +703,7 @@ func messageText(raw json.RawMessage) string {
 // failures abort the turn.
 func (l *Loop) callTool(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState, triggerID string, tu modeladapter.ToolUse) (string, error) {
 	uid := string(sess.UID)
-	appendEv := func(key, typ string, p map[string]any) error {
+	appendEv := func(key, typ string, p map[string]any, completedWork bool) error {
 		data, err := json.Marshal(p)
 		if err != nil {
 			return fmt.Errorf("marshal tool event payload: %w", err)
@@ -711,10 +711,10 @@ func (l *Loop) callTool(ctx context.Context, sess *agentv1alpha1.AgentSession, s
 		return l.appendWithRetry(ctx, sess, streamKey, key, events.Event{
 			Type: typ, Producer: producer, CorrelationID: triggerID,
 			Visibility: events.VisibilityInternal, Payload: data,
-		})
+		}, completedWork)
 	}
 	if err := appendEv(fmt.Sprintf("harness-tool-started:%s:%d:%s", uid, st.turns, tu.ID),
-		events.TypeToolCallStarted, map[string]any{"tool": tu.Name, "toolUseId": tu.ID, "input": tu.Input}); err != nil {
+		events.TypeToolCallStarted, map[string]any{"tool": tu.Name, "toolUseId": tu.ID, "input": tu.Input}, false); err != nil {
 		return "", err
 	}
 
@@ -724,7 +724,7 @@ func (l *Loop) callTool(ctx context.Context, sess *agentv1alpha1.AgentSession, s
 			events.TypeToolCallResult, map[string]any{
 				"tool": tu.Name, "toolUseId": tu.ID, "error": callErr.Error(),
 				"summary": toolResultSummary(nil, callErr),
-			}); err != nil {
+			}, true); err != nil {
 			return "", err
 		}
 		return fmt.Sprintf("Tool %s failed: %v", tu.Name, callErr), nil
@@ -737,7 +737,7 @@ func (l *Loop) callTool(ctx context.Context, sess *agentv1alpha1.AgentSession, s
 		events.TypeToolCallResult, map[string]any{
 			"tool": tu.Name, "toolUseId": tu.ID, "result": resultField,
 			"summary": toolResultSummary(result, nil),
-		}); err != nil {
+		}, true); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("Tool %s returned: %s", tu.Name, result), nil
@@ -937,12 +937,20 @@ func (l *Loop) completeSession(ctx context.Context, sess *agentv1alpha1.AgentSes
 	})
 }
 
+// completedWorkGrace bounds retries for already-completed work (tool results,
+// assistant/thinking output) past the active-time budget, so a store outage
+// cannot silently drop work that already ran. New work stays under the budget.
+const completedWorkGrace = 30 * time.Second
+
 // appendWithRetry appends under an idempotency key, retrying with
 // exponential backoff until the store accepts, ctx ends, the session is
 // cancelled/replaced/terminal (errStopped) or the active-time budget expires
 // (errBudgetExhausted); the key dedupes any append that actually landed.
-func (l *Loop) appendWithRetry(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey, key string, ev events.Event) error {
+// completedWork appends (a result/output that already exists) get a bounded
+// grace period past the budget instead of being dropped at expiry.
+func (l *Loop) appendWithRetry(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey, key string, ev events.Event, completedWork bool) error {
 	delay := l.retryDelay()
+	var graceDeadline time.Time
 	for {
 		_, err := l.Store.AppendIfAbsent(ctx, streamKey, key, ev)
 		if err == nil {
@@ -956,8 +964,17 @@ func (l *Loop) appendWithRetry(ctx context.Context, sess *agentv1alpha1.AgentSes
 			return errStopped
 		}
 		// A sustained outage must not keep the session Running past maxDuration.
+		// Completed work retries for a bounded grace so it is not lost.
 		if l.active != nil && l.expired(l.active) {
-			return errBudgetExhausted
+			if !completedWork {
+				return errBudgetExhausted
+			}
+			if graceDeadline.IsZero() {
+				graceDeadline = time.Now().Add(completedWorkGrace)
+			}
+			if time.Now().After(graceDeadline) {
+				return errBudgetExhausted
+			}
 		}
 		log.FromContext(ctx).Error(err, "event append failed; retrying", "key", key)
 		select {
