@@ -41,6 +41,10 @@ Still open within the harness surface (reserved fields or future work):
   in thread order); full block fidelity needs an adapter Message extension.
 - **Non-Anthropic providers**: `model.provider` is recorded; only the
   Anthropic wire format is implemented.
+- **Temperature on newer models**: `model.parameters.temperature` is
+  forwarded verbatim; Opus 4.7+/Sonnet 5/Fable 5 reject it with a diagnosable
+  400 (request_id + body snippet in the error). Leave it unset for those
+  models; model-aware filtering is a follow-up.
 
 ### Phase 4 — security enforcement
 
