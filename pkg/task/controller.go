@@ -81,6 +81,10 @@ type AgentTaskReconciler struct {
 	// the operator-managed event-api data plane; tests: memory store). nil
 	// skips all event paths, preserving legacy behavior.
 	Events events.EventStore
+
+	// Test overrides for the sync-reply wait window and poll cadence.
+	syncWaitTimeout  time.Duration
+	syncPollInterval time.Duration
 }
 
 // +kubebuilder:rbac:groups=agent.managed.io,resources=agenttasks,verbs=get;list;watch;create;update;patch;delete
@@ -119,6 +123,12 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		}
 	}
 
+	// A sync-waiting task polls the event store for the assistant reply,
+	// never the runtime (no submit, no pod-loss/timeout semantics).
+	if t.Status.Phase == agentv1alpha1.TaskPhaseRunning &&
+		meta.IsStatusConditionTrue(t.Status.Conditions, conditionSyncWaiting) {
+		return r.reconcileSyncWait(ctx, &t)
+	}
 	// Running tasks bypass the readiness gates: a deleted or Degraded agent
 	// must not stop polling, timeout enforcement, or pod-loss recovery.
 	if t.Status.Phase == agentv1alpha1.TaskPhaseRunning {

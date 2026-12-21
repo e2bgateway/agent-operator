@@ -178,6 +178,23 @@ func TestBuildConfigRecoveryUnset(t *testing.T) {
 	assert.Empty(t, cfg.Harness.Recovery.Backoff)
 }
 
+func TestBuildConfigRendersStreaming(t *testing.T) {
+	a := testAgent()
+	off := false
+	a.Spec.Harness.Streaming = &agentv1alpha1.HarnessStreaming{Enabled: &off, Protocol: "sse"}
+	cfg, err := BuildConfig(a, nil, RenderOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, cfg.Harness.Streaming.Enabled)
+	assert.False(t, *cfg.Harness.Streaming.Enabled)
+	assert.Equal(t, "sse", cfg.Harness.Streaming.Protocol)
+
+	// Unset streaming renders nothing: the harness defaults (enabled, sse) apply.
+	cfg, err = BuildConfig(testAgent(), nil, RenderOptions{})
+	require.NoError(t, err)
+	assert.Nil(t, cfg.Harness.Streaming.Enabled)
+	assert.Empty(t, cfg.Harness.Streaming.Protocol)
+}
+
 func TestBuildPodShape(t *testing.T) {
 	a := testAgent()
 	s := testSession()

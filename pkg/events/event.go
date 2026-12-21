@@ -39,7 +39,10 @@ const (
 
 	TypeUserMessage = "user.message"
 
-	TypeAssistantMessage           = "assistant.message"
+	TypeAssistantMessage = "assistant.message"
+	// TypeAssistantDelta is one progressive streaming chunk (payload carries
+	// kind=text|thinking plus the delta text); internal visibility only.
+	TypeAssistantDelta             = "assistant.delta"
 	TypeAssistantThinkingStarted   = "assistant.thinking.started"
 	TypeAssistantThinkingCompleted = "assistant.thinking.completed"
 

@@ -181,7 +181,7 @@ controller behavior yet — the full list is in
 
 | Kind | Purpose | Key status |
 | --- | --- | --- |
-| ManagedAgent | agent workload definition (image, model, tools, sandbox, storage, policyRef, environmentRef, sessionDefaults, runtimeRef, harness inline image/limits; harness context/recovery/streaming, systemPromptRef/quotaRef reserved) | phase, readyReplicas, currentRevision, conditions (incl. RuntimeReady, HarnessReady), harness summary; environment/endpoints summaries reserved |
+| ManagedAgent | agent workload definition (image, model, tools, sandbox, storage, policyRef, environmentRef, sessionDefaults, runtimeRef, harness inline image/limits + context/recovery/streaming; harness context.compaction, systemPromptRef/quotaRef reserved) | phase, readyReplicas, currentRevision, conditions (incl. RuntimeReady, HarnessReady), harness summary; environment/endpoints summaries reserved |
 | AgentRuntime | reusable runtime description: protocol (legacy-http/a2a/agentscope/custom), pod port or external endpoint (exactly one), per-protocol options, timeoutSeconds | conditions (Ready), observedGeneration |
 | AgentTool | tool registry entry: http / mcp / shell / builtin; enabled, approvalPolicy; version/capability/execution/audit recorded (capability/execution/audit not yet enforced) | ready, InvalidSpec condition; builtin policies rendered to toolserver config |
 | AgentTask | one-shot task: input (opaque RawExtension), retry, timeout, callback, environmentRef, execution (legacy / append-to-session / create-session, interrupt) | phase (Pending/Running/Succeeded/Failed/Timeout), attempts, output, usage, event pointers as output for session modes, conditions (QuotaExceeded/SessionNotRunning/EnvironmentNotReady/…) |
@@ -785,8 +785,9 @@ covers session lifecycle, user/assistant messages, tool calls (incl.
 approval events), sandbox and harness events. `assistant.message` is
 produced by the task controller on runtimeRef task success when the runtime
 still resolves (§4) and by the platform harness (§11 Platform harness);
-the harness also produces assistant.thinking.completed, tool.call.* and
-harness.started. Approval events are not produced yet.
+the harness also produces assistant.thinking.started/completed,
+assistant.delta (streaming chunks), tool.call.* and harness.started.
+Approval events are not produced yet.
 
 The eight-method `EventStore` contract (`store.go`):
 
@@ -1127,7 +1128,14 @@ enumeration).
 ### Task session modes
 
 - `append-to-session` appends a `user.message` (idempotency key `task:<UID>`,
-  correlationId = task name, payload = the opaque task input).
+  correlationId = task name, payload = the opaque task input). With the
+  session's `execution.mode=sync` the task then stays Running (SyncWaiting
+  condition, 1s requeue poll) until the `assistant.message` correlated to
+  that event lands; the output gains `assistantMessage`/`assistantEventId`/
+  `assistantSequence`. The wait is bounded (60s from the user.message append
+  timestamp, restart-safe) and expiry fails the task terminally (TaskFailed
+  "sync execution timed out ... awaiting assistant reply"). asynchronous
+  (default) succeeds on the stored event, unchanged.
 - `create-session` first provisions `<task>-sess` (no ownerRef — it outlives
   the task; CEL forbids sessionRef for this mode; names over 63 chars are
   deterministically truncated with an fnv-1a hash suffix; an existing session
@@ -1222,6 +1230,17 @@ is the test gateway).
   payload `{message, model}`, correlationId = the triggering user.message's
   eventId) when text is non-empty. Appends retry with backoff; the
   idempotency keys dedupe.
+- **Streaming**: with `harness.streaming.enabled` (default true) and
+  protocol `sse` (config and session `streamProtocol`; the only enum), the
+  model call is `POST /v1/messages` with `stream:true`; each SSE
+  text/thinking chunk appends `assistant.delta` (internal, key
+  `harness-delta:<UID>:<turn>:<n>`, payload `{kind, delta, model}`,
+  correlationId = trigger) and the first thinking chunk also appends
+  `assistant.thinking.started` (internal, key
+  `harness-thinking-started:<UID>:<turn>`). The final
+  thinking.completed/assistant.message events are unchanged; disabled
+  streaming keeps the non-streaming path byte-identical. Delta keys seed
+  the turn counter on restart; deltas never mark a message answered.
 - **Tool loop**: `tool_use` blocks POST the configured tool endpoint
   (flattened input + `sessionId`, the runtime tool-call convention), append
   `tool.call.started`/`tool.call.result` (internal, keys
@@ -1295,9 +1314,9 @@ requires non-empty image or harness, and the agent controller skips the
 runtime StatefulSet/Services/PVC — ConfigMap + revisions still render and
 the Ready phase gates on HarnessReady. Removing `spec.image` from an
 image+harness agent deletes the orphaned runtime children (§4 step 5).
-Conversation-state checkpoints (`checkpointEveryTurns`) and restart-from-
-checkpoint recovery are implemented (above); streaming and context compaction
-remain unimplemented.
+Conversation-state checkpoints (`checkpointEveryTurns`), restart-from-
+checkpoint recovery and streaming (above) are implemented; context
+compaction remains unimplemented.
 
 ## 12. Compatibility guarantees
 

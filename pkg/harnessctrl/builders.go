@@ -98,6 +98,10 @@ func BuildConfig(a *agentv1alpha1.ManagedAgent, tools []*agentv1alpha1.AgentTool
 			}
 			cfg.Harness.Recovery.Backoff = r.Backoff
 		}
+		if s := h.Streaming; s != nil {
+			cfg.Harness.Streaming.Enabled = s.Enabled
+			cfg.Harness.Streaming.Protocol = s.Protocol
+		}
 	}
 	// Policy caps maxTurns at min(spec, policy); an unset spec limit (0 =
 	// unlimited) takes the policy value. maxToolCalls is recorded only.

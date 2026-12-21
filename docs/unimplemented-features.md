@@ -29,16 +29,20 @@ boundary.
   (allowedImages/maxTurns) are enforced; policy maxToolCalls is rendered into
   the config but not yet enforced by the loop. Conversation-state checkpoints
   (`checkpointEveryTurns`) and restart-from-checkpoint recovery are wired;
-  still open: context compaction, streaming.
+  streaming (`harness.streaming.enabled/protocol`, default enabled/sse) is
+  wired: SSE model deltas produce `assistant.thinking.started` +
+  `assistant.delta` events (internal); still open: context compaction.
   `harness.ref` (a reusable AgentHarness CRD) is a later-phase placeholder.
 - **Anthropic model adapter — delivered**: `pkg/modeladapter` implements the
   Anthropic-compatible messages client (system prompt, parameters, tool_use
-  aggregation) and `pkg/mockllm` is its test gateway; the harness config
+  aggregation, non-streaming and streaming SSE `CompleteStream` with delta
+  accumulation) and `pkg/mockllm` is its test gateway (JSON + SSE); the harness config
   carries `model.provider`/`parameters` (provider is recorded, only the
   Anthropic wire format is implemented — other providers are future).
 - **Harness event production + consumption — partial**: the `pkg/harness`
   loop consumes `user.message` events and produces `assistant.message`
-  (user visibility), `assistant.thinking.completed`, `tool.call.started`/
+  (user visibility), `assistant.thinking.started`/`assistant.delta`
+  (streaming), `assistant.thinking.completed`, `tool.call.started`/
   `tool.call.result`, `harness.started`, `harness.checkpointed` and
   `harness.recovered` (internal, producer `agent-harness`), drives tool
   endpoints and completes the session on
@@ -54,9 +58,8 @@ boundary.
   Cross-turn tool context is text-only (replay carries user/assistant
   messages, correlated replies kept in thread order); full tool_use/
   tool_result block fidelity needs an adapter Message extension (follow-up).
-  Still not produced: `assistant.thinking.started` (streaming), tool approval
-  events; mid-turn pause/interrupt handling and context compaction are
-  follow-ups.
+  Still not produced: tool approval events; mid-turn pause/interrupt
+  handling and context compaction are follow-ups.
 - **Checkpoint-driven wake/recovery — delivered**: the session controller
   produces lifecycle checkpoints (event-stream anchors) on transitions into
   Paused/Cancelled/Completed/Expired and sets `status.lastCheckpointID`
@@ -86,9 +89,15 @@ boundary.
   clamp(retention/4, 10s, 5min); sweep failure logs + 30s retry, never
   demotes the phase, and status pointers are never rewritten.
   `artifactRetentionSeconds` stays reserved (independent window, no artifact
-  enumeration); `execution.mode` (sync vs asynchronous) and `streamProtocol`
-  remain inert (PR2) — the presence of `execution` opts a session into
-  event-mode.
+  enumeration). `execution.mode=sync` is honored: append-to-session tasks
+  stay Running (SyncWaiting condition, requeue poll) until the
+  assistant.message correlated to their user.message lands — the reply text
+  joins the task output (`assistantMessage`/`assistantEventId`/
+  `assistantSequence`); the wait is bounded (60s from the user.message
+  append timestamp) and expiry fails the task terminally (TaskFailed
+  "sync execution timed out ... awaiting assistant reply"). asynchronous
+  (the default) keeps the fire-and-forget contract; `streamProtocol=sse`
+  (the only enum) selects the harness streaming wire protocol.
 
 ### Phase 4 — security enforcement
 
@@ -137,14 +146,14 @@ additive.
 
 | Field | State |
 | --- | --- |
-| `ManagedAgent.spec.harness` (incl. `harness.ref`) | image/maxTurns/maxDurationSeconds wired (per-session harness Pods, `pkg/harnessctrl`); context.checkpointEveryTurns + recovery (enabled/maxAttempts/backoff) rendered and honored; context.compaction/streaming reserved; `ref` a later CRD |
+| `ManagedAgent.spec.harness` (incl. `harness.ref`) | image/maxTurns/maxDurationSeconds wired (per-session harness Pods, `pkg/harnessctrl`); context.checkpointEveryTurns + recovery (enabled/maxAttempts/backoff) + streaming (enabled/protocol, default enabled/sse) rendered and honored; context.compaction reserved; `ref` a later CRD |
 | `ManagedAgent.spec.systemPromptRef` | reserved — config rendering reads only `spec.systemPrompt` |
 | `ManagedAgent.spec.quotaRef` | recorded for governance; admission always reads the namespace's `default` AgentQuota |
 | `ManagedAgent.status.harness` / `.environment` / `.endpoints` | `status.harness` populated by the agent controller; `.environment` / `.endpoints` never populated |
 | Conditions `HarnessReady` / `EnvironmentReady` / `ToolsReady` / `PolicyAccepted` | `HarnessReady` set by the agent controller; the rest never set |
 | `ManagedAgent.spec.model.provider` / `.parameters` | recorded + snapshotted; the harness config renders them, the legacy runtime config carries only the model name |
 | `ManagedAgent.spec.storage.retainOnDelete` | inert: the session PVC always carries a controller ownerReference and is garbage-collected with the agent |
-| `AgentSession.spec.execution.mode` / `.streamProtocol` | inert (PR2): presence of `execution` opts into event-mode, but mode (sync/asynchronous) and streamProtocol do not change behavior. The other sub-fields are honored: autoStart=false publishes Paused (session.paused) until first task activity; interruptible=false fails interrupt tasks terminally ("session is not interruptible"); resumable=false holds Paused until task activity in all configurations (explicit-resume wake disabled; pause or spec-change clears pre-pause activity) — wake-on-task still resumes |
+| `AgentSession.spec.execution.mode` / `.streamProtocol` | honored: mode=sync makes append-to-session tasks wait (bounded 60s, SyncWaiting condition) for the correlated assistant reply and return it in the task output (timeout → TaskFailed); asynchronous (default) is fire-and-forget; streamProtocol=sse (the only enum) selects the harness streaming protocol. Presence of `execution` opts into event-mode. The other sub-fields are honored: autoStart=false publishes Paused (session.paused) until first task activity; interruptible=false fails interrupt tasks terminally ("session is not interruptible"); resumable=false holds Paused until task activity in all configurations (explicit-resume wake disabled; pause or spec-change clears pre-pause activity) — wake-on-task still resumes |
 | `AgentSession.spec.retention` | `eventRetentionSeconds` enforced: per-pass `DeleteOlderThan` sweep on event-mode sessions (cadence clamp(retention/4, 10s, 5min), terminal short-circuits included; failure logs + 30s retry, never demotes the phase, status pointers never rewritten); legacy sessions never swept; `artifactRetentionSeconds` reserved (independent window, no artifact enumeration) |
 | `AgentSession.spec.callback` | implemented with limits: terminal-only POST (Cancelled/Completed/Expired; Failed is recoverable, excluded), events filter, bearer secretRef, 30s retry while CallbackFailed=True — at-least-once, receivers dedupe by sessionId+eventType (§3) |
 | `AgentSession.status.lastCheckpointID` | set by the session controller on Paused/terminal transitions (lifecycle checkpoint, deterministic `ckpt_<UID>_<phase>`, latest-wins); the harness shares the slot with conversation checkpoints (`harness_<UID>_<turn>`), recovery reads only `harness_` IDs |

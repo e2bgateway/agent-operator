@@ -1,0 +1,160 @@
+// Copyright e2bgateway
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package modeladapter
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// sseBody is a full Anthropic messages stream: thinking, text and tool_use
+// blocks with split deltas, a ping and the terminal usage/message_stop.
+const sseBody = `event: message_start
+data: {"type":"message_start","message":{"usage":{"input_tokens":25,"output_tokens":1}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"pon"}}
+
+event: ping
+data: {"type":"ping"}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"dering"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hello"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" world"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: content_block_start
+data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"tu_1","name":"bash","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"command\":"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"\"ls\"}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":2}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":42}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`
+
+func TestCompleteStreamAccumulatesDeltas(t *testing.T) {
+	var rawBody []byte
+	var gotAccept string
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		gotAccept = r.Header.Get("Accept")
+		rawBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, sseBody)
+	})
+
+	var deltas []Delta
+	resp, err := c.CompleteStream(context.Background(), userRequest(), func(d Delta) error {
+		deltas = append(deltas, d)
+		return nil
+	})
+	require.NoError(t, err)
+
+	assert.Equal(t, "text/event-stream", gotAccept)
+	var body map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(rawBody, &body))
+	assert.JSONEq(t, `true`, string(body["stream"]))
+
+	assert.Equal(t, "Hello world", resp.Text)
+	assert.Equal(t, "pondering", resp.Thinking)
+	require.Len(t, resp.ToolUses, 1)
+	assert.Equal(t, "tu_1", resp.ToolUses[0].ID)
+	assert.Equal(t, "bash", resp.ToolUses[0].Name)
+	assert.JSONEq(t, `{"command":"ls"}`, string(resp.ToolUses[0].Input))
+	assert.Equal(t, int64(25), resp.InputTokens)
+	assert.Equal(t, int64(42), resp.OutputTokens)
+
+	assert.Equal(t, []Delta{
+		{Kind: "thinking", Text: "pon"},
+		{Kind: "thinking", Text: "dering"},
+		{Kind: "text", Text: "Hello"},
+		{Kind: "text", Text: " world"},
+	}, deltas)
+}
+
+func TestCompleteStreamNilCallback(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, sseBody)
+	})
+	resp, err := c.CompleteStream(context.Background(), userRequest(), nil)
+	require.NoError(t, err)
+	assert.Equal(t, "Hello world", resp.Text)
+}
+
+func TestCompleteStreamCallbackErrorAborts(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, sseBody)
+	})
+	sentinel := errors.New("append failed")
+	_, err := c.CompleteStream(context.Background(), userRequest(), func(Delta) error {
+		return sentinel
+	})
+	assert.ErrorIs(t, err, sentinel)
+}
+
+func TestCompleteStreamErrorEvent(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n")
+	})
+	_, err := c.CompleteStream(context.Background(), userRequest(), nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "overloaded_error")
+	assert.Contains(t, err.Error(), "busy")
+}
+
+func TestCompleteStreamNonOK(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	_, err := c.CompleteStream(context.Background(), userRequest(), nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "429")
+}

@@ -72,8 +72,25 @@ type Limits struct {
 	MaxToolCalls int32 `json:"maxToolCalls,omitempty"`
 	// CheckpointEveryTurns snapshots conversation state every N model turns
 	// (0 disables); Recovery bounds restart-from-checkpoint behavior.
-	CheckpointEveryTurns int32          `json:"checkpointEveryTurns,omitempty"`
-	Recovery             RecoveryConfig `json:"recovery,omitempty"`
+	CheckpointEveryTurns int32           `json:"checkpointEveryTurns,omitempty"`
+	Recovery             RecoveryConfig  `json:"recovery,omitempty"`
+	Streaming            StreamingConfig `json:"streaming,omitempty"`
+}
+
+// StreamingConfig gates progressive SSE output events. A nil Enabled means
+// enabled (the HarnessSpec.Streaming default); Protocol defaults to sse.
+type StreamingConfig struct {
+	Enabled  *bool  `json:"enabled,omitempty"`
+	Protocol string `json:"protocol,omitempty"`
+}
+
+func (s StreamingConfig) enabled() bool { return s.Enabled == nil || *s.Enabled }
+
+func (s StreamingConfig) protocol() string {
+	if s.Protocol == "" {
+		return "sse"
+	}
+	return s.Protocol
 }
 
 // RecoveryConfig gates restart-from-checkpoint recovery. A nil Enabled means

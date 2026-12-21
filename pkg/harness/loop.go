@@ -369,7 +369,7 @@ func (l *Loop) processReads(ctx context.Context, sess *agentv1alpha1.AgentSessio
 }
 
 // turnFromKey extracts the turn number from a turn-bearing harness idempotency
-// key (harness-{assistant,thinking,checkpointed}:<uid>:<turn>,
+// key (harness-{assistant,thinking,thinking-started,checkpointed,delta}:<uid>:<turn>[:<n>],
 // harness-tool-{started,result}:<uid>:<turn>:<toolUseId>).
 func turnFromKey(key string) (int32, bool) {
 	// Only turn-bearing keys seed the counter; harness-recovered carries an
@@ -377,6 +377,8 @@ func turnFromKey(key string) (int32, bool) {
 	switch {
 	case strings.HasPrefix(key, "harness-assistant:"),
 		strings.HasPrefix(key, "harness-thinking:"),
+		strings.HasPrefix(key, "harness-thinking-started:"),
+		strings.HasPrefix(key, "harness-delta:"),
 		strings.HasPrefix(key, "harness-tool-started:"),
 		strings.HasPrefix(key, "harness-tool-result:"),
 		strings.HasPrefix(key, "harness-checkpointed:"):
@@ -412,12 +414,7 @@ func (l *Loop) turn(ctx context.Context, sess *agentv1alpha1.AgentSession, strea
 		if l.limitsHit(st) || l.expired(st) {
 			return nil
 		}
-		resp, err := l.Adapter.Complete(ctx, modeladapter.Request{
-			System:   l.Cfg.SystemPrompt,
-			Messages: msgs,
-			Tools:    tools,
-			Params:   l.Cfg.Model.Parameters,
-		})
+		resp, err := l.completeModel(ctx, sess, streamKey, st, triggerID, msgs, tools)
 		if err != nil {
 			return fmt.Errorf("model complete: %w", err)
 		}
@@ -446,6 +443,61 @@ func (l *Loop) turn(ctx context.Context, sess *agentv1alpha1.AgentSession, strea
 			}
 			msgs = append(msgs, modeladapter.Message{Role: "user", Content: content})
 		}
+	}
+}
+
+// completeModel runs one model call: streaming SSE with progressive internal
+// delta events when enabled (config and session protocol must be sse), else
+// the plain non-streaming request.
+func (l *Loop) completeModel(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState, triggerID string, msgs []modeladapter.Message, tools []modeladapter.Tool) (modeladapter.Response, error) {
+	req := modeladapter.Request{
+		System:   l.Cfg.SystemPrompt,
+		Messages: msgs,
+		Tools:    tools,
+		Params:   l.Cfg.Model.Parameters,
+	}
+	if !l.Cfg.Harness.Streaming.enabled() {
+		return l.Adapter.Complete(ctx, req)
+	}
+	proto := l.Cfg.Harness.Streaming.protocol()
+	if e := sess.Spec.Execution; e != nil && e.StreamProtocol != "" {
+		proto = e.StreamProtocol
+	}
+	if proto != "sse" {
+		return modeladapter.Response{}, fmt.Errorf("unsupported streaming protocol %q", proto)
+	}
+	return l.Adapter.CompleteStream(ctx, req, l.deltaAppender(ctx, sess, streamKey, st.turns+1, triggerID))
+}
+
+// deltaAppender returns the streaming callback: each chunk appends an
+// internal assistant.delta event under a per-turn key; the first thinking
+// chunk also emits assistant.thinking.started.
+func (l *Loop) deltaAppender(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, turn int32, triggerID string) func(modeladapter.Delta) error {
+	uid := string(sess.UID)
+	var n int
+	var thinkingStarted bool
+	return func(d modeladapter.Delta) error {
+		if d.Kind == "thinking" && !thinkingStarted {
+			thinkingStarted = true
+			if err := l.appendWithRetry(ctx, sess, streamKey, fmt.Sprintf("harness-thinking-started:%s:%d", uid, turn), events.Event{
+				Type:          events.TypeAssistantThinkingStarted,
+				Producer:      producer,
+				CorrelationID: triggerID,
+				Visibility:    events.VisibilityInternal,
+				Payload:       l.payload(map[string]string{"model": l.Cfg.Model.Name}),
+			}); err != nil {
+				return err
+			}
+		}
+		key := fmt.Sprintf("harness-delta:%s:%d:%d", uid, turn, n)
+		n++
+		return l.appendWithRetry(ctx, sess, streamKey, key, events.Event{
+			Type:          events.TypeAssistantDelta,
+			Producer:      producer,
+			CorrelationID: triggerID,
+			Visibility:    events.VisibilityInternal,
+			Payload:       l.payload(map[string]string{"kind": d.Kind, "delta": d.Text, "model": l.Cfg.Model.Name}),
+		})
 	}
 }
 

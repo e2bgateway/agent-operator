@@ -17,7 +17,7 @@ service:
 | Capability | Meaning | Project carrier |
 | --- | --- | --- |
 | Agent | declarative agent definition: runtime, model, tools, defaults | `ManagedAgent` |
-| Harness | platform-managed agent loop (turns, context, recovery, streaming) | `ManagedAgent.spec.harness` (inline image/limits + context.checkpointEveryTurns + recovery wired via `pkg/harnessctrl`; context.compaction/streaming reserved); independent AgentHarness CRD future |
+| Harness | platform-managed agent loop (turns, context, recovery, streaming) | `ManagedAgent.spec.harness` (inline image/limits + context.checkpointEveryTurns + recovery + streaming wired via `pkg/harnessctrl`; context.compaction reserved); independent AgentHarness CRD future |
 | Environment | reusable execution boundary: sandbox blueprint, network, credentials, lifecycle | `AgentEnvironment` |
 | Session | long-lived, event-driven conversation/work context with declarative lifecycle | `AgentSession` (dual-track: legacy + event-mode) |
 | Events | durable, replayable transcript; append-only log + checkpoints + live stream | `pkg/events` + operator-managed `agent-event-api` (data plane) |
@@ -47,9 +47,10 @@ phase/readyReplicas/currentRevision/conditions (incl. RuntimeReady).
 
 Wired: harness inline image/maxTurns/maxDurationSeconds (per-session
 harness Pods, `pkg/harnessctrl`), model.provider/parameters (harness
-config), status.harness, condition HarnessReady.
+config), harness.streaming (enabled/protocol, default enabled/sse),
+status.harness, condition HarnessReady.
 
-Reserved: harness.context.compaction, harness.streaming, harness.ref,
+Reserved: harness.context.compaction, harness.ref,
 systemPromptRef, quotaRef (admission reads the namespace `default` quota),
 status.environment/endpoints, conditions
 EnvironmentReady/ToolsReady/PolicyAccepted.
@@ -79,13 +80,15 @@ this session, §3), sandbox status, event pointers, token usage aggregation,
 expiryTime snapshot, EventStoreReady/CheckpointReady conditions, cleanup
 finalizer,
 input.initialMessage (enqueued as user.message at first Running),
-execution.autoStart/interruptible/resumable gates (§4), callback
+execution.autoStart/interruptible/resumable gates (§4),
+execution.mode=sync (append-to-session tasks wait, bounded 60s, for the
+correlated assistant reply and return it in the task output; timeout →
+TaskFailed; asynchronous default unchanged) and streamProtocol=sse, callback
 (terminal-event POST, §4), lifecycle checkpoints (status.lastCheckpointID, §4),
 retention.eventRetentionSeconds (per-pass DeleteOlderThan sweep,
 architecture §11).
 
-Reserved: execution.mode (sync/asynchronous) and streamProtocol (PR2),
-retention.artifactRetentionSeconds (no artifact enumeration), phase Pausing
+Reserved: retention.artifactRetentionSeconds (no artifact enumeration), phase Pausing
 (counted by quota, never published). Harness conversation-state checkpoints
 (checkpointEveryTurns) and restart-from-checkpoint recovery are implemented
 (§3, architecture §11).
@@ -185,7 +188,8 @@ The selection semantics are carried by additive fields:
    The operator (`pkg/harnessctrl`) renders a per-session harness Pod +
    identity + config from `spec.harness` and the agent controller reports
    `status.harness` / `HarnessReady`; context.checkpointEveryTurns + recovery
-   are rendered and honored, context.compaction/streaming remain reserved.
+   + streaming (enabled/protocol) are rendered and honored,
+   context.compaction remains reserved.
    `harness.ref` points at a future AgentHarness CRD.
    With `spec.image` empty (harness-only) the agent renders ConfigMap +
    revisions but no runtime StatefulSet/Services/PVC; the Ready phase
@@ -346,8 +350,9 @@ Source: `pkg/events` (model `event.go`, contract `store.go`, adapters
   session/user/assistant/tool/sandbox/harness events. `assistant.message` is
   produced on runtimeRef task success when the runtime still resolves
   (§3, best-effort post-success) and by the platform harness
-  (`pkg/harness`), which also produces assistant.thinking.completed,
-  tool.call.started/result and harness.started (internal).
+  (`pkg/harness`), which also produces assistant.thinking.started/completed,
+  assistant.delta (streaming chunks), tool.call.started/result and
+  harness.started (internal).
 - **Contract**: eight methods — Append, AppendIfAbsent, Read, Get,
   CreateCheckpoint, GetCheckpoint, Subscribe, DeleteOlderThan. Sequences
   monotonic per session from 1; a non-empty idempotencyKey makes Append
