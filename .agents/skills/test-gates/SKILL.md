@@ -19,7 +19,7 @@ the first failure (systematic debugging, not workaround).
 | Any Go code | `make test-unit` + `make lint` |
 | Docs / markdown | cspell (Go gates may be skipped, mirroring `changed-files` CI) |
 | Workflows (`.github/workflows/`) | `bin/actionlint` + YAML parse + cspell |
-| Release-level / behavior | `make e2e` (kind, 14 tests) |
+| Release-level / behavior | `make e2e` (kind, 16 tests) |
 | Postgres adapter (`pkg/events`) | `EVENTS_POSTGRES_DSN`-gated contract tests |
 
 ## Commands
@@ -103,11 +103,11 @@ md/yaml file before pushing.
 ### e2e (release-level confidence)
 
 ```bash
-make e2e    # builds 4 images, creates kind cluster, runs hack/e2e.sh
+make e2e    # builds 5 images, creates kind cluster, runs hack/e2e.sh
 ```
 
 `hack/e2e.sh` is the **single source of truth** for the e2e procedure
-(kind cluster, helm install, agent-sandbox install, 14 tests, 15m
+(kind cluster, helm install, agent-sandbox install, 16 tests, 20m
 budget) — never duplicate its steps into a workflow or another script
 (a past inline copy in `e2e.yaml` drifted and broke CI). Requires
 docker + kind locally; if unavailable, report that the e2e workflow

@@ -17,7 +17,7 @@ make envtest      # 9 reconciler suites against a real API server
 make lint         # golangci-lint v2 (prom-op set) — expect "0 issues."
 make check-api    # kube-api-linter on pkg/apis (.golangci-kal.yml)
 make helm-sync    # sync config/ → helm chart + regenerate bundle.yaml
-make e2e          # kind + 4 images + hack/e2e.sh (14 tests, needs docker)
+make e2e          # kind + 5 images + hack/e2e.sh (16 tests, needs docker)
 ```
 
 Full gate matrix by change type: `.agents/skills/test-gates/SKILL.md`.

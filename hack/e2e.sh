@@ -50,8 +50,9 @@ AGENT_SANDBOX_CLUSTER="$CLUSTER" hack/install-agent-sandbox.sh
 
 KC=$(mktemp)
 kind get kubeconfig --name "$CLUSTER" > "$KC"
-# 15m: the legacy suite plus phase-2 event-mode scenarios (real sandbox
-# provisioning + event-api assertions) can exceed the old 10m budget.
-E2E_KUBECONFIG="$KC" go test ./test/e2e/... -count=1 -timeout 15m -v
+# 20m: the legacy suite plus phase-2 event-mode and phase-3 harness scenarios
+# (real sandbox provisioning + event-api assertions + operator harness legs)
+# can exceed the old 15m budget. 16 tests total.
+E2E_KUBECONFIG="$KC" go test ./test/e2e/... -count=1 -timeout 20m -v
 rm -f "$KC"
 echo "E2E OK"

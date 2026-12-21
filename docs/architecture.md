@@ -723,7 +723,7 @@ postgres for anything durable.
 | --- | --- | --- |
 | Unit | go test | pure builders, dispatch logic, tool handlers, goruntime/metrics, session cleanup finalizer (delete/retain/CRD-absent/transient-error); runtime adapters + JobRegistry + protocol mocks, SDK (separate module), query-cli; events: shared store contract suite (memory always; postgres gated on EVENTS_POSTGRES_DSN), append-if-absent/replay, redaction, size limits + offload, HTTPStore (against a real httptest handler), event-api handler, eventapi singleton renderer |
 | Integration | envtest (setup-envtest; Makefile default 1.33.x, CI 1.37.x) | reconcilers against a real API server; sandbox status driven by hand; suites: pkg/agent, pkg/tool, pkg/task, pkg/governance, pkg/apiscompat (CRD schema: session, task/tool, agentruntime, environment, validation hardening), pkg/environment (gates, degraded → recovery, NP ownership/TOCTOU), pkg/eventapi (singleton rendering, ingress NP, image pinning), pkg/agentruntime (Ready condition, watches), pkg/harnessctrl (per-session harness Pod/identity/config, terminal/delete cleanup, steady-state UID, HarnessReady); session event-mode lifecycle (Starting → Running, pause/resume, cancel-over-quota, admission retention, expiry snapshot, reference loss) + task dispatch gating / session sandbox reuse / environmentRef template source; session lifecycle events + initialMessage enqueue + status pointers + EventStoreReady failure/recovery + retention sweep (running/terminal); task session modes (append-to-session/create-session/interrupt); runtimeRef dispatch (pod + external modes, annotation survival, assistant.message) |
-| e2e | kind + helm install + real images | 14 tests: task, session, pod-loss recovery, builtin tools, file tools, rollback, quota, sandboxed task, MCP adapter, event-mode (environment + session → Running on the real agent-sandbox controller; sandbox Pod environment label matched by the `<env>-egress` NetworkPolicy podSelector; event-api append/list/SSE via in-process port-forward; append-to-session task; pause/resume with lifecycle events in the store; initialMessage enqueued as user.message; desiredState=Completed → session.completed), native runtime dispatch (pod-mode legacy-http runtimeRef; external a2a/agentscope/custom runtimes on plain mock-runtime Deployments, assistant.message in the event store; custom fail injection → Failed) |
+| e2e | kind + helm install + real images | 16 tests: task, session, pod-loss recovery, builtin tools, file tools, rollback, quota, sandboxed task, MCP adapter, event-mode (environment + session → Running on the real agent-sandbox controller; sandbox Pod environment label matched by the `<env>-egress` NetworkPolicy podSelector; event-api append/list/SSE via in-process port-forward; append-to-session task; pause/resume with lifecycle events in the store; initialMessage enqueued as user.message; desiredState=Completed → session.completed), native runtime dispatch (pod-mode legacy-http runtimeRef; external a2a/agentscope/custom runtimes on plain mock-runtime Deployments, assistant.message in the event store; custom fail injection → Failed), platform harness (manual round-trip; operator-provisioned harness-only agents: streaming deltas internal-only, sync reply, restart-from-checkpoint recovery, interrupt pause/resume, policy allowedImages and harnessPods quota) |
 
 The event-mode kind scenarios cover what envtest cannot: real sandbox Pod
 labels built by the upstream controller from the operator-merged podTemplate,
@@ -743,7 +743,7 @@ uploaded to the Security tab even when findings fail the scan),
 `.github/workflows/cspell.json`), **stale** (60/120/180-day issue/PR
 housekeeping), **automerge-dependabot** (minor/patch auto-approve +
 auto-merge; requires the repo's allow_auto_merge setting), **publish**
-(four images → ghcr.io/e2bgateway, cosign keyless signing by digest; v*
+(five images → ghcr.io/e2bgateway, cosign keyless signing by digest; v*
 tags publish version + :latest, main/release-* publish sha-<short> only)
 and **release** (on release creation: upload bundle.yaml + packaged helm
 chart tgz; the tgz name follows Chart.yaml `version`, currently 0.1.0,
@@ -1236,8 +1236,8 @@ is the test gateway).
   `harness-failed:<UID>`, best-effort with a bounded 30s retry budget so a
   store outage cannot block the exit) and returns a terminal error, exiting
   non-zero with desiredState unchanged. The Pod's restartPolicy OnFailure
-  supplies the restart + Kubernetes CrashLoopBackOff on top; the operator
-  surfaces the failure (session-Failed promotion / e2e leg, task 13).
+  supplies the restart + Kubernetes CrashLoopBackOff on top, and the operator
+  surfaces the failure as session phase Failed (see Operator wiring below).
 - **Turns**: each `user.message` replays the conversation (user/assistant
   messages, all visibilities; `{"message":...}` or `{"prompt":...}` payloads;
   consecutive identical user messages collapse) and calls the model. Each
@@ -1282,9 +1282,11 @@ is the test gateway).
   processing time only — paused time never counts) set
   `spec.desiredState=Completed` via Update (implicit resourceVersion lock,
   conflict-retried, UID-guarded; the owner's Cancelled/Completed intent
-  wins) and exit; ctx cancel completes best-effort. A plain assistant reply
-  leaves the session Running awaiting the next `user.message` — the harness
-  never completes on idle.
+  wins) and exit. Shutdown (Pod deletion/roll/restart, ctx cancel) leaves the
+  session Running so a restarted harness recovers the conversation —
+  completion is driven only by the limits or the owner's desiredState. A
+  plain assistant reply leaves the session Running awaiting the next
+  `user.message` — the harness never completes on idle.
 - **Pause/cancel/interrupt**: `desiredState=Paused` stops consumption
   between turns. Observed mid-turn (state poll or a `session.interrupted`
   event, same cadence) it cancels the in-flight model call via context,
@@ -1303,12 +1305,15 @@ config/event-API/session/namespace come from `AGENT_CONFIG_PATH`,
 `EVENT_API_URL`, `AGENT_SESSION_NAME`, `POD_NAMESPACE` (or flags), healthz
 serves on `--addr` (default `:8081`), Kubernetes access is in-cluster.
 `--mock-llm`/`--mock-text` instead serve the `pkg/mockllm` gateway — the e2e
-mock model endpoint. The kind e2e `TestHarnessSession` provisions the PR2a
+mock model endpoint. The kind e2e `TestHarnessSession` provisions the
 harness shape manually (framework `ProvisionHarness`: ServiceAccount +
 agentsessions RBAC + ConfigMap + Deployment, all ownerRef'd to the session)
 and round-trips an append-to-session `user.message` through the mock LLM to
-`assistant.message` and maxTurns completion. The operator renders the same
-contract from `spec.harness` (`pkg/harnessctrl`, below). Harness pods carry
+`assistant.message` and maxTurns completion. `TestHarnessOperator` exercises
+the operator-provisioned path on harness-only agents: streaming deltas
+(internal-only), sync reply, restart-from-checkpoint recovery, interrupt
+pause/resume, policy allowedImages and harnessPods quota. The operator renders
+the same contract from `spec.harness` (`pkg/harnessctrl`, below). Harness pods carry
 `app.kubernetes.io/name=agent-harness`, the peer label the event-api ingress
 NP admits from any session namespace (kind >= v0.24 enforces NPs).
 
@@ -1325,12 +1330,16 @@ harness Config rendered from the agent: systemPrompt, model
 name/endpoint/provider/parameters, tools, harness limits,
 `context.checkpointEveryTurns` and `recovery` enabled/maxAttempts/backoff; the
 API key is env-only via `AGENT_MODEL_API_KEY` from `model.apiKeySecretRef`). All
-children carry a session controller ownerRef (cascade GC); child cleanup on
-session loss is UID-checked, so a same-named replacement's adopted children
-survive. The Pod is create-only: an image change OR a config/env change
+children carry a session controller ownerRef (cascade GC) and an
+`agent.managed.io/managed-by=harnessctrl` label; child cleanup is UID-checked
+and only removes marked children, so a same-named replacement's adopted
+children — and same-named children provisioned by other actors (the manual
+e2e harness) — survive. The Pod is create-only: an image change OR a config/env change
 (config-hash annotation over the rendered config, event-api URL and model key
 secret ref) rolls it via delete + recreate — ConfigMap updates alone never
-reach a running harness process. Image:
+reach a running harness process. The hash covers the secret REF (name/key),
+not its value: rotating the API-key secret in place does not roll the Pod
+(hashing content would need secret-read RBAC). Image:
 `spec.harness.image` or the operator `--harness-image` default (helm
 `harness.image`). The agent controller populates `status.harness`
 {ready,version} + `HarnessReady`: ready needs a configured image, the
@@ -1348,6 +1357,18 @@ enforcement (later task). The agent creation quota gate is keyed on
 revision admission (§4 step 4): admitted harness-only agents skip it and
 keep reconciling over budget; new agents are gated with add=0, so usage at
 exactly the limit never blocks them.
+
+Session-Failed promotion: the harness controller mirrors the Pod's crash-loop
+state onto the session as `HarnessFailed` — True when a container waits in
+`CrashLoopBackOff` after a non-zero exit (the recovery-exhaustion / fatal
+signature), removed once the Pod is healthy or gone. The session controller
+holds phase `Failed` (30s requeue) while the condition is True instead of
+publishing Running, and recovers to Running when it clears. Detection is
+Pod-state based, not event consumption: it works even when the harness's
+best-effort `session.failed` append failed (the exit code is authoritative),
+needs no operator event-store read path, and reuses the existing `Owns(Pod)`
+watch. Recoverable single restarts (running again) and zero-exit backoff never
+set the condition.
 
 Harness-only agents (no `spec.image`) are admitted since Phase 3: CEL
 requires non-empty image or harness, and the agent controller skips the

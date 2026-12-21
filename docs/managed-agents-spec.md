@@ -183,14 +183,16 @@ The selection semantics are carried by additive fields:
    `assistant.message` carrying the task output — only when the AgentRuntime
    still resolves at success time (a deleted/not-Ready runtime skips the
    append).
-2. **`harness` set (inline)** → platform-harness mode: the platform runs the
-   agent loop against the model API, consuming/producing session events.
-   The operator (`pkg/harnessctrl`) renders a per-session harness Pod +
-   identity + config from `spec.harness` and the agent controller reports
-   `status.harness` / `HarnessReady`; context.checkpointEveryTurns + recovery
-   + streaming (enabled/protocol) are rendered and honored,
-   context.compaction remains reserved.
-   `harness.ref` points at a future AgentHarness CRD.
+2. **`harness` set (inline, implemented, Phase 3)** → platform-harness mode:
+   the platform runs the agent loop against the model API, consuming/producing
+   session events. The operator (`pkg/harnessctrl`) renders a per-session
+   harness Pod + identity + config from `spec.harness` and the agent controller
+   reports `status.harness` / `HarnessReady`; context.checkpointEveryTurns +
+   recovery + streaming (enabled/protocol) are rendered and honored,
+   context.compaction remains reserved. Recovery exhaustion (non-zero exit in
+   CrashLoopBackOff) surfaces as session phase Failed via the `HarnessFailed`
+   condition; `execution.mode=sync` tasks wait for the correlated assistant
+   reply. `harness.ref` points at a future AgentHarness CRD.
    With `spec.image` empty (harness-only) the agent renders ConfigMap +
    revisions but no runtime StatefulSet/Services/PVC; the Ready phase
    gates on HarnessReady instead of runtime replicas.
@@ -283,6 +285,10 @@ Binding rules (each pinned by envtest):
   with environment + session labels merged into CR metadata AND podTemplate
   (upstream builds Pod labels from the podTemplate only). Starting until
   Ready; configuration failures are recoverable Failed, not terminal.
+- **Harness failure**: a crash-looping harness Pod (non-zero exit in
+  CrashLoopBackOff — recovery exhaustion or a fatal) sets `HarnessFailed=True`
+  on the session; the controller holds phase Failed (30s requeue) until the
+  Pod recovers and the condition clears, then resumes Running.
 - **Cleanup finalizer** (`agent.managed.io/session-cleanup`): env
   `cleanupPolicy: delete` (default) removes the sandbox; `retain` strips
   ownerReferences so it outlives the session. Absent Sandbox CRDs release the

@@ -12,111 +12,35 @@ boundary.
 
 ## 1. Phased roadmap (not yet implemented)
 
-### Phase 3 — platform-harness
+### Phase 3 — platform-harness (delivered)
 
-- **platform-harness mode — operator wiring delivered**: `pkg/harnessctrl`
-  renders the per-session harness Pod + ServiceAccount/Role/RoleBinding +
-  config ConfigMap from `spec.harness` (image default: operator
-  `--harness-image`), and the agent controller populates `status.harness` /
-  `HarnessReady` (ready = image configured + event store enabled). The
-  runtime (`pkg/harness` + `cmd/harness`, `agent-harness` image; see
-  architecture §11 Platform harness) is exercised on kind by
-  `TestHarnessSession` (append-to-session user.message → mock LLM →
-  assistant.message → Completed). Harness-only agents (no `spec.image`)
-  are admitted: CEL requires image or harness, and the agent controller
-  skips the runtime StatefulSet/Services/PVC (ConfigMap + revisions still
-  render; Ready gates on HarnessReady). harnessPods quota and policy.harness
-  (allowedImages/maxTurns) are enforced; policy maxToolCalls is rendered into
-  the config but not yet enforced by the loop. Conversation-state checkpoints
-  (`checkpointEveryTurns`) and restart-from-checkpoint recovery are wired;
-  streaming (`harness.streaming.enabled/protocol`, default enabled/sse) is
-  wired: SSE model deltas produce `assistant.thinking.started` +
-  `assistant.delta` events (internal, one per chunk — event volume scales
-  with response length); still open: context compaction.
-  `harness.ref` (a reusable AgentHarness CRD) is a later-phase placeholder.
-- **Anthropic model adapter — delivered**: `pkg/modeladapter` implements the
-  Anthropic-compatible messages client (system prompt, parameters, tool_use
-  aggregation, non-streaming and streaming SSE `CompleteStream` with delta
-  accumulation) and `pkg/mockllm` is its test gateway (JSON + SSE); the harness config
-  carries `model.provider`/`parameters` (provider is recorded, only the
-  Anthropic wire format is implemented — other providers are future).
-- **Harness event production + consumption — partial**: the `pkg/harness`
-  loop consumes `user.message` events and produces `assistant.message`
-  (user visibility), `assistant.thinking.started`/`assistant.delta`
-  (streaming), `assistant.thinking.completed`, `tool.call.started`/
-  `tool.call.result`, `harness.started`, `harness.checkpointed` and
-  `harness.recovered` (internal, producer `agent-harness`), drives tool
-  endpoints and completes the session on
-  maxTurns/maxDuration via `desiredState=Completed`. The task controller
-  still produces `assistant.message` on runtimeRef task success (Phase 2.5,
-  best-effort post-success). Restart semantics: harness assistant.message/
-  tool.call.result events carry correlationId = the triggering user.message
-  eventId; catch-up and backfill drive only user.messages with no correlated
-  harness reply and seed the turn counter from existing harness idempotency
-  keys — no duplicate model calls or tool re-POSTs after a restart, and
-  mid-turn arrivals are never misattributed. A tool.call.result marks its
-  message answered even if the turn crashed — or was paused/interrupted —
-  before the final model call (no final reply for that message on resume).
-  Cross-turn tool context is text-only (replay carries user/assistant
-  messages, correlated replies kept in thread order); full tool_use/
-  tool_result block fidelity needs an adapter Message extension (follow-up).
-  tool.call.result payloads carry the full result/error plus a bounded
-  `summary` (256 runes). Mid-turn pause/interrupt is handled: the in-flight
-  model call is cancelled via context, a conversation checkpoint is saved
-  and every queued tool call of the response finishes first; resume
-  re-drives only unanswered messages. Still not produced: tool approval
-  events (configured harness tools are approval-free); context compaction
-  is a follow-up.
-- **Checkpoint-driven wake/recovery — delivered**: the session controller
-  produces lifecycle checkpoints (event-stream anchors) on transitions into
-  Paused/Cancelled/Completed/Expired and sets `status.lastCheckpointID`
-  (best-effort, latest-wins — see §3). The harness snapshots conversation
-  state every `checkpointEveryTurns` turns (`harness_<UID>_<turn>`,
-  `harness.checkpointed`) and, on startup with `recovery.enabled` (default
-  true), restores the conversation + turn counter and resumes from
-  `checkpoint.sequence` (`harness.recovered`). Limits: the checkpoint slot is
-  shared latest-wins, so a lifecycle anchor written after a harness checkpoint
-  supersedes it (recovery reads only `harness_` IDs, else fresh start); a
-  corrupt checkpoint (unreadable State, negative turns/sequence,
-  state/checkpoint sequence mismatch) logs and falls back to a fresh start
-  rather than wedging the session; terminal sessions skip recovery entirely.
-  Attempts count
-  only `harness.recovered` events after the checkpoint's sequence (the current
-  crash loop), so a healthy recovery + new checkpoint resets the budget; each
-  restore sleeps a `backoff`-scaled delay (exponential/linear, base 250ms, cap
-  5s) and Pod restartPolicy OnFailure adds Kubernetes CrashLoopBackOff on top;
-  at `maxAttempts` the harness appends `session.failed` (key
-  `harness-failed:<UID>`) and exits non-zero (desiredState unchanged).
-  Config/env changes roll the harness Pod via a config-hash annotation
-  (image changes always did); ConfigMap updates alone never reach a running
-  harness process. Follow-up: operator session-Failed promotion on
-  exhaustion is a task-13 deliverable — until then exhaustion is a
-  CrashLoopBackOff with phase Running, `session.failed` the only
-  user-visible signal.
-- **Session retention behavior**: `input.initialMessage` is now enqueued as
-  `user.message` at first Running (key `initial:<UID>`),
-  `execution.autoStart`/`interruptible`/`resumable` are honored (table
-  below), and `callback` posts terminal lifecycle events (terminal-only,
-  events filter, 30s retry — see §3);
-  `retention.eventRetentionSeconds` is enforced on top of the store-level
-  retention contract (`DeleteOlderThan` on every EventStore adapter +
-  `DELETE /v1/sessions/{session}/events?before=`; sequences never reused,
-  offloaded objects deleted with their events): the session controller
-  sweeps on every event-mode pass — terminal short-circuits included — at
-  clamp(retention/4, 10s, 5min); sweep failure logs + 30s retry, never
-  demotes the phase, and status pointers are never rewritten.
-  `artifactRetentionSeconds` stays reserved (independent window, no artifact
-  enumeration). `execution.mode=sync` is honored: append-to-session tasks
-  stay Running (SyncWaiting condition, requeue poll) until the
-  assistant.message correlated to their user.message lands — the FIRST
-  correlated reply wins (a multi-turn tool loop may return intermediate turn
-  text) and its text joins the task output (`assistantMessage`/
-  `assistantEventId`/`assistantSequence`); the wait is bounded (60s from the
-  store-assigned user.message timestamp; store/operator clock skew shifts
-  the effective wait) and expiry fails the task terminally (TaskFailed
-  "sync execution timed out ... awaiting assistant reply"). asynchronous
-  (the default) keeps the fire-and-forget contract; `streamProtocol=sse`
-  (the only enum) selects the harness streaming wire protocol.
+Phase 3 is complete: the platform-harness runtime (`pkg/harness` +
+`cmd/harness`, `agent-harness` image), operator wiring (`pkg/harnessctrl`),
+harness-only agents, the Anthropic model adapter (`pkg/modeladapter` +
+`pkg/mockllm`), conversation checkpoints + restart-from-checkpoint recovery,
+streaming, sync execution mode, mid-run interrupt, harnessPods quota and
+policy.harness caps are all implemented and exercised on kind
+(`TestHarnessSession` + `TestHarnessOperator`). Behavior and boundaries live
+in architecture §11 (Platform harness / Operator wiring) and the completed
+history below; the reserved-field table (§2) tracks what stays inert.
+
+Still open within the harness surface (reserved fields or future work):
+
+- **Context compaction** (`harness.context.compaction`): reserved, no
+  compaction of the replayed conversation yet.
+- **`harness.ref` / AgentHarness CRD**: a reusable harness definition is a
+  post-Phase-3 placeholder; today the harness config is rendered inline from
+  `spec.harness`.
+- **`policy.harness.maxToolCalls` enforcement**: rendered into the config but
+  not yet enforced by the loop (allowedImages/maxTurns are enforced).
+- **Tool approval events**: configured harness tools are approval-free;
+  `tool.call.approval_required`/`approved`/`rejected` are never produced
+  (Phase 4 approval state machine).
+- **Full `tool_use`/`tool_result` block fidelity**: cross-turn tool context is
+  text-only (replay carries user/assistant messages, correlated replies kept
+  in thread order); full block fidelity needs an adapter Message extension.
+- **Non-Anthropic providers**: `model.provider` is recorded; only the
+  Anthropic wire format is implemented.
 
 ### Phase 4 — security enforcement
 
@@ -291,6 +215,12 @@ Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
   requeue) and never demotes the phase. The harness writes conversation-state
   checkpoints (`checkpointEveryTurns`, `harness_<UID>_<turn>`) into the same
   latest-wins slot; recovery reads only `harness_` IDs (§11).
+- **Harness config-hash covers the secret ref, not its value**: the Pod-roll
+  annotation hashes the rendered config, event-api URL and the model API-key
+  secret REF (name/key). Rotating the secret's value in place does not roll
+  the harness Pod — the running process keeps the old key until the Pod
+  restarts for another reason. Hashing content would need secret-read RBAC
+  (out of scope); ref changes (name/key) do roll.
 - **A lost best-effort activity touch delays wake-on-task**: wake-on-task
   compares lastActiveTime against the pause boundary (lastPauseTime), so
   pre-pause activity never wakes a held non-resumable session and post-pause
@@ -326,7 +256,7 @@ completed-history summary below. Still open:
 
 ### Completed history (summary)
 
-- **Phase 3 (in progress)**: `desiredState=Completed` drives the terminal
+- **Phase 3 (complete)**: `desiredState=Completed` drives the terminal
   `Completed` phase (client/harness-driven; `session.completed` event,
   terminal exemption + append retry, excluded from `concurrentSessions`);
   `spec.callback` posts terminal lifecycle events (terminal-only delivery,
@@ -334,7 +264,16 @@ completed-history summary below. Still open:
   reads/streams filter by visibility (default user-only, Get-by-ID
   unfiltered — see limitations above); platform-harness runtime loop
   (`pkg/harness` + `pkg/modeladapter` + `pkg/mockllm`): event-driven turns,
-  tool calls, limits/pause/completion (architecture §11 Platform harness).
+  tool calls, streaming SSE deltas, limits/pause/completion, mid-run
+  interrupt (cancel + checkpoint + resume re-drive); operator wiring
+  (`pkg/harnessctrl`): per-session Pod/identity/config from `spec.harness`,
+  config-hash Pod roll, harness-only agents (no `spec.image`), HarnessReady,
+  harnessPods quota + policy.harness caps; conversation checkpoints +
+  restart-from-checkpoint recovery (per-checkpoint budget, corrupt-state
+  fresh start); session-Failed promotion on recovery exhaustion
+  (`HarnessFailed` condition → phase Failed, Pod-state detection);
+  `execution.mode=sync` bounded correlated-reply wait; kind e2e
+  `TestHarnessSession` + `TestHarnessOperator` (architecture §11).
 - **Phase 0/1 minors (10/10)**: CI bundle drift gate; example
   newline; CheckSessionQuota merged into CheckSessionAdmission (+1 concurrent
   slot semantics pinned); NP-delete ownerRef verification; ConditionReady

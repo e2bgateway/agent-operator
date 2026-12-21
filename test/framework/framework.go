@@ -1069,10 +1069,11 @@ func (f *Framework) CreateMockLLMDeployment(ctx context.Context, name, text stri
 	return "http://" + name + "." + f.Namespace + ".svc:8000", nil
 }
 
-// ProvisionHarness manually provisions the PR2a harness shape for a session:
+// ProvisionHarness manually provisions the harness shape for a session:
 // SA + Role/RoleBinding (agentsessions get/list/watch/patch/update + status),
 // a ConfigMap holding the harness Config (maxTurns 1) and an agent-harness:dev
-// Deployment; all ownerRef'd to the session. PR2b's operator renders these.
+// Deployment; all ownerRef'd to the session. The operator renders the same
+// contract from spec.harness (pkg/harnessctrl); TestHarnessOperator uses that.
 func (f *Framework) ProvisionHarness(ctx context.Context, sessionName, modelEndpoint string) error {
 	var sess agentv1alpha1.AgentSession
 	if err := f.Client.Get(ctx, types.NamespacedName{Name: sessionName, Namespace: f.Namespace}, &sess); err != nil {
@@ -1180,4 +1181,111 @@ func (f *Framework) ProvisionHarness(ctx context.Context, sessionName, modelEndp
 		return fmt.Errorf("harness deployment not ready: %w", err)
 	}
 	return nil
+}
+
+// --- Phase 3: operator-provisioned harness helpers (spec.harness) ---
+
+// PodLogs returns the current + previous container logs of a named Pod
+// (operator-provisioned harness Pods carry no "app" label, so DeploymentLogs
+// cannot find them).
+func (f *Framework) PodLogs(ctx context.Context, name string) string {
+	cs, err := kubernetes.NewForConfig(f.restConfig)
+	if err != nil {
+		return "clientset: " + err.Error()
+	}
+	var b strings.Builder
+	for _, previous := range []bool{false, true} {
+		raw, err := cs.CoreV1().Pods(f.Namespace).
+			GetLogs(name, &corev1.PodLogOptions{Previous: previous}).Do(ctx).Raw()
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		fmt.Fprintf(&b, "--- pod %s (previous=%v) ---\n%s\n", name, previous, raw)
+	}
+	return b.String()
+}
+
+// CreateHarnessAgent creates a harness-only ManagedAgent (no spec.image):
+// the operator renders the per-session harness Pod from spec.harness.
+func (f *Framework) CreateHarnessAgent(ctx context.Context, name, modelEndpoint string, h *agentv1alpha1.HarnessSpec) error {
+	a := &agentv1alpha1.ManagedAgent{
+		Name: name, Namespace: f.Namespace,
+		Spec: agentv1alpha1.ManagedAgentSpec{
+			SystemPrompt: "You are the e2e platform harness.",
+			Model:        agentv1alpha1.ModelSpec{Endpoint: modelEndpoint, Name: "mock-model", Provider: "anthropic"},
+			Harness:      h,
+		},
+	}
+	err := f.Client.Create(ctx, a)
+	if apierrors.IsAlreadyExists(err) {
+		return nil
+	}
+	return err
+}
+
+// CreateBareEnvironment creates a Ready-able AgentEnvironment without a
+// sandbox template: harness-only sessions need no runtime sandbox Pod.
+func (f *Framework) CreateBareEnvironment(ctx context.Context, name string) error {
+	env := &agentv1alpha1.AgentEnvironment{
+		Name: name, Namespace: f.Namespace,
+		Spec: agentv1alpha1.AgentEnvironmentSpec{
+			Network: &agentv1alpha1.EnvironmentNetwork{AllowedCIDRs: []string{"0.0.0.0/0"}},
+		},
+	}
+	err := f.Client.Create(ctx, env)
+	if apierrors.IsAlreadyExists(err) {
+		return nil
+	}
+	return err
+}
+
+// WaitForHarnessPod waits for the operator-provisioned per-session harness
+// Pod to exist and report Ready (its /healthz probe passed).
+func (f *Framework) WaitForHarnessPod(ctx context.Context, sessionName string, timeout time.Duration) (*corev1.Pod, error) {
+	var out corev1.Pod
+	err := f.poll(ctx, timeout, func() bool {
+		if err := f.Client.Get(ctx, types.NamespacedName{Name: sessionName + "-harness", Namespace: f.Namespace}, &out); err != nil {
+			return false
+		}
+		for _, c := range out.Status.Conditions {
+			if c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue {
+				return true
+			}
+		}
+		return false
+	})
+	if err != nil {
+		return nil, fmt.Errorf("harness pod for session %s not ready: %w", sessionName, err)
+	}
+	return &out, nil
+}
+
+// WaitForSessionCondition waits for a True condition on the session.
+func (f *Framework) WaitForSessionCondition(ctx context.Context, name, condType string, timeout time.Duration) error {
+	return f.poll(ctx, timeout, func() bool {
+		var s agentv1alpha1.AgentSession
+		if err := f.Client.Get(ctx, types.NamespacedName{Name: name, Namespace: f.Namespace}, &s); err != nil {
+			return false
+		}
+		return meta.IsStatusConditionTrue(s.Status.Conditions, condType)
+	})
+}
+
+// CreateInterruptTask creates an interrupt AgentTask: it appends
+// session.interrupted and pauses the session (no work enqueued).
+func (f *Framework) CreateInterruptTask(ctx context.Context, name, agentName, sessionRef string) error {
+	t := &agentv1alpha1.AgentTask{
+		Name: name, Namespace: f.Namespace,
+		Spec: agentv1alpha1.AgentTaskSpec{
+			AgentRef:   corev1.LocalObjectReference{Name: agentName},
+			SessionRef: &corev1.LocalObjectReference{Name: sessionRef},
+			Input:      runtime.RawExtension{Raw: []byte(`{}`)},
+			Execution:  &agentv1alpha1.TaskExecution{Mode: "append-to-session", Interrupt: new(true)},
+		},
+	}
+	err := f.Client.Create(ctx, t)
+	if apierrors.IsAlreadyExists(err) {
+		return nil
+	}
+	return err
 }

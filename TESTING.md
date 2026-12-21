@@ -31,14 +31,17 @@ delete cleanup, HarnessReady).
 
 ## e2e — kind cluster, real operator + mock runtime
 Provisions kind, deploys the operator + builtin tool server + agent-sandbox
-controller, applies the builtin tool catalog, and runs test/e2e (14 tests):
+controller, applies the builtin tool catalog, and runs test/e2e (16 tests):
 task dispatch, session continuity, pod-loss recovery, builtin tools, file
 tools, revision rollback, quota, sandboxed task, MCP adapter, event-mode
 (environment + session → Running on the real sandbox controller, event-api
 append/list/SSE over port-forward, append-to-session task, pause/resume with
-lifecycle events in the store), and native runtime dispatch (pod-mode
+lifecycle events in the store), native runtime dispatch (pod-mode
 legacy-http runtimeRef; external a2a/agentscope/custom runtimes with
-assistant.message in the event store; custom fail injection → Failed).
+assistant.message in the event store; custom fail injection → Failed), and
+the platform harness (manual round-trip plus operator-provisioned
+harness-only agents: streaming deltas, sync reply, restart recovery,
+interrupt pause/resume, policy allowedImages and harnessPods quota).
 
     make e2e
 
