@@ -281,8 +281,8 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 	// it via delete + recreate on the Owns(Pod) watch. Pods created before
 	// the annotation existed carry "" and roll once on the first reconcile.
 	if live.Spec.Containers[0].Image != image || live.Annotations[configHashAnnotation] != hash {
-		// Force-delete so the loop's SIGTERM hook cannot complete the session;
-		// the rolled Pod recovers a still-Running session.
+		// Force-delete (grace 0) drops the stale Pod promptly; the rolled Pod
+		// recovers a still-Running session (shutdown never completes it).
 		if err := r.Client.Delete(ctx, &live, client.GracePeriodSeconds(0)); err != nil {
 			return ctrl.Result{}, client.IgnoreNotFound(err)
 		}
@@ -417,9 +417,9 @@ func (r *Reconciler) deleteChildren(ctx context.Context, nn types.NamespacedName
 	return nil
 }
 
-// deletePod force-deletes the harness Pod (grace 0 → SIGKILL): a graceful
-// SIGTERM runs the loop's shutdown hook and completes the session, which a
-// non-terminal drop (policy rejection, roll) must not do.
+// deletePod force-deletes the harness Pod (grace 0 → SIGKILL) for a prompt drop
+// on the terminal/policy-rejected paths. Shutdown never completes the session,
+// so the grace period is only a drain-latency choice, not a correctness one.
 func (r *Reconciler) deletePod(ctx context.Context, nn types.NamespacedName) error {
 	pod := &corev1.Pod{Name: nameFor(nn.Name), Namespace: nn.Namespace}
 	if err := r.Client.Delete(ctx, pod, client.GracePeriodSeconds(0)); err != nil && !apierrors.IsNotFound(err) {

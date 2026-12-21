@@ -628,6 +628,28 @@ func TestRestartNoDuplicateTurns(t *testing.T) {
 	}, reqs[1].Messages)
 }
 
+// TestShutdownDoesNotComplete pins the accepted shutdown semantics: ctx cancel
+// (SIGTERM / Pod deletion / roll) leaves desiredState unchanged — completion is
+// driven only by limits or the owner's desiredState, so a restarted harness
+// recovers a still-Running session. Fails under the old completeBestEffort hook.
+func TestShutdownDoesNotComplete(t *testing.T) {
+	f := newLoopFixture(t, mockllm.Script{Text: "reply"})
+	f.appendUser(t, "hello")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- f.loop(Config{}).Run(ctx) }()
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 1 })
+	cancel()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("loop did not exit after cancel")
+	}
+	require.Equal(t, agentv1alpha1.DesiredStateRunning, f.session(t).Spec.DesiredState,
+		"shutdown must not complete the session")
+}
+
 func TestMaxDurationExcludesPaused(t *testing.T) {
 	f := newLoopFixture(t)
 	f.setDesiredState(t, agentv1alpha1.DesiredStatePaused)

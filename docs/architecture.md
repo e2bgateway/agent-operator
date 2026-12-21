@@ -1372,6 +1372,15 @@ needs no operator event-store read path, and reuses the existing `Owns(Pod)`
 watch. Recoverable single restarts (running again) and zero-exit backoff never
 set the condition.
 
+Pod-drop grace contract: shutdown (SIGTERM/ctx cancel) never completes the
+session — completion is driven only by the limits or the owner's desiredState
+— so infrastructure Pod loss (drain, eviction, operator drop) leaves the
+session Running for restart recovery. The controller force-deletes (grace 0 →
+SIGKILL) on the non-terminal roll and policy-rejected paths and on the terminal
+`deletePod` (the session is already terminal there) for a prompt drop; the
+`deleteChildren` Pod delete keeps the default grace, which is safe under these
+semantics. The grace period is a drain-latency choice, not a correctness one.
+
 Harness-only agents (no `spec.image`) are admitted since Phase 3: CEL
 requires non-empty image or harness, and the agent controller skips the
 runtime StatefulSet/Services/PVC — ConfigMap + revisions still render and
