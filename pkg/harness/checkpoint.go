@@ -76,8 +76,8 @@ func (l *Loop) saveCheckpoint(ctx context.Context, sess *agentv1alpha1.AgentSess
 }
 
 // recover restores conversation state from the latest harness_ checkpoint,
-// emitting harness.recovered; a missing/non-harness checkpoint starts fresh.
-// Exhausted attempts append session.failed and return a terminal error.
+// emitting harness.recovered; a missing, non-harness or corrupt checkpoint
+// starts fresh. Exhausted attempts append session.failed and return a terminal error.
 func (l *Loop) recover(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState) error {
 	cp, err := l.Store.GetCheckpoint(ctx, streamKey)
 	if err != nil {
@@ -87,10 +87,19 @@ func (l *Loop) recover(ctx context.Context, sess *agentv1alpha1.AgentSession, st
 		return nil
 	}
 	var cs conversationState
-	if err := json.Unmarshal(cp.State, &cs); err != nil {
-		return fmt.Errorf("decode checkpoint state: %w", err)
+	err = json.Unmarshal(cp.State, &cs)
+	if err == nil && (cs.Turns < 0 || cs.Sequence < 0 || cp.Sequence < 0) {
+		err = fmt.Errorf("invalid checkpoint state (turns=%d, stateSequence=%d, checkpointSequence=%d)",
+			cs.Turns, cs.Sequence, cp.Sequence)
 	}
-	attempts, err := l.recoveryAttempts(ctx, streamKey)
+	if err != nil {
+		// The slot is client-writable: a corrupt checkpoint must not wedge
+		// the session in CrashLoopBackOff — log and start fresh instead.
+		log.FromContext(ctx).Error(err, "unreadable harness checkpoint; starting fresh",
+			"checkpointId", cp.CheckpointID, "session", l.SessionName)
+		return nil
+	}
+	attempts, err := l.recoveryAttempts(ctx, streamKey, cp.Sequence)
 	if err != nil {
 		return err
 	}
@@ -110,7 +119,10 @@ func (l *Loop) recover(ctx context.Context, sess *agentv1alpha1.AgentSession, st
 	st.turns = cs.Turns
 	st.lastSeq = max(st.lastSeq, cp.Sequence)
 	uid := string(sess.UID)
-	return l.appendWithRetry(ctx, sess, streamKey, fmt.Sprintf("harness-recovered:%s:%d", uid, attempts+1), events.Event{
+	// The key carries the checkpoint sequence: after a new checkpoint resets
+	// the attempt counter, the next crash loop must not dedupe against the
+	// previous loop's recovered events.
+	return l.appendWithRetry(ctx, sess, streamKey, fmt.Sprintf("harness-recovered:%s:%d:%d", uid, cp.Sequence, attempts+1), events.Event{
 		Type:       events.TypeHarnessRecovered,
 		Producer:   producer,
 		Visibility: events.VisibilityInternal,
@@ -152,11 +164,12 @@ func (l *Loop) appendFailed(ctx context.Context, sess *agentv1alpha1.AgentSessio
 	}
 }
 
-// recoveryAttempts counts prior harness.recovered events (one per restart
-// recovery), the cross-restart attempt counter bounding maxAttempts.
-func (l *Loop) recoveryAttempts(ctx context.Context, streamKey string) (int32, error) {
+// recoveryAttempts counts harness.recovered events after the checkpoint's
+// sequence — the current crash loop only, so a healthy recovery followed by a
+// new checkpoint resets the maxAttempts budget.
+func (l *Loop) recoveryAttempts(ctx context.Context, streamKey string, since int64) (int32, error) {
 	var n int32
-	after := int64(0)
+	after := since
 	for {
 		evs, err := l.Store.Read(ctx, streamKey, after, replayPageSize)
 		if err != nil {

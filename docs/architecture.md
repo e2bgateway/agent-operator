@@ -1196,8 +1196,10 @@ is the test gateway).
   turn's reply. The turn counter is seeded from existing harness idempotency
   keys, so new turns never collide with pre-restart keys. A `tool.call.result`
   marks its message answered even if the turn crashed before the final model
-  call. Replay keeps correlated replies attached to their triggering message
-  even when a newer user message arrived mid-turn.
+  call — recovery does not re-drive, and therefore never completes, a turn
+  that crashed mid-tool after its result landed. Replay keeps correlated
+  replies attached to their triggering message even when a newer user message
+  arrived mid-turn.
 - **Checkpoints + recovery** (`checkpoint.go`): every
   `harness.checkpointEveryTurns` model turns the loop snapshots the full
   conversation (`[]modeladapter.Message` + turn count + covered sequence) via
@@ -1206,19 +1208,26 @@ is the test gateway).
   On startup with `harness.recovery.enabled` (default true) it reads the
   latest checkpoint: a `harness_` ID restores the conversation prefix, turn
   counter and stream cursor (Subscribe resumes from `checkpoint.sequence`),
-  emits `harness.recovered` (internal, key `harness-recovered:<UID>:<attempt>`)
-  and replays only events after the checkpoint — so retention-deleted history
-  survives. The checkpoint slot is shared latest-wins with the session
-  controller's lifecycle anchors (`ckpt_<UID>_<phase>`): recovery reads only
-  `harness_` IDs, so an anchor written after a harness checkpoint supersedes
-  it and recovery falls back to a fresh start. Recovery attempts are counted
-  from prior `harness.recovered` events; before each restore the loop sleeps a
-  `backoff`-scaled delay (exponential doubling or linear, base 250ms, capped
-  5s). At `maxAttempts` (default 5) it appends `session.failed` (user
-  visibility, key `harness-failed:<UID>`, best-effort) and returns a terminal
-  error, exiting non-zero with desiredState unchanged. The Pod's restartPolicy
-  OnFailure supplies the restart + Kubernetes CrashLoopBackOff on top; the
-  operator surfaces the failure (session-Failed promotion / e2e leg, task 13).
+  emits `harness.recovered` (internal, key
+  `harness-recovered:<UID>:<checkpointSequence>:<attempt>`) and replays only
+  events after the checkpoint — so retention-deleted history survives. The
+  checkpoint slot is shared latest-wins with the session controller's
+  lifecycle anchors (`ckpt_<UID>_<phase>`): recovery reads only `harness_`
+  IDs, so an anchor written after a harness checkpoint supersedes it and
+  recovery falls back to a fresh start; an unreadable or invalid checkpoint
+  state (bad JSON, negative turns/sequence) logs and starts fresh too — the
+  slot is client-writable, so corruption never wedges the session. Recovery
+  attempts are counted from `harness.recovered` events after the checkpoint's
+  sequence (the current crash loop only): a healthy recovery followed by a
+  new checkpoint resets the budget, and the checkpoint sequence in the
+  recovered-event key keeps the new loop's events from deduping against the
+  old loop's. Before each restore the loop sleeps a `backoff`-scaled delay
+  (exponential doubling or linear, base 250ms, capped 5s). At `maxAttempts`
+  (default 5) it appends `session.failed` (user visibility, key
+  `harness-failed:<UID>`, best-effort) and returns a terminal error, exiting
+  non-zero with desiredState unchanged. The Pod's restartPolicy OnFailure
+  supplies the restart + Kubernetes CrashLoopBackOff on top; the operator
+  surfaces the failure (session-Failed promotion / e2e leg, task 13).
 - **Turns**: each `user.message` replays the conversation (user/assistant
   messages, all visibilities; `{"message":...}` or `{"prompt":...}` payloads;
   consecutive identical user messages collapse) and calls the model. Each

@@ -164,8 +164,68 @@ func TestRecoveryDisabled(t *testing.T) {
 	require.Empty(t, f.eventsOfType(t, events.TypeHarnessRecovered))
 }
 
-func TestRecoveryAttemptsExhausted(t *testing.T) {
-	f := newLoopFixture(t, mockllm.Script{Text: "unused"})
+// TestRecoveryCorruptCheckpointFreshStart: the checkpoint slot is
+// client-writable, so unreadable or invalid state must log and start fresh
+// instead of erroring into a CrashLoopBackOff wedge.
+func TestRecoveryCorruptCheckpointFreshStart(t *testing.T) {
+	cases := []struct {
+		name  string
+		seq   int64
+		state json.RawMessage
+	}{
+		{"malformed state", 1, json.RawMessage(`{corrupt`)},
+		{"negative turns", 1, json.RawMessage(`{"messages":[],"turns":-1,"sequence":1}`)},
+		{"negative state sequence", 1, json.RawMessage(`{"messages":[],"turns":1,"sequence":-1}`)},
+		{"negative checkpoint sequence", -1, json.RawMessage(`{"messages":[],"turns":1,"sequence":1}`)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLoopFixture(t, mockllm.Script{Text: "one"})
+			require.NoError(t, f.store.CreateCheckpoint(context.Background(), testStreamKey, events.Checkpoint{
+				CheckpointID: harnessCheckpointID("uid-s1", 1), Sequence: tc.seq, State: tc.state,
+			}))
+			f.appendUser(t, "first")
+			f.run(t, f.loop(Config{})) // recovery enabled by default
+			waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 1 })
+			require.Empty(t, f.eventsOfType(t, events.TypeHarnessRecovered), "corrupt checkpoint starts fresh")
+			reqs := f.llm.Requests()
+			require.Len(t, reqs, 1)
+			require.Equal(t, []modeladapter.Message{{Role: "user", Content: "first"}}, reqs[0].Messages,
+				"conversation replayed from events, not the corrupt checkpoint")
+		})
+	}
+}
+
+// TestRecoveryAttemptsIgnorePreCheckpointRecoveries: recoveries from an
+// earlier crash loop (before the checkpoint) must not count against the
+// current loop's maxAttempts budget.
+func TestRecoveryAttemptsIgnorePreCheckpointRecoveries(t *testing.T) {
+	f := newLoopFixture(t)
+	for range 5 {
+		_, err := f.store.Append(context.Background(), testStreamKey, events.Event{
+			Type: events.TypeHarnessRecovered, Producer: producer, Visibility: events.VisibilityInternal,
+		})
+		require.NoError(t, err)
+	}
+	state, err := json.Marshal(conversationState{
+		Messages: []modeladapter.Message{{Role: "user", Content: "hi"}}, Turns: 1, Sequence: 5,
+	})
+	require.NoError(t, err)
+	require.NoError(t, f.store.CreateCheckpoint(context.Background(), testStreamKey, events.Checkpoint{
+		CheckpointID: harnessCheckpointID("uid-s1", 1), Sequence: 5, State: state,
+	}))
+	enabled := true
+	l := f.loop(Config{Harness: Limits{Recovery: RecoveryConfig{Enabled: &enabled, MaxAttempts: 1}}})
+	require.NoError(t, l.recover(context.Background(), f.session(t), testStreamKey, &runState{}))
+	require.Len(t, f.eventsOfType(t, events.TypeHarnessRecovered), 6, "recovery proceeded despite 5 lifetime recoveries")
+	require.Empty(t, f.eventsOfType(t, events.TypeSessionFailed))
+}
+
+// TestRecoveryAttemptBudgetResetsAfterCheckpoint: a new checkpoint resets the
+// attempt budget, and the new crash loop's harness.recovered must not dedupe
+// against the previous loop's idempotency key.
+func TestRecoveryAttemptBudgetResetsAfterCheckpoint(t *testing.T) {
+	f := newLoopFixture(t)
 	state, err := json.Marshal(conversationState{
 		Messages: []modeladapter.Message{{Role: "user", Content: "hi"}}, Turns: 1, Sequence: 1,
 	})
@@ -173,7 +233,45 @@ func TestRecoveryAttemptsExhausted(t *testing.T) {
 	require.NoError(t, f.store.CreateCheckpoint(context.Background(), testStreamKey, events.Checkpoint{
 		CheckpointID: harnessCheckpointID("uid-s1", 1), Sequence: 1, State: state,
 	}))
-	// One recovery attempt already recorded; maxAttempts=1 is now exhausted.
+	l := f.loop(Config{})
+	sess := f.session(t)
+	require.NoError(t, l.recover(context.Background(), sess, testStreamKey, &runState{}))
+	require.Len(t, f.eventsOfType(t, events.TypeHarnessRecovered), 1)
+
+	// A healthy turn lands new events and a newer checkpoint covering them.
+	_, err = f.store.Append(context.Background(), testStreamKey, events.Event{
+		Type: events.TypeAssistantMessage, Producer: producer, Visibility: events.VisibilityUser,
+	})
+	require.NoError(t, err)
+	require.NoError(t, f.store.CreateCheckpoint(context.Background(), testStreamKey, events.Checkpoint{
+		CheckpointID: harnessCheckpointID("uid-s1", 2), Sequence: 2, State: state,
+	}))
+	st := &runState{}
+	require.NoError(t, l.recover(context.Background(), sess, testStreamKey, st))
+	rec := f.eventsOfType(t, events.TypeHarnessRecovered)
+	require.Len(t, rec, 2, "new crash loop records a new recovery, not a deduped old key")
+	require.Greater(t, rec[1].Sequence, int64(2))
+	require.Equal(t, int32(1), st.turns)
+	require.Equal(t, int64(2), st.convBase)
+
+	// Recoveries since the new checkpoint do count: maxAttempts=1 exhausts.
+	enabled := true
+	bounded := f.loop(Config{Harness: Limits{Recovery: RecoveryConfig{Enabled: &enabled, MaxAttempts: 1}}})
+	err = bounded.recover(context.Background(), sess, testStreamKey, &runState{})
+	require.ErrorContains(t, err, "exhausted")
+}
+
+func TestRecoveryAttemptsExhausted(t *testing.T) {
+	f := newLoopFixture(t, mockllm.Script{Text: "unused"})
+	f.appendUser(t, "hi") // sequence 1, covered by the checkpoint
+	state, err := json.Marshal(conversationState{
+		Messages: []modeladapter.Message{{Role: "user", Content: "hi"}}, Turns: 1, Sequence: 1,
+	})
+	require.NoError(t, err)
+	require.NoError(t, f.store.CreateCheckpoint(context.Background(), testStreamKey, events.Checkpoint{
+		CheckpointID: harnessCheckpointID("uid-s1", 1), Sequence: 1, State: state,
+	}))
+	// One recovery attempt recorded after the checkpoint; maxAttempts=1 exhausted.
 	_, err = f.store.Append(context.Background(), testStreamKey, events.Event{
 		Type: events.TypeHarnessRecovered, Producer: producer, Visibility: events.VisibilityInternal,
 	})

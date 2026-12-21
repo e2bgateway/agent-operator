@@ -69,13 +69,20 @@ boundary.
   true), restores the conversation + turn counter and resumes from
   `checkpoint.sequence` (`harness.recovered`). Limits: the checkpoint slot is
   shared latest-wins, so a lifecycle anchor written after a harness checkpoint
-  supersedes it (recovery reads only `harness_` IDs, else fresh start);
-  each restore sleeps a `backoff`-scaled delay (exponential/linear, base
-  250ms, cap 5s) and Pod restartPolicy OnFailure adds Kubernetes
-  CrashLoopBackOff on top; at `maxAttempts` the harness appends
-  `session.failed` (key `harness-failed:<UID>`) and exits non-zero
-  (desiredState unchanged); operator session-Failed promotion is the e2e
-  leg (task 13).
+  supersedes it (recovery reads only `harness_` IDs, else fresh start); a
+  corrupt checkpoint (unreadable State, negative turns/sequence) logs and
+  falls back to a fresh start rather than wedging the session. Attempts count
+  only `harness.recovered` events after the checkpoint's sequence (the current
+  crash loop), so a healthy recovery + new checkpoint resets the budget; each
+  restore sleeps a `backoff`-scaled delay (exponential/linear, base 250ms, cap
+  5s) and Pod restartPolicy OnFailure adds Kubernetes CrashLoopBackOff on top;
+  at `maxAttempts` the harness appends `session.failed` (key
+  `harness-failed:<UID>`) and exits non-zero (desiredState unchanged).
+  Follow-ups: operator session-Failed promotion on exhaustion is a task-13
+  deliverable — until then exhaustion is a CrashLoopBackOff with phase
+  Running, `session.failed` the only user-visible signal; config/env Pod-roll
+  (ConfigMap updates, incl. checkpointEveryTurns/recovery, never reach a
+  running harness Pod — only image changes roll it) is a task-12 follow-up.
 - **Session retention behavior**: `input.initialMessage` is now enqueued as
   `user.message` at first Running (key `initial:<UID>`),
   `execution.autoStart`/`interruptible`/`resumable` are honored (table
