@@ -22,6 +22,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"time"
 
@@ -110,6 +111,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		if err := r.deletePod(ctx, req.NamespacedName); err != nil {
 			return ctrl.Result{}, err
 		}
+		if err := r.syncHarnessFailed(ctx, &s, nil); err != nil {
+			return ctrl.Result{}, err
+		}
 		return ctrl.Result{}, r.clearQuotaCondition(ctx, &s)
 	case "", agentv1alpha1.SessionPhasePending:
 		return ctrl.Result{}, nil // not admitted yet
@@ -151,6 +155,9 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 		// PolicyRejected: no Pod; drop one left from a prior image/policy.
 		// The agent controller surfaces HarnessReady=False PolicyRejected.
 		if err := r.deletePod(ctx, types.NamespacedName{Name: s.Name, Namespace: s.Namespace}); err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := r.syncHarnessFailed(ctx, s, nil); err != nil {
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{}, r.clearQuotaCondition(ctx, s)
@@ -239,7 +246,15 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 		if err := r.Client.Create(ctx, pod); err != nil && !apierrors.IsAlreadyExists(err) {
 			return ctrl.Result{}, err
 		}
+		if err := r.syncHarnessFailed(ctx, s, nil); err != nil {
+			return ctrl.Result{}, err
+		}
 		return ctrl.Result{}, r.clearQuotaCondition(ctx, s)
+	}
+	// Surface a crash-looping harness (recovery exhaustion / fatal exit) as
+	// HarnessFailed so the session controller holds phase Failed.
+	if err := r.syncHarnessFailed(ctx, s, &live); err != nil {
+		return ctrl.Result{}, err
 	}
 	// The Pod spec is largely immutable: an image OR config/env change rolls
 	// it via delete + recreate on the Owns(Pod) watch. Pods created before
@@ -250,6 +265,48 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 		}
 	}
 	return ctrl.Result{}, r.clearQuotaCondition(ctx, s)
+}
+
+// syncHarnessFailed mirrors the harness Pod's crash-loop state onto the
+// session: HarnessFailed=True on a non-zero exit in CrashLoopBackOff (the
+// recovery-exhaustion / fatal signature), removed otherwise (nil Pod = no
+// harness running). The session controller holds phase Failed while True.
+func (r *Reconciler) syncHarnessFailed(ctx context.Context, s *agentv1alpha1.AgentSession, pod *corev1.Pod) error {
+	msg, failed := crashLoopMessage(pod)
+	cond := meta.FindStatusCondition(s.Status.Conditions, agentv1alpha1.ConditionHarnessFailed)
+	if !failed {
+		if cond == nil {
+			return nil
+		}
+		meta.RemoveStatusCondition(&s.Status.Conditions, agentv1alpha1.ConditionHarnessFailed)
+		return r.Client.Status().Update(ctx, s)
+	}
+	if cond != nil && cond.Status == metav1.ConditionTrue && cond.Message == msg {
+		return nil // unchanged: no steady-state status writes
+	}
+	meta.SetStatusCondition(&s.Status.Conditions, metav1.Condition{
+		Type: agentv1alpha1.ConditionHarnessFailed, Status: metav1.ConditionTrue,
+		Reason: "CrashLoopBackOff", Message: msg,
+		ObservedGeneration: s.Generation, LastTransitionTime: metav1.Now(),
+	})
+	return r.Client.Status().Update(ctx, s)
+}
+
+// crashLoopMessage reports the exhaustion signature: a container waiting in
+// CrashLoopBackOff whose last termination exited non-zero. Recoverable
+// single restarts (running again) and zero exits never match.
+func crashLoopMessage(pod *corev1.Pod) (string, bool) {
+	if pod == nil {
+		return "", false
+	}
+	for _, cs := range pod.Status.ContainerStatuses {
+		term := cs.LastTerminationState.Terminated
+		if cs.State.Waiting != nil && cs.State.Waiting.Reason == "CrashLoopBackOff" &&
+			term != nil && term.ExitCode != 0 {
+			return fmt.Sprintf("harness container %s crash-looping after exit %d", cs.Name, term.ExitCode), true
+		}
+	}
+	return "", false
 }
 
 // configHash fingerprints the rendered config plus the env inputs the

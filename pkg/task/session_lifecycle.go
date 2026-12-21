@@ -407,6 +407,14 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 		meta.RemoveStatusCondition(&s.Status.Conditions, agentv1alpha1.ConditionQuotaExceeded)
 	}
 
+	// A crash-looping harness Pod (HarnessFailed=True, set by harnessctrl on
+	// a non-zero exit in CrashLoopBackOff — recovery exhaustion or a fatal)
+	// holds the session Failed instead of publishing Running; the 30s requeue
+	// re-checks until the Pod recovers and the condition clears.
+	if meta.IsStatusConditionTrue(s.Status.Conditions, agentv1alpha1.ConditionHarnessFailed) {
+		return publish(agentv1alpha1.SessionPhaseFailed, 30*time.Second)
+	}
+
 	// Desired Running: provision/verify the session sandbox.
 	if env.Spec.Sandbox == nil || r.RESTMapper == nil {
 		// No sandbox gate (no env sandbox, or sandbox-unaware registration):
