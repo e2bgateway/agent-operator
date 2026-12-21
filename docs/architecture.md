@@ -1279,9 +1279,8 @@ is the test gateway).
   text only — full `tool_use`/`tool_result` block fidelity is a follow-up
   (adapter Message extension).
 - **Limits and completion**: `maxTurns`, `maxToolCalls` (per wake; at the
-  cap remaining tool calls of the turn are dropped) and
-  `maxDurationSeconds` (active
-  processing time only — paused time never counts) set
+  cap remaining tool calls of the turn are dropped) and `maxDurationSeconds`
+  (active processing time only — paused time never counts) set
   `spec.desiredState=Completed` via Update (implicit resourceVersion lock,
   conflict-retried, UID-guarded; the owner's Cancelled/Completed intent
   wins) and exit. Shutdown (Pod deletion/roll/restart, ctx cancel) leaves the
@@ -1359,9 +1358,9 @@ resolved image (rejected → no Pod), `maxTurns` caps the rendered config at
 min(spec, policy), and `maxToolCalls` takes the policy value and is enforced
 by the harness loop per wake: at the cap the session completes gracefully
 (like maxTurns) and remaining tool calls in the turn are dropped. The agent
-creation quota gate is keyed on revision admission (§4 step 4): admitted harness-only agents skip it and
-keep reconciling over budget; new agents are gated with add=0, so usage at
-exactly the limit never blocks them.
+creation quota gate is keyed on revision admission (§4 step 4): admitted
+harness-only agents skip it and keep reconciling over budget; new agents are
+gated with add=0, so usage at exactly the limit never blocks them.
 
 Session-Failed promotion: the harness controller mirrors the Pod's crash-loop
 state onto the session as `HarnessFailed` — True when a container waits in

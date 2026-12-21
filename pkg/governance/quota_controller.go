@@ -25,14 +25,15 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
+	"github.com/e2bgateway/agent-operator/pkg/eventapi"
 )
 
-// Harness pod peer label, mirrored inline from eventapi.HarnessPeerName /
-// harnessctrl (same pattern as the agent labels in policy_controller):
-// governance stays free of workload-package imports.
+// Harness pod peer label, single-sourced from eventapi so quota counting
+// and the event-api ingress NP admission cannot drift (no import cycle:
+// eventapi only depends on the root version package).
 const (
-	harnessPodLabelKey   = "app.kubernetes.io/name"
-	harnessPodLabelValue = "agent-harness"
+	harnessPodLabelKey   = eventapi.DefaultPeerLabelKey
+	harnessPodLabelValue = eventapi.HarnessPeerName
 )
 
 // AgentQuotaReconciler aggregates namespace usage into AgentQuota status.

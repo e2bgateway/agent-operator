@@ -21,6 +21,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -157,6 +158,134 @@ func TestMidTurnInterruptEventCancels(t *testing.T) {
 		t.Fatalf("loop exited on interrupt event: %v", err)
 	default:
 	}
+}
+
+// midStreamPauseGate streams the first call normally and blocks the second
+// call's SSE writer right after its first text delta flushes, so a pause can
+// land mid-reply with deltas already stored.
+type midStreamPauseGate struct {
+	inner     *mockllm.Server
+	release   chan struct{}
+	once      sync.Once
+	calls     atomic.Int32
+	deltaSent chan struct{}
+	deltaOnce sync.Once
+}
+
+func (g *midStreamPauseGate) unblock() { g.once.Do(func() { close(g.release) }) }
+
+func (g *midStreamPauseGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/v1/messages" && g.calls.Add(1) == 2 {
+		w = &pauseWriter{ResponseWriter: w, Flusher: w.(http.Flusher), gate: g, ctx: r.Context()}
+	}
+	g.inner.ServeHTTP(w, r)
+}
+
+type pauseWriter struct {
+	http.ResponseWriter
+	http.Flusher
+	gate     *midStreamPauseGate
+	ctx      context.Context
+	sawDelta bool
+}
+
+func (w *pauseWriter) Write(b []byte) (int, error) {
+	if bytes.Contains(b, []byte("text_delta")) {
+		w.sawDelta = true
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *pauseWriter) Flush() {
+	w.Flusher.Flush()
+	if w.sawDelta {
+		w.gate.deltaOnce.Do(func() { close(w.gate.deltaSent) })
+		select {
+		case <-w.gate.release:
+		case <-w.ctx.Done():
+		}
+	}
+}
+
+// TestInterruptedStreamingDeltasSeedTurnCounter pins the delta-seeded turn
+// counter end-to-end: a streaming turn interrupted mid-reply at turns=1 has
+// already stored harness-delta:<uid>:2:<n>; the resume re-drive must key its
+// deltas and reply with turn 3 — fresh keys, no idempotency-dedupe drop.
+func TestInterruptedStreamingDeltasSeedTurnCounter(t *testing.T) {
+	f := newLoopFixture(t,
+		mockllm.Script{Text: "first reply"},
+		mockllm.Script{Text: "interrupted reply"},
+		mockllm.Script{Text: "resumed reply"},
+	)
+	g := &midStreamPauseGate{inner: f.llm, release: make(chan struct{}), deltaSent: make(chan struct{})}
+	srv := httptest.NewServer(g)
+	t.Cleanup(srv.Close)
+	t.Cleanup(g.unblock) // LIFO: release before Close so Close never waits on a gated call
+	f.llmURL = srv.URL
+
+	done := f.run(t, f.loop(Config{}))
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeHarnessStarted)) == 1 })
+	f.appendUser(t, "message A")
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 1 })
+	require.Equal(t, "harness-assistant:uid-s1:1", f.eventsOfType(t, events.TypeAssistantMessage)[0].IdempotencyKey)
+
+	// Turn 2 streams exactly one delta (the gate blocks right after it), then
+	// a pause cancels the in-flight stream and checkpoints.
+	turnDeltas := func(turn int) []events.Event {
+		var out []events.Event
+		for _, d := range f.eventsOfType(t, events.TypeAssistantDelta) {
+			if strings.HasPrefix(d.IdempotencyKey, "harness-delta:uid-s1:"+strconv.Itoa(turn)+":") {
+				out = append(out, d)
+			}
+		}
+		return out
+	}
+	bID := f.appendUser(t, "message B")
+	select {
+	case <-g.deltaSent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second turn never streamed its first delta")
+	}
+	waitFor(t, func() bool { return len(turnDeltas(2)) == 1 })
+	pre := turnDeltas(2)[0]
+	require.Equal(t, "harness-delta:uid-s1:2:0", pre.IdempotencyKey)
+	require.Equal(t, bID, pre.CorrelationID)
+
+	f.setDesiredState(t, agentv1alpha1.DesiredStatePaused)
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeHarnessCheckpointed)) == 1 })
+	require.Len(t, f.eventsOfType(t, events.TypeAssistantMessage), 1, "interrupted turn appended no reply")
+	select {
+	case err := <-done:
+		t.Fatalf("loop exited on mid-stream pause: %v", err)
+	default:
+	}
+
+	// Resume: the unanswered message is re-driven with turn-3 keys.
+	g.unblock()
+	f.setDesiredState(t, agentv1alpha1.DesiredStateRunning)
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 2 })
+	msgs := f.eventsOfType(t, events.TypeAssistantMessage)
+	require.Equal(t, "harness-assistant:uid-s1:3", msgs[1].IdempotencyKey)
+	require.Equal(t, bID, msgs[1].CorrelationID)
+	require.Equal(t, "resumed reply", payloadString(t, msgs[1], "message"))
+
+	var text string
+	post := turnDeltas(3)
+	for n, d := range post {
+		require.Equal(t, "harness-delta:uid-s1:3:"+strconv.Itoa(n), d.IdempotencyKey)
+		require.Equal(t, bID, d.CorrelationID)
+		text += payloadString(t, d, "delta")
+	}
+	require.NotEmpty(t, post, "re-drive deltas must land under fresh turn-3 keys, not dedupe-drop")
+	require.Equal(t, "resumed reply", text)
+
+	reqs := f.llm.Requests()
+	require.Len(t, reqs, 3, "turn 1 + interrupted turn 2 + one re-drive")
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "message A"},
+		{Role: "assistant", Content: "first reply"},
+		{Role: "user", Content: "message B"},
+	}, reqs[2].Messages)
 }
 
 // TestPauseDuringToolCallWaitsForCompletion: a pause observed while a tool

@@ -68,7 +68,7 @@ func loopSession() *agentv1alpha1.AgentSession {
 
 type loopFixture struct {
 	store  *events.MemoryStore
-	kube   client.Client
+	kube   client.WithWatch
 	llm    *mockllm.Server
 	llmURL string
 }
@@ -778,18 +778,73 @@ func TestRestartNoDuplicateTurns(t *testing.T) {
 	}, reqs[1].Messages)
 }
 
+// cancelOpenStore keeps subscriptions open across ctx cancel: MemoryStore
+// closes the channel on cancel, which races ctx.Done in the idle select and
+// lets a shutdown test escape the path under test.
+type cancelOpenStore struct {
+	events.EventStore
+	subCtx context.Context
+}
+
+func (s cancelOpenStore) Subscribe(_ context.Context, sessionID string, after int64) (<-chan events.Event, error) {
+	return s.EventStore.Subscribe(s.subCtx, sessionID, after)
+}
+
 // TestShutdownDoesNotComplete pins the accepted shutdown semantics: ctx cancel
 // (SIGTERM / Pod deletion / roll) leaves desiredState unchanged — completion is
 // driven only by limits or the owner's desiredState, so a restarted harness
-// recovers a still-Running session. Fails under the old completeBestEffort hook.
+// recovers a still-Running session. Deterministic under the old
+// completeBestEffort hook: the reply is fully appended, cancel lands on the
+// idle state check, and the open subscription forces the select's ctx.Done arm.
 func TestShutdownDoesNotComplete(t *testing.T) {
 	f := newLoopFixture(t, mockllm.Script{Text: "reply"})
 	f.appendUser(t, "hello")
+
+	subCtx, subCancel := context.WithCancel(context.Background())
+	t.Cleanup(subCancel)
+	l := f.loop(Config{})
+	l.Store = cancelOpenStore{EventStore: f.store, subCtx: subCtx}
+
+	// Barrier: hold the first state-check Get after the assistant reply so
+	// cancel lands with the turn fully done and the loop entering its idle
+	// select — exactly where the old shutdown hook completed the session.
+	atIdle := make(chan struct{})
+	release := make(chan struct{})
+	releaseBarrier := releaseOnce(release)
+	var armed atomic.Bool
+	l.Kube = interceptor.NewClient(f.kube, interceptor.Funcs{
+		Get: func(ctx context.Context, inner client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if armed.CompareAndSwap(true, false) {
+				close(atIdle)
+				<-release
+			}
+			return inner.Get(ctx, key, obj, opts...)
+		},
+	})
+
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- f.loop(Config{}).Run(ctx) }()
+	exited := make(chan struct{})
+	go func() { defer close(exited); done <- l.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		releaseBarrier()
+		select {
+		case <-exited:
+		case <-time.After(5 * time.Second):
+			t.Error("loop did not exit after cancel")
+		}
+	})
+
 	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 1 })
+	armed.Store(true)
+	select {
+	case <-atIdle:
+	case <-time.After(5 * time.Second):
+		t.Fatal("loop did not reach the idle state check")
+	}
 	cancel()
+	releaseBarrier()
 	select {
 	case err := <-done:
 		require.NoError(t, err)

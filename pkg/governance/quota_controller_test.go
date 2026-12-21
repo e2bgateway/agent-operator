@@ -27,10 +27,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
+	"github.com/e2bgateway/agent-operator/pkg/eventapi"
 )
 
 // Terminal harness Pods (Succeeded/Failed) no longer consume a harnessPods
-// slot: only active Pods count toward the quota.
+// slot: only active Pods count toward the quota. Pods are labeled from
+// eventapi's constants — a drift pin: quota counting must select exactly
+// the peer label the event-api ingress NP admits.
 func TestHarnessPodsUsageSkipsTerminalPods(t *testing.T) {
 	s := runtime.NewScheme()
 	require.NoError(t, clientgoscheme.AddToScheme(s))
@@ -38,7 +41,7 @@ func TestHarnessPodsUsageSkipsTerminalPods(t *testing.T) {
 	mk := func(name string, phase corev1.PodPhase) *corev1.Pod {
 		return &corev1.Pod{
 			Name: name, Namespace: "default",
-			Labels: map[string]string{"app.kubernetes.io/name": "agent-harness"},
+			Labels: map[string]string{eventapi.DefaultPeerLabelKey: eventapi.HarnessPeerName},
 			Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "harness", Image: "agent-harness:test"}}},
 			Status: corev1.PodStatus{Phase: phase},
 		}
