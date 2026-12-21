@@ -1392,8 +1392,7 @@ by the harness loop per wake: at the cap the session completes gracefully
 egress rules also cover harness pods: the `<agent>-egress` podSelector matches
 `agent.managed.io/agent` plus an In expression on `app.kubernetes.io/name`
 (`managed-agent` + `agent-harness`), and the harness Pod carries the agent
-label. The agent
-creation quota gate is keyed on revision admission (§4 step 4): admitted
+label. The agent creation quota gate is keyed on revision admission (§4 step 4): admitted
 harness-only agents skip it and keep reconciling over budget; new agents are
 gated with add=0, so usage at exactly the limit never blocks them.
 

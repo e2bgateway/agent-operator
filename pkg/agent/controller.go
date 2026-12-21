@@ -352,10 +352,9 @@ func (r *ManagedAgentReconciler) applySSA(ctx context.Context, a *agentv1alpha1.
 	return r.Client.Patch(ctx, obj, client.Apply, client.FieldOwner("agent-operator"), client.ForceOwnership)
 }
 
-// deleteRuntimeChildren removes the runtime workload (StatefulSet, both
-// Services, session PVC) of an agent that dropped spec.image. Each child is
-// fetched and deleted only when this agent controls it (UID precondition);
-// an absent child never short-circuits the remaining cleanup.
+// deleteRuntimeChildren removes the runtime workload (STS, both Services, session
+// PVC) of an agent that dropped spec.image: each child is fetched and deleted only
+// when this agent controls it (UID precondition); an absent child doesn't stop cleanup.
 func (r *ManagedAgentReconciler) deleteRuntimeChildren(ctx context.Context, a *agentv1alpha1.ManagedAgent) error {
 	for _, obj := range []client.Object{
 		BuildHeadlessService(a),

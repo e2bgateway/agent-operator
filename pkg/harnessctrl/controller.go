@@ -418,11 +418,9 @@ func (r *Reconciler) deleteChildren(ctx context.Context, nn types.NamespacedName
 	return nil
 }
 
-// deletePod force-deletes the harness Pod (grace 0 → SIGKILL) for a prompt drop
-// on the terminal/policy-rejected/roll paths. It requires the managed label and
-// the session's controller UID (name alone is not ownership) and deletes with a
-// UID precondition. Shutdown never completes the session, so grace is only a
-// drain-latency choice, not a correctness one.
+// deletePod force-deletes (grace 0) the harness Pod on terminal/policy/roll paths,
+// requiring the managed label + session controller UID and a UID precondition
+// (name alone is not ownership). Shutdown never completes the session.
 func (r *Reconciler) deletePod(ctx context.Context, nn types.NamespacedName, uid types.UID) error {
 	pod := &corev1.Pod{Name: nameFor(nn.Name), Namespace: nn.Namespace}
 	if err := r.Client.Get(ctx, client.ObjectKeyFromObject(pod), pod); err != nil {

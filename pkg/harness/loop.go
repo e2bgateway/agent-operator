@@ -350,14 +350,9 @@ func (l *Loop) checkState(ctx context.Context, sess *agentv1alpha1.AgentSession)
 	return stateContinue, nil
 }
 
-// processReads consumes stored events from after forward, triggering turns
-// for UNANSWERED user.message events: a harness-produced assistant.message
-// or tool.call.result whose CorrelationID matches the user message's EventID
-// marks it answered, so a restart never re-drives completed turns or re-POSTs
-// a tool whose result already landed (a crash before the result lands can still
-// re-POST — see architecture §11) — and a message arriving mid-turn is never
-// misattributed to another turn's reply. The turn counter is seeded from
-// existing harness idempotency keys so new turns never collide with pre-restart keys.
+// processReads triggers turns for UNANSWERED user.message events: a correlated
+// assistant.message/tool.call.result marks it answered (no re-drive/re-POST after
+// restart; a pre-result crash may re-POST, §11). Turn counter seeds from harness keys.
 func (l *Loop) processReads(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState, after int64) error {
 	var pending []events.Event
 	answered := make(map[string]bool)
@@ -618,11 +613,9 @@ func (l *Loop) replay(ctx context.Context, streamKey string, st *runState, upTo 
 	return msgs, err
 }
 
-// replaySeq rebuilds the conversation and returns the highest sequence it
-// covers: a recovered prefix (st.conv up to st.convBase) is prepended, later
-// events replayed. Prefix-correlated replies land at the tail (no EventIDs).
-// upTo > 0 excludes user messages after the trigger (and their replies) so a
-// turn's context stops at its own triggering message; 0 is unbounded.
+// replaySeq rebuilds the conversation (recovered prefix prepended, later events
+// replayed; prefix-correlated replies land at the tail) and returns the highest
+// sequence covered. upTo > 0 bounds context to the trigger message; 0 is unbounded.
 func (l *Loop) replaySeq(ctx context.Context, streamKey string, st *runState, upTo int64) ([]modeladapter.Message, int64, error) {
 	var entries [][]modeladapter.Message
 	threads := make(map[string]int)
