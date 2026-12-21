@@ -215,6 +215,11 @@ Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
   requeue) and never demotes the phase. The harness writes conversation-state
   checkpoints (`checkpointEveryTurns`, `harness_<UID>_<turn>`) into the same
   latest-wins slot; recovery reads only `harness_` IDs (§11).
+- **Runtime-child cleanup short-circuits on a missing StatefulSet**: dropping
+  `spec.image` deletes the runtime Services/PVC/STS only while the STS still
+  exists (so steady-state harness-only reconciles issue no Deletes). If the
+  STS was lost out-of-band in that window while Services/PVC remain, those
+  orphans are not cleaned — a narrow upgrade-window edge, manual deletion.
 - **Harness config-hash covers the secret ref, not its value**: the Pod-roll
   annotation hashes the rendered config, event-api URL and the model API-key
   secret REF (name/key). Rotating the secret's value in place does not roll
