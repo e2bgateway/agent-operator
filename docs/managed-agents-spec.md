@@ -482,9 +482,10 @@ Session-mode activation requires a configured event store AND a non-legacy
 mode; with `--event-api-disabled` the task falls back to legacy dispatch.
 Session gate (Running or idle-wake), sessionID assignment, and quota
 admission apply exactly as to dispatch. No runtime submit and no per-task
-sandbox happen on the session-mode path. Interrupt semantics are limited to
-the declarative pause + event — there is no harness mid-run cancellation
-until Phase 3.
+sandbox happen on the session-mode path. The harness observes the
+pause/interrupted event mid-turn: it cancels the in-flight model call,
+checkpoints the conversation and pauses (an in-flight tool POST finishes
+first); resume re-drives only unanswered messages.
 
 ## 8. Control/data plane split
 

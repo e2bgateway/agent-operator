@@ -1150,7 +1150,8 @@ enumeration).
   the harness collapses consecutive identical user messages when it
   replays the conversation.
 - `interrupt` appends `session.interrupted` (key `interrupt:<UID>`) and sets
-  desiredState=Paused (conflict-retried). Gate: Running or Paused
+  desiredState=Paused (conflict-retried); the harness observes either signal
+  mid-turn and cancels the in-flight model call (§11). Gate: Running or Paused
   (interrupting an already-paused session is a no-op success); a legacy
   session is refused with "session is not event-mode". A session with
   `execution.interruptible=false` fails the interrupt task terminally
@@ -1256,12 +1257,14 @@ is the test gateway).
   `harness-tool-{started,result}:<UID>:<turn>:<toolUseId>`, correlationId =
   the triggering user.message's eventId) and feed the result back as the
   next user message; the model's own reply text stays in context ahead of
-  the feedback. Unknown tools and HTTP failures feed an
-  error result back instead of aborting. The loop runs until the model
-  replies without tools or a limit is hit. Within a turn the tool context
-  is in-memory; across turns replay carries user/assistant text only —
-  full `tool_use`/`tool_result` block fidelity is a follow-up (adapter
-  Message extension).
+  the feedback. The result payload carries the full result/error plus a
+  bounded `summary` (256 runes, `...`-truncated). Configured tools are
+  approval-free; approval events are not produced. Unknown tools and HTTP
+  failures feed an error result back instead of aborting. The loop runs
+  until the model replies without tools or a limit is hit. Within a turn
+  the tool context is in-memory; across turns replay carries user/assistant
+  text only — full `tool_use`/`tool_result` block fidelity is a follow-up
+  (adapter Message extension).
 - **Limits and completion**: `maxTurns` and `maxDurationSeconds` (active
   processing time only — paused time never counts) set
   `spec.desiredState=Completed` via Update (implicit resourceVersion lock,
@@ -1269,10 +1272,15 @@ is the test gateway).
   wins) and exit; ctx cancel completes best-effort. A plain assistant reply
   leaves the session Running awaiting the next `user.message` — the harness
   never completes on idle.
-- **Pause/cancel**: `desiredState=Paused` stops consumption between turns
-  (poll until Running/Cancelled; mid-turn pause is not yet handled);
-  `desiredState=Cancelled`/`Completed` or a terminal phase exits. A
-  deleted+recreated session (UID mismatch) exits.
+- **Pause/cancel/interrupt**: `desiredState=Paused` stops consumption
+  between turns. Observed mid-turn (state poll or a `session.interrupted`
+  event, same cadence) it cancels the in-flight model call via context,
+  snapshots a conversation checkpoint (`harness.checkpointed`) and pauses
+  cleanly; a tool POST in flight finishes first (no half-executed tool).
+  Resume backfills the stream and re-drives only unanswered messages — the
+  interrupted turn once, completed turns never. `desiredState=Cancelled`/
+  `Completed` or a terminal phase exits (mid-turn too). A deleted+recreated
+  session (UID mismatch) exits.
 
 The `cmd/harness` binary (`agent-harness` image) runs one Loop per pod:
 config/event-API/session/namespace come from `AGENT_CONFIG_PATH`,

@@ -46,8 +46,10 @@ const (
 	maxRetryDelay         = 5 * time.Second
 	// Must outlast the tool server's own limits (bash caps at 120s).
 	toolCallTimeout = 130 * time.Second
-	replayPageSize  = 1000
-	shutdownTimeout = 5 * time.Second
+	// Bound on the tool.call.result summary field (runes).
+	toolSummaryMaxRunes = 256
+	replayPageSize      = 1000
+	shutdownTimeout     = 5 * time.Second
 )
 
 // Loop drives one session: it consumes user.message events, calls the model
@@ -184,12 +186,19 @@ func (l *Loop) run(ctx context.Context) error {
 				// may already point past the initial user.message (the
 				// controller advances the pointer when enqueuing it).
 				if err := l.processReads(ctx, sess, streamKey, st, 0); err != nil {
+					if errors.Is(err, errTurnPaused) {
+						continue
+					}
 					return err
 				}
 				caughtUp = true
 			} else if wasPaused {
 				// Resume: backfill deliveries skipped while paused.
 				if err := l.processReads(ctx, sess, streamKey, st, st.lastSeq); err != nil {
+					if errors.Is(err, errTurnPaused) {
+						caughtUp = false
+						continue
+					}
 					return err
 				}
 			}
@@ -236,6 +245,12 @@ func (l *Loop) run(ctx context.Context) error {
 				continue
 			}
 			if err := l.turn(ctx, sess, streamKey, st, ev.EventID); err != nil {
+				if errors.Is(err, errTurnPaused) {
+					// Resume re-runs catch-up: the interrupted message is
+					// unanswered and its sequence is already past lastSeq.
+					caughtUp = false
+					continue
+				}
 				if ctx.Err() != nil {
 					l.completeBestEffort(sess)
 					return nil
@@ -247,6 +262,10 @@ func (l *Loop) run(ctx context.Context) error {
 			}
 			// Backfill deliveries skipped while the turn was running.
 			if err := l.processReads(ctx, sess, streamKey, st, st.lastSeq); err != nil {
+				if errors.Is(err, errTurnPaused) {
+					caughtUp = false
+					continue
+				}
 				return err
 			}
 			if l.limitsHit(st) || l.expired(st) {
@@ -359,6 +378,9 @@ func (l *Loop) processReads(ctx context.Context, sess *agentv1alpha1.AgentSessio
 			return nil
 		}
 		if err := l.turn(ctx, sess, streamKey, st, ev.EventID); err != nil {
+			if errors.Is(err, errTurnPaused) {
+				return err
+			}
 			if ctx.Err() != nil {
 				return nil
 			}
@@ -398,24 +420,32 @@ func turnFromKey(key string) (int32, bool) {
 
 // turn runs one user.message to completion: replay the conversation, call
 // the model, append assistant events and execute tool_use requests until
-// the model replies without tools or a limit is hit. Each model call is one
-// turn and touches session activity. triggerID is the user.message EventID
-// every reply/tool result correlates to.
+// the model replies without tools or a limit is hit. A mid-run pause/interrupt
+// cancels the in-flight model call (tools finish first) and checkpoints.
+// triggerID is the user.message EventID every reply/tool result correlates to.
 func (l *Loop) turn(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState, triggerID string) error {
 	msgs, err := l.replay(ctx, streamKey, st)
 	if err != nil {
 		return err
 	}
 	tools := l.modelTools()
+	tctx, w := l.watchTurn(ctx, sess, streamKey, st.lastSeq)
+	defer w.stop()
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if act := w.fired(); act != stateContinue {
+			return l.endInterrupted(ctx, sess, streamKey, st, act)
+		}
 		if l.limitsHit(st) || l.expired(st) {
 			return nil
 		}
-		resp, err := l.completeModel(ctx, sess, streamKey, st, triggerID, msgs, tools)
+		resp, err := l.completeModel(tctx, sess, streamKey, st, triggerID, msgs, tools)
 		if err != nil {
+			if act := w.fired(); act != stateContinue && ctx.Err() == nil {
+				return l.endInterrupted(ctx, sess, streamKey, st, act)
+			}
 			return fmt.Errorf("model complete: %w", err)
 		}
 		st.turns++
@@ -634,7 +664,10 @@ func (l *Loop) callTool(ctx context.Context, sess *agentv1alpha1.AgentSession, s
 	result, callErr := l.postTool(ctx, sess, tu)
 	if callErr != nil {
 		if err := appendEv(fmt.Sprintf("harness-tool-result:%s:%d:%s", uid, st.turns, tu.ID),
-			events.TypeToolCallResult, map[string]any{"tool": tu.Name, "toolUseId": tu.ID, "error": callErr.Error()}); err != nil {
+			events.TypeToolCallResult, map[string]any{
+				"tool": tu.Name, "toolUseId": tu.ID, "error": callErr.Error(),
+				"summary": toolResultSummary(nil, callErr),
+			}); err != nil {
 			return "", err
 		}
 		return fmt.Sprintf("Tool %s failed: %v", tu.Name, callErr), nil
@@ -644,10 +677,26 @@ func (l *Loop) callTool(ctx context.Context, sess *agentv1alpha1.AgentSession, s
 		resultField = json.RawMessage(result)
 	}
 	if err := appendEv(fmt.Sprintf("harness-tool-result:%s:%d:%s", uid, st.turns, tu.ID),
-		events.TypeToolCallResult, map[string]any{"tool": tu.Name, "toolUseId": tu.ID, "result": resultField}); err != nil {
+		events.TypeToolCallResult, map[string]any{
+			"tool": tu.Name, "toolUseId": tu.ID, "result": resultField,
+			"summary": toolResultSummary(result, nil),
+		}); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("Tool %s returned: %s", tu.Name, result), nil
+}
+
+// toolResultSummary renders a bounded summary of a tool result or error for
+// the tool.call.result payload; the full result/error stays alongside it.
+func toolResultSummary(result []byte, callErr error) string {
+	s := string(result)
+	if callErr != nil {
+		s = callErr.Error()
+	}
+	if r := []rune(s); len(r) > toolSummaryMaxRunes {
+		return string(r[:toolSummaryMaxRunes]) + "..."
+	}
+	return s
 }
 
 // postTool POSTs the tool input (flattened, plus sessionId) to the endpoint

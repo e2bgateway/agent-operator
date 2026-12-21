@@ -58,8 +58,12 @@ boundary.
   Cross-turn tool context is text-only (replay carries user/assistant
   messages, correlated replies kept in thread order); full tool_use/
   tool_result block fidelity needs an adapter Message extension (follow-up).
-  Still not produced: tool approval events; mid-turn pause/interrupt
-  handling and context compaction are follow-ups.
+  tool.call.result payloads carry the full result/error plus a bounded
+  `summary` (256 runes). Mid-turn pause/interrupt is handled: the in-flight
+  model call is cancelled via context, a conversation checkpoint is saved
+  and an in-flight tool POST finishes first; resume re-drives only
+  unanswered messages. Still not produced: tool approval events (configured
+  harness tools are approval-free); context compaction is a follow-up.
 - **Checkpoint-driven wake/recovery — delivered**: the session controller
   produces lifecycle checkpoints (event-stream anchors) on transitions into
   Paused/Cancelled/Completed/Expired and sets `status.lastCheckpointID`
@@ -166,7 +170,7 @@ additive.
 | `AgentSession.status.lastCheckpointID` | set by the session controller on Paused/terminal transitions (lifecycle checkpoint, deterministic `ckpt_<UID>_<phase>`, latest-wins); the harness shares the slot with conversation checkpoints (`harness_<UID>_<turn>`), recovery reads only `harness_` IDs |
 | `AgentSession` phase `Pausing` | counted by quota aggregation but the state machine pauses directly (no intermediate publish) |
 | `AgentTask.spec.priority` | recorded, not used for ordering (Phase 5) |
-| `AgentTask.spec.execution.interrupt` | implemented with limits: appends `session.interrupted` + sets desiredState=Paused; there is no harness mid-run cancellation to perform (Phase 3); interrupting a Paused session is a no-op success; legacy sessions are refused; `execution.interruptible=false` sessions fail the interrupt task terminally |
+| `AgentTask.spec.execution.interrupt` | appends `session.interrupted` + sets desiredState=Paused; the harness observes either signal mid-turn, cancels the in-flight model call and checkpoints (in-flight tool POSTs finish first); interrupting a Paused session is a no-op success; legacy sessions are refused; `execution.interruptible=false` sessions fail the interrupt task terminally |
 | `AgentTool.spec.version` | recorded/snapshotted only |
 | `AgentTool.spec.capability` (scopes/network/credentials) | recorded, not enforced (Phase 4) |
 | `AgentTool.spec.execution` | defaults validate; toolserver does not consume it (Phase 4) |
