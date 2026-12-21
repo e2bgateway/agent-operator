@@ -86,9 +86,9 @@ Full matrix and commands: `.agents/skills/test-gates/SKILL.md`. Summary:
 | Go lint | `make lint` | checks |
 | API lint | `make check-api` | checks |
 | Unit tests | `make test-unit` | unit |
-| envtest (8 suites) | `make envtest` | checks |
+| envtest (9 suites) | `make envtest` | checks |
 | Helm/bundle drift | `make helm-sync` + `git diff --exit-code config/ helm/ bundle.yaml` | checks |
-| e2e (kind, 14 tests) | `make e2e` — `hack/e2e.sh` is the single source of truth | e2e |
+| e2e (kind, 16 tests) | `make e2e` — `hack/e2e.sh` is the single source of truth | e2e |
 | Workflow lint | `bin/actionlint` | actionlint |
 | Spelling | `npx cspell --config .github/workflows/cspell.json <files>` | spell-check |
 | Vulnerabilities | CI-only (5 Go modules) | govulncheck |
@@ -147,8 +147,8 @@ The suite is prom-op-adapted (11 workflows; see `docs/architecture.md`
 
 - `publish.yaml`: tag `v*` → `<version>` + `:latest` (stable channel);
   `main` / `release-*` → `sha-<short>` only (dev channel);
-  `workflow_dispatch` → input tag. Four images: agent-operator,
-  mock-runtime, agent-toolserver, agent-event-api.
+  `workflow_dispatch` → input tag. Five images: agent-operator,
+  mock-runtime, agent-toolserver, agent-event-api, agent-harness.
 - `release.yaml`: on release creation, uploads fresh `bundle.yaml` +
   packaged helm chart tgz.
 - First ghcr push may create private packages — an org admin flips them

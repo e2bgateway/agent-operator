@@ -52,11 +52,12 @@ build: generate manifests ## Build all packages.
 	go build ./...
 
 .PHONY: image-build
-image-build: ## Build all container images (operator, mock-runtime, toolserver, event-api).
+image-build: ## Build all container images (operator, mock-runtime, toolserver, event-api, harness).
 	$(CONTAINER_CLI) build --build-arg GOPROXY=$(GOPROXY) -t agent-operator:dev .
 	$(CONTAINER_CLI) build --build-arg GOPROXY=$(GOPROXY) -f examples/legacy-http-agent/runtime/Dockerfile -t mock-runtime:dev .
 	$(CONTAINER_CLI) build --build-arg GOPROXY=$(GOPROXY) -f Dockerfile.toolserver -t agent-toolserver:dev .
 	$(CONTAINER_CLI) build --build-arg GOPROXY=$(GOPROXY) -f Dockerfile.eventapi -t agent-event-api:dev .
+	$(CONTAINER_CLI) build --build-arg GOPROXY=$(GOPROXY) -f Dockerfile.harness -t agent-harness:dev .
 
 .PHONY: docker-build
 docker-build: image-build ## Alias for image-build (kept for existing workflows).
@@ -175,7 +176,7 @@ test-unit: generate manifests ## Run unit tests with coverage.
 .PHONY: test-envtest
 test-envtest: generate manifests $(SETUP_ENVTEST) ## Run envtest integration tests.
 	$(SETUP_ENVTEST) use $(ENVTEST_K8S_VERSION) || $(SETUP_ENVTEST) use -i $(ENVTEST_K8S_VERSION)
-	KUBEBUILDER_ASSETS=$$($(SETUP_ENVTEST) use -i $(ENVTEST_K8S_VERSION) -p path) go test ./pkg/agent/... ./pkg/tool/... ./pkg/task/... ./pkg/governance/... ./pkg/apiscompat/... ./pkg/environment/... ./pkg/eventapi/... ./pkg/agentruntime/... -count=1
+	KUBEBUILDER_ASSETS=$$($(SETUP_ENVTEST) use -i $(ENVTEST_K8S_VERSION) -p path) go test ./pkg/agent/... ./pkg/tool/... ./pkg/task/... ./pkg/governance/... ./pkg/apiscompat/... ./pkg/environment/... ./pkg/eventapi/... ./pkg/agentruntime/... ./pkg/harnessctrl/... -count=1
 
 .PHONY: envtest
 envtest: test-envtest ## Alias for test-envtest (kept for existing workflows).

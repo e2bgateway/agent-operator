@@ -1,0 +1,1036 @@
+// Copyright e2bgateway
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package harness
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
+	"github.com/e2bgateway/agent-operator/pkg/events"
+	"github.com/e2bgateway/agent-operator/pkg/modeladapter"
+)
+
+const (
+	producer              = "agent-harness"
+	defaultPollInterval   = time.Second
+	defaultRetryBaseDelay = 250 * time.Millisecond
+	maxRetryDelay         = 5 * time.Second
+	// Must outlast the tool server's own limits (bash caps at 120s).
+	toolCallTimeout = 130 * time.Second
+	// Bound on the tool.call.result summary field (runes).
+	toolSummaryMaxRunes = 256
+	replayPageSize      = 1000
+	// Budget for the best-effort session.failed append on recovery exhaustion.
+	defaultFailedAppendTimeout = 30 * time.Second
+)
+
+// Loop drives one session: it consumes user.message events, calls the model
+// adapter, executes tool_use requests and appends assistant/tool events.
+// It completes the session only on maxTurns/maxToolCalls/maxDuration; a
+// plain assistant reply leaves the session Running awaiting the next
+// message, and shutdown (Pod deletion/roll/restart) leaves it Running so
+// recovery can resume.
+type Loop struct {
+	Store       events.EventStore
+	Kube        client.Client
+	Adapter     *modeladapter.Client
+	Cfg         Config
+	Namespace   string
+	SessionName string
+
+	// Test overrides for the state-check cadence and append retry backoff.
+	pollInterval        time.Duration
+	retryBaseDelay      time.Duration
+	failedAppendTimeout time.Duration
+	toolClient          *http.Client
+
+	// active is the current run's state, set by run so appendWithRetry can
+	// enforce the active-time budget during a sustained store outage.
+	active *runState
+}
+
+// errStopped signals that the session was cancelled/replaced/terminal while
+// an append was retrying; Run exits cleanly on it.
+var errStopped = errors.New("session stopped during append retry")
+
+// errBudgetExhausted signals maxDuration reached while an append was retrying;
+// the turn/run converts it to graceful limit completion, not a fatal error.
+var errBudgetExhausted = errors.New("active-time budget exhausted during append retry")
+
+// runState carries the per-run turn/tool counters, stream cursor and
+// active-time accounting (maxDuration counts active processing only, never
+// paused time). toolCalls is per wake: a restart starts it at zero.
+type runState struct {
+	turns       int32
+	toolCalls   int32
+	lastSeq     int64
+	active      time.Duration
+	activeSince time.Time
+	paused      bool
+	// conv/convBase carry a recovered conversation prefix and the sequence it
+	// covers; replay reads events after convBase and prepends conv. Both are
+	// zero/nil on a fresh start, leaving replay byte-identical.
+	conv     []modeladapter.Message
+	convBase int64
+}
+
+func (st *runState) pause() {
+	if !st.paused {
+		st.active += time.Since(st.activeSince)
+		st.paused = true
+	}
+}
+
+func (st *runState) resume() {
+	if st.paused {
+		st.activeSince = time.Now()
+		st.paused = false
+	}
+}
+
+func (st *runState) activeTime() time.Duration {
+	if st.paused {
+		return st.active
+	}
+	return st.active + time.Since(st.activeSince)
+}
+
+type stateAction int
+
+const (
+	stateContinue stateAction = iota
+	statePause
+	stateExit
+)
+
+// Run resolves the session, appends harness.started once, catches up the
+// stream backlog and then consumes live events until a limit, cancel or
+// terminal state ends the run.
+func (l *Loop) Run(ctx context.Context) error {
+	err := l.run(ctx)
+	if errors.Is(err, errStopped) {
+		return nil
+	}
+	return err
+}
+
+func (l *Loop) run(ctx context.Context) error {
+	sess, err := l.waitSession(ctx)
+	if err != nil || sess == nil {
+		return err
+	}
+	streamKey := l.streamKey(sess)
+	st := &runState{lastSeq: sess.Status.EventSequence, activeSince: time.Now()}
+	l.active = st
+
+	if l.Cfg.Harness.Recovery.enabled() {
+		if err := l.recover(ctx, sess, streamKey, st); err != nil {
+			if errors.Is(err, errBudgetExhausted) {
+				return l.completeSession(ctx, sess)
+			}
+			return err
+		}
+	}
+
+	if err := l.appendWithRetry(ctx, sess, streamKey, "harness-started:"+string(sess.UID), events.Event{
+		Type:       events.TypeHarnessStarted,
+		Producer:   producer,
+		Visibility: events.VisibilityInternal,
+		Payload:    l.payload(map[string]string{"session": l.SessionName, "model": l.Cfg.Model.Name}),
+	}, false); err != nil {
+		if errors.Is(err, errBudgetExhausted) {
+			return l.completeSession(ctx, sess)
+		}
+		return err
+	}
+
+	ch, err := l.Store.Subscribe(ctx, streamKey, st.lastSeq)
+	if err != nil {
+		return err
+	}
+	tick := time.NewTicker(l.interval())
+	defer tick.Stop()
+
+	caughtUp := false
+	wasPaused := false
+	for {
+		act, err := l.checkState(ctx, sess)
+		if err != nil {
+			return err
+		}
+		if act == stateExit {
+			return nil
+		}
+		if act == statePause {
+			st.pause()
+		} else {
+			st.resume()
+		}
+		if l.expired(st) {
+			return l.completeSession(ctx, sess)
+		}
+		if act != statePause {
+			if !caughtUp {
+				// Catch up from the START of the stream: status.eventSequence
+				// may already point past the initial user.message (the
+				// controller advances the pointer when enqueuing it).
+				if err := l.processReads(ctx, sess, streamKey, st, 0); err != nil {
+					if errors.Is(err, errTurnPaused) {
+						continue
+					}
+					return err
+				}
+				caughtUp = true
+			} else if wasPaused {
+				// Resume: backfill deliveries skipped while paused.
+				if err := l.processReads(ctx, sess, streamKey, st, st.lastSeq); err != nil {
+					if errors.Is(err, errTurnPaused) {
+						caughtUp = false
+						continue
+					}
+					return err
+				}
+			}
+			if l.limitsHit(st) || l.expired(st) {
+				return l.completeSession(ctx, sess)
+			}
+		}
+		wasPaused = act == statePause
+
+		// A nil channel blocks forever: while paused nothing is consumed.
+		var evCh <-chan events.Event
+		if act != statePause {
+			evCh = ch
+		}
+		select {
+		case <-ctx.Done():
+			// Shutdown (Pod deletion/roll/restart) leaves the session Running:
+			// completion is driven only by limits or the owner's desiredState,
+			// so a restarted harness recovers the conversation instead of
+			// finding a Completed session.
+			return nil
+		case <-tick.C:
+			// Recheck session state and limits on the next iteration.
+		case ev, ok := <-evCh:
+			if !ok {
+				if ctx.Err() != nil {
+					return nil
+				}
+				// Stream closed unexpectedly: resubscribe from the last
+				// processed sequence after a short backoff.
+				select {
+				case <-ctx.Done():
+					return nil
+				case <-time.After(l.retryDelay()):
+				}
+				ch, err = l.Store.Subscribe(ctx, streamKey, st.lastSeq)
+				if err != nil {
+					return err
+				}
+				continue
+			}
+			if ev.Sequence <= st.lastSeq {
+				continue // replay overlap or already backfilled
+			}
+			st.lastSeq = ev.Sequence
+			if ev.Type != events.TypeUserMessage {
+				continue
+			}
+			if err := l.turn(ctx, sess, streamKey, st, ev.EventID, ev.Sequence); err != nil {
+				if errors.Is(err, errTurnPaused) {
+					// Resume re-runs catch-up: the interrupted message is
+					// unanswered and its sequence is already past lastSeq.
+					caughtUp = false
+					continue
+				}
+				if ctx.Err() != nil {
+					return nil
+				}
+				return err
+			}
+			if l.limitsHit(st) || l.expired(st) {
+				return l.completeSession(ctx, sess)
+			}
+			// Backfill deliveries skipped while the turn was running.
+			if err := l.processReads(ctx, sess, streamKey, st, st.lastSeq); err != nil {
+				if errors.Is(err, errTurnPaused) {
+					caughtUp = false
+					continue
+				}
+				return err
+			}
+			if l.limitsHit(st) || l.expired(st) {
+				return l.completeSession(ctx, sess)
+			}
+		}
+	}
+}
+
+// waitSession resolves the session, waiting for the controller to assign
+// status.sessionID; a deleted session ends the run.
+func (l *Loop) waitSession(ctx context.Context) (*agentv1alpha1.AgentSession, error) {
+	tick := time.NewTicker(l.interval())
+	defer tick.Stop()
+	for {
+		var sess agentv1alpha1.AgentSession
+		err := l.Kube.Get(ctx, l.nn(), &sess)
+		switch {
+		case apierrors.IsNotFound(err):
+			return nil, nil
+		case err != nil:
+			return nil, err
+		case sess.Status.SessionID != "":
+			return &sess, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-tick.C:
+		}
+	}
+}
+
+// checkState re-reads the session and maps desiredState/phase to a loop
+// action. Transient API errors keep the loop consuming; the next tick retries.
+func (l *Loop) checkState(ctx context.Context, sess *agentv1alpha1.AgentSession) (stateAction, error) {
+	var cur agentv1alpha1.AgentSession
+	if err := l.Kube.Get(ctx, l.nn(), &cur); err != nil {
+		if apierrors.IsNotFound(err) {
+			return stateExit, nil
+		}
+		if ctx.Err() != nil {
+			return stateExit, nil
+		}
+		log.FromContext(ctx).Error(err, "session state check failed", "session", l.SessionName)
+		return stateContinue, nil
+	}
+	// A deleted+recreated replacement (same name, new UID) ends this run.
+	if cur.UID != sess.UID {
+		return stateExit, nil
+	}
+	switch cur.Spec.DesiredState {
+	case agentv1alpha1.DesiredStateCancelled, agentv1alpha1.DesiredStateCompleted:
+		return stateExit, nil
+	case agentv1alpha1.DesiredStatePaused:
+		return statePause, nil
+	}
+	switch cur.Status.Phase {
+	case agentv1alpha1.SessionPhaseCancelled, agentv1alpha1.SessionPhaseCompleted, agentv1alpha1.SessionPhaseExpired:
+		return stateExit, nil
+	}
+	return stateContinue, nil
+}
+
+// processReads triggers turns for UNANSWERED user.message events: a correlated
+// assistant.message/tool.call.result marks it answered (no re-drive/re-POST after
+// restart; a pre-result crash may re-POST, §11). Turn counter seeds from harness keys.
+func (l *Loop) processReads(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState, after int64) error {
+	var pending []events.Event
+	answered := make(map[string]bool)
+	for {
+		if l.limitsHit(st) || l.expired(st) || ctx.Err() != nil {
+			return nil
+		}
+		evs, err := l.Store.Read(ctx, streamKey, after, replayPageSize)
+		if err != nil {
+			return fmt.Errorf("read session events: %w", err)
+		}
+		if len(evs) == 0 {
+			break
+		}
+		for _, ev := range evs {
+			after = ev.Sequence
+			st.lastSeq = max(st.lastSeq, ev.Sequence)
+			if ev.Producer == producer {
+				if n, ok := turnFromKey(ev.IdempotencyKey); ok {
+					st.turns = max(st.turns, n)
+				}
+				if (ev.Type == events.TypeAssistantMessage || ev.Type == events.TypeToolCallResult) && ev.CorrelationID != "" {
+					answered[ev.CorrelationID] = true
+				}
+			}
+			if ev.Type == events.TypeUserMessage {
+				pending = append(pending, ev)
+			}
+		}
+		if len(evs) < replayPageSize {
+			break
+		}
+	}
+	for _, ev := range pending {
+		if answered[ev.EventID] {
+			continue // a harness reply already correlates to this message
+		}
+		if l.limitsHit(st) || l.expired(st) || ctx.Err() != nil {
+			return nil
+		}
+		if err := l.turn(ctx, sess, streamKey, st, ev.EventID, ev.Sequence); err != nil {
+			if errors.Is(err, errTurnPaused) {
+				return err
+			}
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+// turnFromKey extracts the turn number from a turn-bearing harness idempotency
+// key (harness-{assistant,thinking,thinking-started,checkpointed,delta}:<uid>:<turn>[:<n>],
+// harness-tool-{started,result}:<uid>:<turn>:<toolUseId>).
+func turnFromKey(key string) (int32, bool) {
+	// Only turn-bearing keys seed the counter; harness-recovered carries an
+	// attempt number (not a turn) and harness-started has no turn segment.
+	switch {
+	case strings.HasPrefix(key, "harness-assistant:"),
+		strings.HasPrefix(key, "harness-thinking:"),
+		strings.HasPrefix(key, "harness-thinking-started:"),
+		strings.HasPrefix(key, "harness-delta:"),
+		strings.HasPrefix(key, "harness-tool-started:"),
+		strings.HasPrefix(key, "harness-tool-result:"),
+		strings.HasPrefix(key, "harness-checkpointed:"):
+	default:
+		return 0, false
+	}
+	parts := strings.Split(key, ":")
+	if len(parts) < 3 {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(parts[2], 10, 32)
+	if err != nil {
+		return 0, false
+	}
+	return int32(n), true
+}
+
+// turn runs one user.message to completion (replay, model, assistant events,
+// tool loop); a mid-run pause/interrupt cancels the model call and checkpoints.
+// triggerID is the user.message EventID every reply/tool result correlates to.
+func (l *Loop) turn(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState, triggerID string, triggerSeq int64) (err error) {
+	// Budget exhaustion mid-append ends the turn gracefully: the caller sees
+	// expired and completes the session, rather than crash-looping.
+	defer func() {
+		if errors.Is(err, errBudgetExhausted) {
+			err = nil
+		}
+	}()
+	msgs, err := l.replay(ctx, streamKey, st, triggerSeq)
+	if err != nil {
+		return err
+	}
+	tools := l.modelTools()
+	tctx, w := l.watchTurn(ctx, sess, streamKey, st.lastSeq)
+	defer w.stop()
+	// Bound pending model calls by the remaining active-time budget: a
+	// hanging endpoint must not keep the session Running past maxDuration.
+	if d := l.Cfg.Harness.MaxDurationSeconds; d > 0 {
+		remaining := time.Duration(d)*time.Second - st.activeTime()
+		if remaining <= 0 {
+			return nil
+		}
+		var cancel context.CancelFunc
+		tctx, cancel = context.WithTimeout(tctx, remaining)
+		defer cancel()
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if act := w.fired(); act != stateContinue {
+			return l.endInterrupted(ctx, sess, streamKey, st, act)
+		}
+		if l.limitsHit(st) || l.expired(st) {
+			return nil
+		}
+		resp, err := l.completeModel(tctx, sess, streamKey, st, triggerID, msgs, tools)
+		if err != nil {
+			if act := w.fired(); act != stateContinue && ctx.Err() == nil {
+				return l.endInterrupted(ctx, sess, streamKey, st, act)
+			}
+			if l.expired(st) {
+				return nil // budget exhausted mid-call: the caller completes gracefully
+			}
+			return fmt.Errorf("model complete: %w", err)
+		}
+		st.turns++
+		l.touchActivity(ctx, sess)
+		if err := l.appendTurnEvents(ctx, sess, streamKey, st, triggerID, resp); err != nil {
+			return err
+		}
+		if n := l.Cfg.Harness.CheckpointEveryTurns; n > 0 && st.turns%n == 0 {
+			if err := l.saveCheckpoint(ctx, sess, streamKey, st); err != nil {
+				return err
+			}
+		}
+		if len(resp.ToolUses) == 0 {
+			return nil
+		}
+		// Keep the model's own reply in context ahead of the tool feedback
+		// (text fidelity; full tool_use/tool_result blocks are a follow-up).
+		if resp.Text != "" {
+			msgs = append(msgs, modeladapter.Message{Role: "assistant", Content: resp.Text})
+		}
+		for _, tu := range resp.ToolUses {
+			if l.limitsHit(st) {
+				// Tool cap reached: remaining tool_uses are dropped (the
+				// assistant text is already recorded); the outer loop
+				// completes the session gracefully, as with maxTurns.
+				break
+			}
+			content, err := l.callTool(ctx, sess, streamKey, st, triggerID, tu)
+			if err != nil {
+				return err
+			}
+			st.toolCalls++
+			msgs = append(msgs, modeladapter.Message{Role: "user", Content: content})
+		}
+	}
+}
+
+// completeModel runs one model call: streaming SSE with progressive internal
+// delta events when enabled, else the plain request. The session
+// streamProtocol overrides the config default; the effective protocol is sse.
+func (l *Loop) completeModel(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState, triggerID string, msgs []modeladapter.Message, tools []modeladapter.Tool) (modeladapter.Response, error) {
+	req := modeladapter.Request{
+		System:   l.Cfg.SystemPrompt,
+		Messages: msgs,
+		Tools:    tools,
+		Params:   l.Cfg.Model.Parameters,
+	}
+	if !l.Cfg.Harness.Streaming.enabled() {
+		return l.Adapter.Complete(ctx, req)
+	}
+	proto := l.Cfg.Harness.Streaming.protocol()
+	if e := sess.Spec.Execution; e != nil && e.StreamProtocol != "" {
+		proto = e.StreamProtocol
+	}
+	if proto != "sse" {
+		return modeladapter.Response{}, fmt.Errorf("unsupported streaming protocol %q", proto)
+	}
+	return l.Adapter.CompleteStream(ctx, req, l.deltaAppender(ctx, sess, streamKey, st.turns+1, triggerID))
+}
+
+// deltaAppender returns the streaming callback: each chunk appends an
+// internal assistant.delta event under a per-turn key; the first thinking
+// chunk also emits assistant.thinking.started.
+func (l *Loop) deltaAppender(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, turn int32, triggerID string) func(modeladapter.Delta) error {
+	uid := string(sess.UID)
+	var n int
+	var thinkingStarted bool
+	return func(d modeladapter.Delta) error {
+		if d.Kind == "thinking" && !thinkingStarted {
+			thinkingStarted = true
+			if err := l.appendWithRetry(ctx, sess, streamKey, fmt.Sprintf("harness-thinking-started:%s:%d", uid, turn), events.Event{
+				Type:          events.TypeAssistantThinkingStarted,
+				Producer:      producer,
+				CorrelationID: triggerID,
+				Visibility:    events.VisibilityInternal,
+				Payload:       l.payload(map[string]string{"model": l.Cfg.Model.Name}),
+			}, false); err != nil {
+				return err
+			}
+		}
+		key := fmt.Sprintf("harness-delta:%s:%d:%d", uid, turn, n)
+		n++
+		return l.appendWithRetry(ctx, sess, streamKey, key, events.Event{
+			Type:          events.TypeAssistantDelta,
+			Producer:      producer,
+			CorrelationID: triggerID,
+			Visibility:    events.VisibilityInternal,
+			Payload:       l.payload(map[string]string{"kind": d.Kind, "delta": d.Text, "model": l.Cfg.Model.Name}),
+		}, false)
+	}
+}
+
+// appendTurnEvents appends the thinking (internal) and assistant message
+// (user visibility, correlated to the triggering user.message) events for
+// one turn under per-turn idempotency keys.
+func (l *Loop) appendTurnEvents(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState, triggerID string, resp modeladapter.Response) error {
+	uid := string(sess.UID)
+	if resp.Thinking != "" {
+		if err := l.appendWithRetry(ctx, sess, streamKey, fmt.Sprintf("harness-thinking:%s:%d", uid, st.turns), events.Event{
+			Type:       events.TypeAssistantThinkingCompleted,
+			Producer:   producer,
+			Visibility: events.VisibilityInternal,
+			Payload:    l.payload(map[string]string{"thinking": resp.Thinking, "model": l.Cfg.Model.Name}),
+		}, true); err != nil {
+			return err
+		}
+	}
+	if resp.Text != "" {
+		if err := l.appendWithRetry(ctx, sess, streamKey, fmt.Sprintf("harness-assistant:%s:%d", uid, st.turns), events.Event{
+			Type:          events.TypeAssistantMessage,
+			Producer:      producer,
+			CorrelationID: triggerID,
+			Visibility:    events.VisibilityUser,
+			Payload:       l.payload(map[string]string{"message": resp.Text, "model": l.Cfg.Model.Name}),
+		}, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// replay rebuilds the conversation from user/assistant messages (all
+// visibilities — the harness is a trusted internal consumer). Correlated
+// replies stay attached to their triggering user message even when appended
+// after a newer mid-turn message; consecutive identical user messages
+// collapse (task:<UID> + initial:<UID> can enqueue the same prompt twice).
+// upTo > 0 bounds the replay at the triggering message's sequence.
+func (l *Loop) replay(ctx context.Context, streamKey string, st *runState, upTo int64) ([]modeladapter.Message, error) {
+	msgs, _, err := l.replaySeq(ctx, streamKey, st, upTo)
+	return msgs, err
+}
+
+// replaySeq rebuilds the conversation (recovered prefix prepended, later events
+// replayed; prefix-correlated replies land at the tail) and returns the highest
+// sequence covered. upTo > 0 bounds context to the trigger message; 0 is unbounded.
+func (l *Loop) replaySeq(ctx context.Context, streamKey string, st *runState, upTo int64) ([]modeladapter.Message, int64, error) {
+	var entries [][]modeladapter.Message
+	threads := make(map[string]int)
+	excluded := make(map[string]bool)
+	var lastUser string
+	// Seed the duplicate collapse from the recovered prefix so an identical
+	// user message right after the checkpoint boundary still collapses.
+	if n := len(st.conv); n > 0 && st.conv[n-1].Role == "user" {
+		lastUser = st.conv[n-1].Content
+	}
+	after := st.convBase
+	maxSeq := st.convBase
+	for {
+		evs, err := l.Store.Read(ctx, streamKey, after, replayPageSize)
+		if err != nil {
+			return nil, 0, fmt.Errorf("replay session events: %w", err)
+		}
+		if len(evs) == 0 {
+			break
+		}
+		for _, ev := range evs {
+			after = ev.Sequence
+			maxSeq = max(maxSeq, ev.Sequence)
+			// Later user messages belong to subsequent turns, not this one's
+			// context; drop their correlated replies too.
+			if upTo > 0 && ev.Sequence > upTo && ev.Type == events.TypeUserMessage {
+				excluded[ev.EventID] = true
+				continue
+			}
+			if ev.Type == events.TypeAssistantMessage && excluded[ev.CorrelationID] {
+				continue
+			}
+			text := messageText(ev.Payload)
+			if text == "" {
+				continue
+			}
+			switch ev.Type {
+			case events.TypeUserMessage:
+				if text == lastUser {
+					continue
+				}
+				lastUser = text
+				threads[ev.EventID] = len(entries)
+				entries = append(entries, []modeladapter.Message{{Role: "user", Content: text}})
+			case events.TypeAssistantMessage:
+				lastUser = ""
+				msg := modeladapter.Message{Role: "assistant", Content: text}
+				if idx, ok := threads[ev.CorrelationID]; ok && ev.CorrelationID != "" {
+					entries[idx] = append(entries[idx], msg)
+				} else {
+					entries = append(entries, []modeladapter.Message{msg})
+				}
+			}
+		}
+		if len(evs) < replayPageSize {
+			break
+		}
+	}
+	msgs := append([]modeladapter.Message(nil), st.conv...)
+	for _, e := range entries {
+		msgs = append(msgs, e...)
+	}
+	return msgs, maxSeq, nil
+}
+
+// messageText extracts text from a {"message":...} or {"prompt":...} payload.
+func messageText(raw json.RawMessage) string {
+	var p struct {
+		Message string `json:"message"`
+		Prompt  string `json:"prompt"`
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return ""
+	}
+	if p.Message != "" {
+		return p.Message
+	}
+	return p.Prompt
+}
+
+// callTool executes one tool_use against its configured endpoint, appends
+// tool.call.started/result (internal, correlated to the triggering
+// user.message) and returns the content fed back to the model as the next
+// user message. Tool HTTP failures feed an error string back; append
+// failures abort the turn.
+func (l *Loop) callTool(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState, triggerID string, tu modeladapter.ToolUse) (string, error) {
+	uid := string(sess.UID)
+	appendEv := func(key, typ string, p map[string]any, completedWork bool) error {
+		data, err := json.Marshal(p)
+		if err != nil {
+			return fmt.Errorf("marshal tool event payload: %w", err)
+		}
+		return l.appendWithRetry(ctx, sess, streamKey, key, events.Event{
+			Type: typ, Producer: producer, CorrelationID: triggerID,
+			Visibility: events.VisibilityInternal, Payload: data,
+		}, completedWork)
+	}
+	if err := appendEv(fmt.Sprintf("harness-tool-started:%s:%d:%s", uid, st.turns, tu.ID),
+		events.TypeToolCallStarted, map[string]any{"tool": tu.Name, "toolUseId": tu.ID, "input": tu.Input}, false); err != nil {
+		return "", err
+	}
+
+	result, callErr := l.postTool(ctx, sess, tu)
+	if callErr != nil {
+		if err := appendEv(fmt.Sprintf("harness-tool-result:%s:%d:%s", uid, st.turns, tu.ID),
+			events.TypeToolCallResult, map[string]any{
+				"tool": tu.Name, "toolUseId": tu.ID, "error": callErr.Error(),
+				"summary": toolResultSummary(nil, callErr),
+			}, true); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Tool %s failed: %v", tu.Name, callErr), nil
+	}
+	resultField := any(string(result))
+	if json.Valid(result) {
+		resultField = json.RawMessage(result)
+	}
+	if err := appendEv(fmt.Sprintf("harness-tool-result:%s:%d:%s", uid, st.turns, tu.ID),
+		events.TypeToolCallResult, map[string]any{
+			"tool": tu.Name, "toolUseId": tu.ID, "result": resultField,
+			"summary": toolResultSummary(result, nil),
+		}, true); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Tool %s returned: %s", tu.Name, result), nil
+}
+
+// toolResultSummary renders a bounded summary of a tool result or error for
+// the tool.call.result payload; the full result/error stays alongside it.
+func toolResultSummary(result []byte, callErr error) string {
+	s := string(result)
+	if callErr != nil {
+		s = callErr.Error()
+	}
+	if r := []rune(s); len(r) > toolSummaryMaxRunes {
+		return string(r[:toolSummaryMaxRunes]) + "..."
+	}
+	return s
+}
+
+// postTool dispatches one tool_use: REST tools get the flattened input plus
+// sessionId (the runtime convention); mcp tools go out as JSON-RPC tools/call.
+func (l *Loop) postTool(ctx context.Context, sess *agentv1alpha1.AgentSession, tu modeladapter.ToolUse) ([]byte, error) {
+	var entry *ToolEntry
+	for i := range l.Cfg.Tools {
+		if l.Cfg.Tools[i].Name == tu.Name {
+			entry = &l.Cfg.Tools[i]
+			break
+		}
+	}
+	if entry == nil || entry.Endpoint == "" {
+		return nil, fmt.Errorf("tool %s not in harness config", tu.Name)
+	}
+	// RawMessage values keep schema numbers exact (a map[string]any round-trip
+	// would lose integers above 2^53 to float64).
+	body := map[string]json.RawMessage{}
+	if len(tu.Input) > 0 {
+		var args map[string]json.RawMessage
+		if err := json.Unmarshal(tu.Input, &args); err == nil {
+			maps.Copy(body, args)
+		}
+	}
+	// Assigned after the copy: model arguments must not reroute the call to
+	// another session's directory.
+	sid, err := json.Marshal(sess.Status.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	body["sessionId"] = sid
+	if entry.Type == "mcp" {
+		return l.postMCPTool(ctx, entry, tu.Name, body)
+	}
+	data, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	method := entry.Method
+	if method == "" {
+		method = http.MethodPost
+	}
+	req, err := http.NewRequestWithContext(ctx, method, entry.Endpoint, bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := l.toolHTTP().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	out, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("tool status %d: %s", resp.StatusCode, strings.TrimSpace(string(out)))
+	}
+	return out, nil
+}
+
+// postMCPTool dispatches one JSON-RPC tools/call request. Protocol errors
+// (returned with HTTP 200) and isError results are tool failures, not results.
+func (l *Loop) postMCPTool(ctx context.Context, entry *ToolEntry, name string, args map[string]json.RawMessage) ([]byte, error) {
+	data, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{"name": name, "arguments": args},
+	})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, entry.Endpoint, bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := l.toolHTTP().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	out, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("tool status %d: %s", resp.StatusCode, strings.TrimSpace(string(out)))
+	}
+	var rpc struct {
+		Result *struct {
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+			IsError bool `json:"isError"`
+		} `json:"result"`
+		Error *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(out, &rpc); err != nil {
+		return nil, fmt.Errorf("tool %s: decode MCP response: %w", name, err)
+	}
+	if rpc.Error != nil {
+		return nil, fmt.Errorf("tool %s: MCP error %d: %s", name, rpc.Error.Code, rpc.Error.Message)
+	}
+	if rpc.Result == nil {
+		return nil, fmt.Errorf("tool %s: MCP response carries no result", name)
+	}
+	var texts []string
+	for _, c := range rpc.Result.Content {
+		if c.Type == "text" {
+			texts = append(texts, c.Text)
+		}
+	}
+	text := strings.Join(texts, "\n")
+	if rpc.Result.IsError {
+		return nil, fmt.Errorf("tool %s: %s", name, text)
+	}
+	return []byte(text), nil
+}
+
+func (l *Loop) toolHTTP() *http.Client {
+	if l.toolClient == nil {
+		l.toolClient = &http.Client{Timeout: toolCallTimeout}
+	}
+	return l.toolClient
+}
+
+func (l *Loop) modelTools() []modeladapter.Tool {
+	var tools []modeladapter.Tool
+	for _, t := range l.Cfg.Tools {
+		schema := t.InputSchema
+		if len(schema) == 0 {
+			schema = json.RawMessage(`{"type":"object"}`)
+		}
+		tools = append(tools, modeladapter.Tool{Name: t.Name, InputSchema: schema})
+	}
+	return tools
+}
+
+// touchActivity refreshes session activity each turn (wake-on-task
+// semantics), conflict-retried and UID-guarded; best-effort like the task
+// controller's touchSession.
+func (l *Loop) touchActivity(ctx context.Context, sess *agentv1alpha1.AgentSession) {
+	_ = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var cur agentv1alpha1.AgentSession
+		if err := l.Kube.Get(ctx, l.nn(), &cur); err != nil {
+			return err
+		}
+		if cur.UID != sess.UID {
+			return nil
+		}
+		now := metav1.Now()
+		cur.Status.LastActiveTime = &now
+		cur.Status.ActivityRevision++
+		return l.Kube.Status().Update(ctx, &cur)
+	})
+}
+
+// completeSession sets spec.desiredState=Completed via Update (implicit
+// resourceVersion lock, conflict-retried, UID-guarded); the owner's terminal
+// intent (Cancelled/Completed) wins. The session controller publishes the phase.
+func (l *Loop) completeSession(ctx context.Context, sess *agentv1alpha1.AgentSession) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var cur agentv1alpha1.AgentSession
+		if err := l.Kube.Get(ctx, l.nn(), &cur); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if cur.UID != sess.UID {
+			return nil
+		}
+		switch cur.Spec.DesiredState {
+		case agentv1alpha1.DesiredStateCompleted, agentv1alpha1.DesiredStateCancelled:
+			return nil // owner's terminal intent wins; skip the completion
+		}
+		cur.Spec.DesiredState = agentv1alpha1.DesiredStateCompleted
+		return l.Kube.Update(ctx, &cur)
+	})
+}
+
+// completedWorkGrace bounds retries for already-completed work (tool results,
+// assistant/thinking output) past the active-time budget, so a store outage
+// cannot silently drop work that already ran. New work stays under the budget.
+const completedWorkGrace = 30 * time.Second
+
+// appendWithRetry appends under an idempotency key, retrying with
+// exponential backoff until the store accepts, ctx ends, the session is
+// cancelled/replaced/terminal (errStopped) or the active-time budget expires
+// (errBudgetExhausted); the key dedupes any append that actually landed.
+// completedWork appends (a result/output that already exists) get a bounded
+// grace period past the budget instead of being dropped at expiry.
+func (l *Loop) appendWithRetry(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey, key string, ev events.Event, completedWork bool) error {
+	delay := l.retryDelay()
+	var graceDeadline time.Time
+	for {
+		_, err := l.Store.AppendIfAbsent(ctx, streamKey, key, ev)
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// The owner may cancel while the store is down: stop retrying.
+		if act, serr := l.checkState(ctx, sess); serr == nil && act == stateExit {
+			return errStopped
+		}
+		// A sustained outage must not keep the session Running past maxDuration.
+		// Completed work retries for a bounded grace so it is not lost.
+		if l.active != nil && l.expired(l.active) {
+			if !completedWork {
+				return errBudgetExhausted
+			}
+			if graceDeadline.IsZero() {
+				graceDeadline = time.Now().Add(completedWorkGrace)
+			}
+			if time.Now().After(graceDeadline) {
+				return errBudgetExhausted
+			}
+		}
+		log.FromContext(ctx).Error(err, "event append failed; retrying", "key", key)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+		delay = min(delay*2, maxRetryDelay)
+	}
+}
+
+func (l *Loop) limitsHit(st *runState) bool {
+	return l.Cfg.Harness.MaxTurns > 0 && st.turns >= l.Cfg.Harness.MaxTurns ||
+		l.Cfg.Harness.MaxToolCalls > 0 && st.toolCalls >= l.Cfg.Harness.MaxToolCalls
+}
+
+// expired reports whether the ACTIVE (non-paused) processing time has
+// reached maxDurationSeconds.
+func (l *Loop) expired(st *runState) bool {
+	return l.Cfg.Harness.MaxDurationSeconds > 0 &&
+		st.activeTime() >= time.Duration(l.Cfg.Harness.MaxDurationSeconds)*time.Second
+}
+
+// streamKey composes "<namespace>/<sessionID>" exactly as the session
+// controller does (empty namespace falls back to "default").
+func (l *Loop) streamKey(sess *agentv1alpha1.AgentSession) string {
+	ns := l.Namespace
+	if ns == "" {
+		ns = "default"
+	}
+	return ns + "/" + sess.Status.SessionID
+}
+
+func (l *Loop) nn() types.NamespacedName {
+	return types.NamespacedName{Name: l.SessionName, Namespace: l.Namespace}
+}
+
+func (l *Loop) interval() time.Duration {
+	if l.pollInterval > 0 {
+		return l.pollInterval
+	}
+	return defaultPollInterval
+}
+
+func (l *Loop) retryDelay() time.Duration {
+	if l.retryBaseDelay > 0 {
+		return l.retryBaseDelay
+	}
+	return defaultRetryBaseDelay
+}
+
+// payload marshals plain string maps, which cannot fail.
+func (l *Loop) payload(v map[string]string) json.RawMessage {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return json.RawMessage(`{}`)
+	}
+	return data
+}

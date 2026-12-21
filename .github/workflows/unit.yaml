@@ -18,6 +18,21 @@ jobs:
     runs-on: ubuntu-latest
     needs: changed-files
     if: ${{ needs.changed-files.outputs.non-markdown-files }}
+    # PostgreSQL contract suite (pkg/events) runs against this service;
+    # without EVENTS_POSTGRES_DSN those tests skip.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: events_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Import environment variables from file
@@ -27,3 +42,5 @@ jobs:
           go-version: '${{ env.golang-version }}'
           check-latest: true
       - run: make test-unit
+        env:
+          EVENTS_POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/events_test?sslmode=disable

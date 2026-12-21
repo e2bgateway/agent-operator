@@ -230,10 +230,12 @@ type StorageSpec struct {
 	RetainOnDelete bool `json:"retainOnDelete,omitempty"`
 }
 
+// +kubebuilder:validation:XValidation:rule="(has(self.image) && self.image != '') || has(self.harness)",message="at least one of non-empty image or harness must be set"
 type ManagedAgentSpec struct {
-	// image is the agent runtime container image.
-	// +required
-	Image string `json:"image"`
+	// image is the agent runtime container image. Optional for harness-only
+	// agents (spec.harness set): no runtime StatefulSet is rendered then.
+	// +optional
+	Image string `json:"image,omitempty"`
 	// replicas is the desired number of runtime Pods.
 	// +kubebuilder:default=1
 	// +optional

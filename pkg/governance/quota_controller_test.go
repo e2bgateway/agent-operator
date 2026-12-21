@@ -15,15 +15,47 @@
 package governance
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
+	"github.com/e2bgateway/agent-operator/pkg/eventapi"
 )
+
+// Terminal harness Pods (Succeeded/Failed) no longer consume a harnessPods
+// slot: only active Pods count toward the quota. Pods are labeled from
+// eventapi's constants — a drift pin: quota counting must select exactly
+// the peer label the event-api ingress NP admits.
+func TestHarnessPodsUsageSkipsTerminalPods(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(s))
+	require.NoError(t, agentv1alpha1.AddToScheme(s))
+	mk := func(name string, phase corev1.PodPhase) *corev1.Pod {
+		return &corev1.Pod{
+			Name: name, Namespace: "default",
+			Labels: map[string]string{eventapi.DefaultPeerLabelKey: eventapi.HarnessPeerName},
+			Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "harness", Image: "agent-harness:test"}}},
+			Status: corev1.PodStatus{Phase: phase},
+		}
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(
+		mk("hp-running", corev1.PodRunning),
+		mk("hp-pending", corev1.PodPending),
+		mk("hp-succeeded", corev1.PodSucceeded),
+		mk("hp-failed", corev1.PodFailed),
+	).Build()
+	used, err := aggregateUsage(context.Background(), c, "default")
+	require.NoError(t, err)
+	require.Equal(t, int64(2), used.HarnessPods, "only Running/Pending harness Pods consume quota")
+}
 
 func TestQuotaAggregatesUsage(t *testing.T) {
 	skipWithoutEnvtest(t)
@@ -65,14 +97,14 @@ func TestCheckQuotaDeniesOverLimit(t *testing.T) {
 	}
 	require.NoError(t, k8sClient.Create(ctx, a))
 	// CheckQuota aggregates live, so the new agent is visible immediately.
-	allowed, reason, err := CheckQuota(ctx, k8sClient, "tight", 1, 0)
+	allowed, reason, err := CheckQuota(ctx, k8sClient, "tight", 1, 0, 0)
 	require.NoError(t, err)
 	require.False(t, allowed)
 	require.Contains(t, reason, "agents")
-	allowed, _, err = CheckQuota(ctx, k8sClient, "tight", 0, 0)
+	allowed, _, err = CheckQuota(ctx, k8sClient, "tight", 0, 0, 0)
 	require.NoError(t, err)
 	require.True(t, allowed)
-	allowed, _, err = CheckQuota(ctx, k8sClient, "no-quota-ns", 0, 1)
+	allowed, _, err = CheckQuota(ctx, k8sClient, "no-quota-ns", 0, 1, 0)
 	require.NoError(t, err)
 	require.True(t, allowed)
 }

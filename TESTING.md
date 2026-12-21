@@ -18,25 +18,30 @@ SSE handler tests. `pkg/sdk` (separate module) and
 
 ## envtest — real API server, no kubelet
 Controller reconcile integration tests. Binaries via setup-envtest
-(Makefile default `ENVTEST_K8S_VERSION=1.33.x`; CI uses 1.37.x). 8 suites:
+(Makefile default `ENVTEST_K8S_VERSION=1.33.x`; CI uses 1.37.x). 9 suites:
 `pkg/agent`, `pkg/tool`, `pkg/task` (legacy + event-mode session lifecycle,
 task session modes, event integration, runtimeRef dispatch),
 `pkg/governance`, `pkg/apiscompat` (CRD schema compatibility),
 `pkg/environment` (gates, NP ownership), `pkg/eventapi` (data-plane
-singleton rendering), `pkg/agentruntime` (Ready condition, watches).
+singleton rendering), `pkg/agentruntime` (Ready condition, watches),
+`pkg/harnessctrl` (per-session harness Pod/identity/config, terminal and
+delete cleanup, HarnessReady).
 
     make envtest
 
 ## e2e — kind cluster, real operator + mock runtime
 Provisions kind, deploys the operator + builtin tool server + agent-sandbox
-controller, applies the builtin tool catalog, and runs test/e2e (14 tests):
+controller, applies the builtin tool catalog, and runs test/e2e (16 tests):
 task dispatch, session continuity, pod-loss recovery, builtin tools, file
 tools, revision rollback, quota, sandboxed task, MCP adapter, event-mode
 (environment + session → Running on the real sandbox controller, event-api
 append/list/SSE over port-forward, append-to-session task, pause/resume with
-lifecycle events in the store), and native runtime dispatch (pod-mode
+lifecycle events in the store), native runtime dispatch (pod-mode
 legacy-http runtimeRef; external a2a/agentscope/custom runtimes with
-assistant.message in the event store; custom fail injection → Failed).
+assistant.message in the event store; custom fail injection → Failed), and
+the platform harness (manual round-trip plus operator-provisioned
+harness-only agents: streaming deltas, sync reply, restart recovery,
+interrupt pause/resume, policy allowedImages and harnessPods quota).
 
     make e2e
 

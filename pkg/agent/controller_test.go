@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -200,14 +201,27 @@ func TestSteadyStateNoWrites(t *testing.T) {
 	skipWithoutEnvtest(t)
 	createToolAndAgent(t, "ssa")
 	nn := types.NamespacedName{Name: "ssa", Namespace: "default"}
-	eventually(t, 15*time.Second, func() bool {
-		var sts appsv1.StatefulSet
-		return k8sClient.Get(ctx, nn, &sts) == nil
-	})
+	// Wait out initial reconcile churn before snapshotting: a concurrent
+	// first-pass apply must not race the no-write assertions (flake guard).
+	// Both resourceVersions must be stable across two reads 300ms apart.
 	var before appsv1.StatefulSet
-	require.NoError(t, k8sClient.Get(ctx, nn, &before))
 	var svcBefore corev1.Service
-	require.NoError(t, k8sClient.Get(ctx, nn, &svcBefore))
+	eventually(t, 15*time.Second, func() bool {
+		var sts1, sts2 appsv1.StatefulSet
+		var svc1, svc2 corev1.Service
+		if k8sClient.Get(ctx, nn, &sts1) != nil || k8sClient.Get(ctx, nn, &svc1) != nil {
+			return false
+		}
+		time.Sleep(300 * time.Millisecond)
+		if k8sClient.Get(ctx, nn, &sts2) != nil || k8sClient.Get(ctx, nn, &svc2) != nil {
+			return false
+		}
+		if sts1.ResourceVersion != sts2.ResourceVersion || svc1.ResourceVersion != svc2.ResourceVersion {
+			return false
+		}
+		before, svcBefore = sts2, svc2
+		return true
+	})
 
 	// Count full-spec Update RPCs for STS/Service: CreateOrUpdate issues one
 	// per reconcile even when nothing changed (the API server re-defaults the
@@ -394,5 +408,69 @@ func TestFirstAgentAdmittedAtAgentsLimit(t *testing.T) {
 		}
 		return got.Status.Phase == agentv1alpha1.PhaseDegraded &&
 			meta.IsStatusConditionTrue(got.Status.Conditions, agentv1alpha1.ConditionQuotaExceeded)
+	})
+}
+
+// The suite registers the agent controller without an event store
+// (EventAPIEnabled=false): a harness agent must surface HarnessReady=False
+// with reason EventAPIDisabled and status.harness.ready=false.
+func TestManagedAgentHarnessReadyEventAPIDisabled(t *testing.T) {
+	skipWithoutEnvtest(t)
+	a := testAgent()
+	a.Name = "harness-disabled"
+	a.Spec.Tools = nil
+	a.Spec.Harness = &agentv1alpha1.HarnessSpec{Version: "v1"}
+	require.NoError(t, k8sClient.Create(ctx, a))
+	nn := types.NamespacedName{Name: "harness-disabled", Namespace: "default"}
+	eventually(t, 15*time.Second, func() bool {
+		var got agentv1alpha1.ManagedAgent
+		if err := k8sClient.Get(ctx, nn, &got); err != nil {
+			return false
+		}
+		cond := meta.FindStatusCondition(got.Status.Conditions, agentv1alpha1.ConditionHarnessReady)
+		return got.Status.Harness != nil && !got.Status.Harness.Ready &&
+			got.Status.Harness.Version == "v1" &&
+			cond != nil && cond.Status == metav1.ConditionFalse && cond.Reason == "EventAPIDisabled"
+	})
+}
+
+// A harness-only agent (no spec.image) renders ConfigMap + revision but no
+// runtime StatefulSet/Services/PVC. The suite runs with EventAPIEnabled=false,
+// so HarnessReady=False gates the phase at Pending (no runtime to gate on).
+func TestHarnessOnlyAgentNoRuntimeWorkload(t *testing.T) {
+	skipWithoutEnvtest(t)
+	a := testAgent()
+	a.Name = "harness-only"
+	a.Spec.Image = ""
+	a.Spec.Tools = nil
+	a.Spec.Harness = &agentv1alpha1.HarnessSpec{Version: "v1"}
+	require.NoError(t, k8sClient.Create(ctx, a))
+	nn := types.NamespacedName{Name: "harness-only", Namespace: "default"}
+	eventually(t, 15*time.Second, func() bool {
+		var cm corev1.ConfigMap
+		if k8sClient.Get(ctx, types.NamespacedName{Name: "harness-only-config", Namespace: "default"}, &cm) != nil {
+			return false
+		}
+		var rev agentv1alpha1.AgentRevision
+		return k8sClient.Get(ctx, types.NamespacedName{Name: "harness-only-rev-1", Namespace: "default"}, &rev) == nil
+	})
+
+	var sts appsv1.StatefulSet
+	require.True(t, apierrors.IsNotFound(k8sClient.Get(ctx, nn, &sts)), "no runtime StatefulSet for harness-only agents")
+	var svc corev1.Service
+	require.True(t, apierrors.IsNotFound(k8sClient.Get(ctx, nn, &svc)), "no runtime Service for harness-only agents")
+	var hsvc corev1.Service
+	require.True(t, apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: "harness-only-headless", Namespace: "default"}, &hsvc)))
+	var pvc corev1.PersistentVolumeClaim
+	require.True(t, apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: "harness-only-sessions", Namespace: "default"}, &pvc)))
+
+	eventually(t, 15*time.Second, func() bool {
+		var got agentv1alpha1.ManagedAgent
+		if err := k8sClient.Get(ctx, nn, &got); err != nil {
+			return false
+		}
+		cond := meta.FindStatusCondition(got.Status.Conditions, agentv1alpha1.ConditionHarnessReady)
+		return got.Status.Phase == agentv1alpha1.PhasePending && got.Status.ReadyReplicas == 0 &&
+			cond != nil && cond.Status == metav1.ConditionFalse && cond.Reason == "EventAPIDisabled"
 	})
 }

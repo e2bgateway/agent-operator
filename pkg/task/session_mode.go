@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"strings"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -44,6 +45,13 @@ const (
 
 	// taskSessionLabel links a create-session AgentSession back to its task.
 	taskSessionLabel = "agent.managed.io/task"
+
+	// sessionModeSync is spec.execution.mode=sync on the session: appended
+	// tasks wait for the correlated assistant reply before succeeding.
+	sessionModeSync         = "sync"
+	defaultSyncWaitTimeout  = 60 * time.Second
+	defaultSyncPollInterval = time.Second
+	conditionSyncWaiting    = "SyncWaiting"
 )
 
 // sessionModeEnabled reports whether the task takes the event-store path
@@ -77,7 +85,8 @@ func sessionBlocksDispatch(sess *agentv1alpha1.AgentSession) bool {
 // create-session first provisions <task>-sess, and interrupt appends
 // session.interrupted and pauses the session. No runtime submit and no
 // per-task sandbox happen on this path; the task succeeds once its event is
-// durably stored. Quota admission still applies to appended work.
+// durably stored (sync sessions additionally wait for the assistant reply).
+// Quota admission still applies to appended work.
 func (r *AgentTaskReconciler) reconcileSessionMode(ctx context.Context, t *agentv1alpha1.AgentTask, a *agentv1alpha1.ManagedAgent, sess *agentv1alpha1.AgentSession) (ctrl.Result, error) {
 	exec := t.Spec.Execution
 	if exec.Mode == taskModeCreateSession {
@@ -119,7 +128,7 @@ func (r *AgentTaskReconciler) reconcileSessionMode(ctx context.Context, t *agent
 	meta.RemoveStatusCondition(&t.Status.Conditions, agentv1alpha1.ConditionSessionNotRunning)
 
 	// Quota admission applies to appended work exactly as to dispatch.
-	if allowed, reason, err := governance.CheckQuota(ctx, r.Client, t.Namespace, 0, 1); err != nil {
+	if allowed, reason, err := governance.CheckQuota(ctx, r.Client, t.Namespace, 0, 1, 0); err != nil {
 		return ctrl.Result{}, err
 	} else if !allowed {
 		return r.conditionRequeue(ctx, t, agentv1alpha1.ConditionQuotaExceeded, reason, notReadyRequeue)
@@ -149,7 +158,208 @@ func (r *AgentTaskReconciler) reconcileSessionMode(ctx context.Context, t *agent
 	if exec.Mode == taskModeCreateSession {
 		out["sessionName"] = sess.Name
 	}
+	if sessionSyncMode(sess) {
+		return r.awaitSyncReply(ctx, t, sess, ev, out)
+	}
 	return r.succeedSessionTask(ctx, t, sess, out)
+}
+
+// sessionSyncMode reports spec.execution.mode=sync (CRD default asynchronous).
+func sessionSyncMode(sess *agentv1alpha1.AgentSession) bool {
+	return sess.Spec.Execution != nil && sess.Spec.Execution.Mode == sessionModeSync
+}
+
+// awaitSyncReply keeps a sync-session task Running until the correlated
+// assistant.message lands, then succeeds with the reply. The wait is bounded
+// from the trigger timestamp; expiry fails terminally without blocking.
+func (r *AgentTaskReconciler) awaitSyncReply(ctx context.Context, t *agentv1alpha1.AgentTask, sess *agentv1alpha1.AgentSession, trigger events.Event, out map[string]any) (ctrl.Result, error) {
+	reply, text, err := r.findSyncReply(ctx, sess, trigger)
+	if err != nil {
+		if r.syncWaitExpired(t) {
+			return r.failSyncWaitExpired(ctx, t)
+		}
+		return ctrl.Result{}, err
+	}
+	timeout := r.syncTimeout()
+	// A reply STORED after the trigger deadline is rejected (store clocks on
+	// both sides); one stored before expiry still succeeds after a restart.
+	if reply != nil && !reply.Timestamp.After(trigger.Timestamp.Add(timeout)) {
+		out["assistantMessage"] = text
+		out["assistantEventId"] = reply.EventID
+		out["assistantSequence"] = reply.Sequence
+		meta.RemoveStatusCondition(&t.Status.Conditions, conditionSyncWaiting)
+		return r.succeedSessionTask(ctx, t, sess, out)
+	}
+	if time.Since(trigger.Timestamp) >= timeout {
+		t.Status.Attempts++
+		meta.RemoveStatusCondition(&t.Status.Conditions, conditionSyncWaiting)
+		return r.finishTask(ctx, t, sess, agentv1alpha1.TaskPhaseFailed, agentv1alpha1.ConditionTaskFailed,
+			fmt.Sprintf("sync execution timed out after %s awaiting assistant reply", timeout))
+	}
+	if meta.FindStatusCondition(t.Status.Conditions, conditionSyncWaiting) == nil {
+		t.Status.Phase = agentv1alpha1.TaskPhaseRunning
+		t.Status.ObservedGeneration = t.Generation
+		meta.SetStatusCondition(&t.Status.Conditions, metav1.Condition{
+			Type:               conditionSyncWaiting,
+			Status:             metav1.ConditionTrue,
+			Reason:             "AwaitingAssistantReply",
+			Message:            fmt.Sprintf("waiting up to %s for the assistant reply to event %s", timeout, trigger.EventID),
+			ObservedGeneration: t.Generation,
+		})
+		if err := r.Client.Status().Update(ctx, t); err != nil {
+			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		// Activity touch doubles as wake-on-task: an idle-paused session must
+		// resume so the harness can produce the awaited reply.
+		r.touchSession(ctx, sess)
+	}
+	return ctrl.Result{RequeueAfter: r.syncPoll()}, nil
+}
+
+// reconcileSyncWait continues a Running sync task's reply poll without
+// re-appending or re-admitting: it re-resolves the session and the stored
+// user.message, then re-enters the bounded wait.
+func (r *AgentTaskReconciler) reconcileSyncWait(ctx context.Context, t *agentv1alpha1.AgentTask) (ctrl.Result, error) {
+	if r.Events == nil {
+		// An unconfigured reconciler cannot read the store; requeue for one
+		// that can (never fall through to runtime polling).
+		return ctrl.Result{RequeueAfter: r.syncPoll()}, nil
+	}
+	// create-session tasks carry no sessionRef: the wait resolves the
+	// task-provisioned <task>-sess (CEL forbids sessionRef for that mode).
+	name := taskSessionName(t.Name)
+	if t.Spec.SessionRef != nil {
+		name = t.Spec.SessionRef.Name
+	}
+	var sess agentv1alpha1.AgentSession
+	if err := r.Client.Get(ctx, types.NamespacedName{Name: name, Namespace: t.Namespace}, &sess); err != nil {
+		if !apierrors.IsNotFound(err) {
+			if r.syncWaitExpired(t) {
+				return r.failSyncWaitExpired(ctx, t)
+			}
+			return ctrl.Result{}, err
+		}
+		// The session is gone: no reply can ever land; fail terminally.
+		t.Status.Attempts++
+		meta.RemoveStatusCondition(&t.Status.Conditions, conditionSyncWaiting)
+		return r.finishTask(ctx, t, nil, agentv1alpha1.TaskPhaseFailed, agentv1alpha1.ConditionTaskFailed,
+			"session deleted while awaiting assistant reply")
+	}
+	trigger, err := r.syncTrigger(ctx, t, &sess)
+	if err != nil {
+		if r.syncWaitExpired(t) {
+			return r.failSyncWaitExpired(ctx, t)
+		}
+		return ctrl.Result{}, err
+	}
+	if trigger == nil {
+		// The trigger was durably stored before SyncWaiting was set, so its
+		// absence is permanent: retention swept it, or a replacement session
+		// (new UID → new sessionID → fresh stream) took the name. Fail closed.
+		t.Status.Attempts++
+		meta.RemoveStatusCondition(&t.Status.Conditions, conditionSyncWaiting)
+		return r.finishTask(ctx, t, nil, agentv1alpha1.TaskPhaseFailed, agentv1alpha1.ConditionTaskFailed,
+			"sync trigger event no longer exists in the session stream")
+	}
+	out := map[string]any{
+		"eventId":    trigger.EventID,
+		"sequence":   trigger.Sequence,
+		"sessionRef": sess.Name,
+	}
+	// create-session tasks carry no sessionRef; match the initial output's
+	// sessionName so a resumed wait reconstructs the same result.
+	if t.Spec.SessionRef == nil {
+		out["sessionName"] = sess.Name
+	}
+	// Restore the wake obligation only when idle-paused: an interruption
+	// between committing SyncWaiting and the initial activity touch must not
+	// leave an idle-paused session asleep while the wait polls. Touching a
+	// Running session every poll would churn its status needlessly.
+	if sess.Status.Phase == agentv1alpha1.SessionPhasePaused && sess.Spec.DesiredState == agentv1alpha1.DesiredStateRunning {
+		r.touchSession(ctx, &sess)
+	}
+	return r.awaitSyncReply(ctx, t, &sess, *trigger, out)
+}
+
+// syncTrigger locates the task's stored user.message by its UID-scoped
+// idempotency key (task:<UID>, as the append path stores it), so a recreated
+// same-name task never resolves the deleted task's trigger.
+func (r *AgentTaskReconciler) syncTrigger(ctx context.Context, t *agentv1alpha1.AgentTask, sess *agentv1alpha1.AgentSession) (*events.Event, error) {
+	key := "task:" + string(t.UID)
+	var after int64
+	for {
+		evs, err := r.Events.Read(ctx, sessionStreamKey(sess), after, 1000)
+		if err != nil {
+			return nil, err
+		}
+		for i := range evs {
+			ev := &evs[i]
+			after = ev.Sequence
+			if ev.Type == events.TypeUserMessage && ev.Producer == "agent-operator" && ev.IdempotencyKey == key {
+				return ev, nil
+			}
+		}
+		if len(evs) < 1000 {
+			return nil, nil
+		}
+	}
+}
+
+// findSyncReply pages the stream after the trigger for the assistant.message
+// correlated to it (the harness replies with correlationId = user eventId).
+// FIRST match wins: a multi-turn tool loop may return intermediate turn text.
+func (r *AgentTaskReconciler) findSyncReply(ctx context.Context, sess *agentv1alpha1.AgentSession, trigger events.Event) (*events.Event, string, error) {
+	after := trigger.Sequence
+	for {
+		evs, err := r.Events.Read(ctx, sessionStreamKey(sess), after, 1000)
+		if err != nil {
+			return nil, "", err
+		}
+		for i := range evs {
+			ev := &evs[i]
+			after = ev.Sequence
+			if ev.Type == events.TypeAssistantMessage && ev.CorrelationID == trigger.EventID {
+				var p struct {
+					Message string `json:"message"`
+				}
+				_ = json.Unmarshal(ev.Payload, &p)
+				return ev, p.Message, nil
+			}
+		}
+		if len(evs) < 1000 {
+			return nil, "", nil
+		}
+	}
+}
+
+// syncWaitExpired reports whether the durable SyncWaiting condition has aged
+// past the timeout — the fallback bound when store reads keep failing.
+func (r *AgentTaskReconciler) syncWaitExpired(t *agentv1alpha1.AgentTask) bool {
+	c := meta.FindStatusCondition(t.Status.Conditions, conditionSyncWaiting)
+	return c != nil && time.Since(c.LastTransitionTime.Time) >= r.syncTimeout()
+}
+
+// failSyncWaitExpired terminally fails a sync wait whose deadline passed while
+// the store was unreadable (no session touch: the store path is degraded).
+func (r *AgentTaskReconciler) failSyncWaitExpired(ctx context.Context, t *agentv1alpha1.AgentTask) (ctrl.Result, error) {
+	t.Status.Attempts++
+	meta.RemoveStatusCondition(&t.Status.Conditions, conditionSyncWaiting)
+	return r.finishTask(ctx, t, nil, agentv1alpha1.TaskPhaseFailed, agentv1alpha1.ConditionTaskFailed,
+		fmt.Sprintf("sync execution timed out after %s awaiting assistant reply (event store unreadable)", r.syncTimeout()))
+}
+
+func (r *AgentTaskReconciler) syncTimeout() time.Duration {
+	if r.syncWaitTimeout > 0 {
+		return r.syncWaitTimeout
+	}
+	return defaultSyncWaitTimeout
+}
+
+func (r *AgentTaskReconciler) syncPoll() time.Duration {
+	if r.syncPollInterval > 0 {
+		return r.syncPollInterval
+	}
+	return defaultSyncPollInterval
 }
 
 // interruptSession appends session.interrupted and pauses the session.

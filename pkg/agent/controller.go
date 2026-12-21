@@ -42,6 +42,12 @@ type ManagedAgentReconciler struct {
 	// RESTMapper probes agent-sandbox CRD presence; nil skips the check
 	// (tests that do not exercise sandboxes).
 	RESTMapper meta.RESTMapper
+	// HarnessImage is the operator-wide default harness image
+	// (--harness-image); empty means spec.harness.image is required.
+	HarnessImage string
+	// EventAPIEnabled reports whether the event store is configured;
+	// harness readiness requires it.
+	EventAPIEnabled bool
 }
 
 // +kubebuilder:rbac:groups=agent.managed.io,resources=managedagents,verbs=get;list;watch;create;update;patch;delete
@@ -121,6 +127,7 @@ func (r *ManagedAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// no constraints (no condition surfaced for it).
 	var opts RenderOptions
 	var caps corev1.ResourceList
+	var resolvedPol *agentv1alpha1.AgentPolicy
 	if a.Spec.PolicyRef != nil {
 		var pol agentv1alpha1.AgentPolicy
 		if err := r.Client.Get(ctx, types.NamespacedName{Name: a.Spec.PolicyRef.Name, Namespace: a.Namespace}, &pol); err == nil {
@@ -128,18 +135,33 @@ func (r *ManagedAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			opts.OutputFilter = pol.Spec.OutputFilter
 			opts.DeniedTools = pol.Spec.DeniedTools
 			caps = pol.Spec.ResourceCaps
+			resolvedPol = &pol
 		} else if !apierrors.IsNotFound(err) {
 			return ctrl.Result{}, err
 		}
 	}
 
-	// Creation gate: only agents without a StatefulSet yet consume quota;
-	// existing agents keep reconciling even when the namespace is over budget.
-	var existing appsv1.StatefulSet
-	if err := r.Client.Get(ctx, req.NamespacedName, &existing); apierrors.IsNotFound(err) {
+	// Creation gate: only agents without a revision yet consume quota;
+	// admitted agents (image or harness-only) keep reconciling even when the
+	// namespace is over budget. CurrentRevision is the fast path; the
+	// revision List covers a status reset with revisions still retained.
+	admitted := a.Status.CurrentRevision != 0
+	if !admitted {
+		var revs agentv1alpha1.AgentRevisionList
+		if err := r.Client.List(ctx, &revs, client.InNamespace(a.Namespace)); err != nil {
+			return ctrl.Result{}, err
+		}
+		for _, rev := range revs.Items {
+			if rev.Spec.AgentRef.Name == a.Name {
+				admitted = true
+				break
+			}
+		}
+	}
+	if !admitted {
 		// addAgents=0: aggregateUsage already counts this agent (it exists
 		// before its own reconcile), so adding 1 would admit only hard-1.
-		if allowed, reason, qerr := governance.CheckQuota(ctx, r.Client, a.Namespace, 0, 0); qerr != nil {
+		if allowed, reason, qerr := governance.CheckQuota(ctx, r.Client, a.Namespace, 0, 0, 0); qerr != nil {
 			return ctrl.Result{}, qerr
 		} else if !allowed {
 			meta.SetStatusCondition(&a.Status.Conditions, metav1.Condition{
@@ -156,8 +178,6 @@ func (r *ManagedAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			}
 			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 		}
-	} else if err != nil {
-		return ctrl.Result{}, err
 	}
 	meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionQuotaExceeded)
 
@@ -186,40 +206,50 @@ func (r *ManagedAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, err
 	}
 
-	desiredSTS := BuildStatefulSet(&a)
-	if len(caps) > 0 {
-		// Caps overlay the built workload rather than mutating the spec, so
-		// revision snapshots keep the user's declared resources.
-		applyResourceCaps(&desiredSTS.Spec.Template.Spec.Containers[0].Resources, caps)
-	}
-	desiredSTS.TypeMeta = metav1.TypeMeta{APIVersion: "apps/v1", Kind: "StatefulSet"}
-	if err := r.applySSA(ctx, &a, desiredSTS); err != nil {
-		return ctrl.Result{}, err
-	}
-
-	for _, desired := range []*corev1.Service{BuildHeadlessService(&a), BuildService(&a)} {
-		if rt != nil && rt.Spec.Port != nil {
-			// Pod mode: expose the protocol port additively. External mode
-			// (endpoint, no port) leaves the Services unchanged.
-			desired = WithRuntimePort(desired, *rt.Spec.Port)
+	// Harness-only agents (no spec.image) run no runtime workload: the
+	// per-session harness Pods (pkg/harnessctrl) are their only compute.
+	if a.Spec.Image != "" {
+		desiredSTS := BuildStatefulSet(&a)
+		if len(caps) > 0 {
+			// Caps overlay the built workload rather than mutating the spec, so
+			// revision snapshots keep the user's declared resources.
+			applyResourceCaps(&desiredSTS.Spec.Template.Spec.Containers[0].Resources, caps)
 		}
-		desired.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "Service"}
-		if err := r.applySSA(ctx, &a, desired); err != nil {
+		desiredSTS.TypeMeta = metav1.TypeMeta{APIVersion: "apps/v1", Kind: "StatefulSet"}
+		if err := r.applySSA(ctx, &a, desiredSTS); err != nil {
 			return ctrl.Result{}, err
 		}
-	}
 
-	desiredPVC := BuildPVC(&a)
-	pvc := &corev1.PersistentVolumeClaim{Name: desiredPVC.Name, Namespace: desiredPVC.Namespace}
-	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, pvc, func() error {
-		pvc.Labels = desiredPVC.Labels
-		if pvc.ResourceVersion == "" {
-			// PVC spec is immutable after creation; only populate it on create.
-			pvc.Spec = desiredPVC.Spec
+		for _, desired := range []*corev1.Service{BuildHeadlessService(&a), BuildService(&a)} {
+			if rt != nil && rt.Spec.Port != nil {
+				// Pod mode: expose the protocol port additively. External mode
+				// (endpoint, no port) leaves the Services unchanged.
+				desired = WithRuntimePort(desired, *rt.Spec.Port)
+			}
+			desired.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "Service"}
+			if err := r.applySSA(ctx, &a, desired); err != nil {
+				return ctrl.Result{}, err
+			}
 		}
-		return controllerutil.SetControllerReference(&a, pvc, r.Scheme)
-	}); err != nil {
-		return ctrl.Result{}, err
+
+		desiredPVC := BuildPVC(&a)
+		pvc := &corev1.PersistentVolumeClaim{Name: desiredPVC.Name, Namespace: desiredPVC.Namespace}
+		if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, pvc, func() error {
+			pvc.Labels = desiredPVC.Labels
+			if pvc.ResourceVersion == "" {
+				// PVC spec is immutable after creation; only populate it on create.
+				pvc.Spec = desiredPVC.Spec
+			}
+			return controllerutil.SetControllerReference(&a, pvc, r.Scheme)
+		}); err != nil {
+			return ctrl.Result{}, err
+		}
+	} else if a.Spec.Harness != nil {
+		// spec.image was removed from an image+harness agent: delete the
+		// orphaned runtime children; harness config and revisions stay.
+		if err := r.deleteRuntimeChildren(ctx, &a); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	if err := r.reconcileRevision(ctx, &a); err != nil {
@@ -237,6 +267,7 @@ func (r *ManagedAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionToolNotFound)
 	meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionQuotaExceeded)
 	meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionSandboxCRDNotInstalled)
+	r.reconcileHarnessStatus(&a, resolvedPol)
 
 	// Re-resolve the runtime after the re-Get (cheap Get) so the condition
 	// reflects live state, then gate the Ready phase on it.
@@ -258,23 +289,34 @@ func (r *ManagedAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionRuntimeReady)
 	}
 
-	// Status from StatefulSet.
-	var live appsv1.StatefulSet
-	if err := r.Client.Get(ctx, req.NamespacedName, &live); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
-	}
-	a.Status.ReadyReplicas = live.Status.ReadyReplicas
 	a.Status.ObservedGeneration = a.Generation
-	want := int32(1)
-	if a.Spec.Replicas != nil {
-		want = *a.Spec.Replicas
-	}
 	runtimeBlocks := a.Spec.RuntimeRef != nil &&
 		!meta.IsStatusConditionTrue(a.Status.Conditions, agentv1alpha1.ConditionRuntimeReady)
-	if live.Status.ReadyReplicas == want && !runtimeBlocks {
-		a.Status.Phase = agentv1alpha1.PhaseReady
+	if a.Spec.Image == "" {
+		// Harness-only: no runtime StatefulSet to gate on; readiness comes
+		// from the HarnessReady condition.
+		a.Status.ReadyReplicas = 0
+		if meta.IsStatusConditionTrue(a.Status.Conditions, agentv1alpha1.ConditionHarnessReady) && !runtimeBlocks {
+			a.Status.Phase = agentv1alpha1.PhaseReady
+		} else {
+			a.Status.Phase = agentv1alpha1.PhasePending
+		}
 	} else {
-		a.Status.Phase = agentv1alpha1.PhasePending
+		// Status from StatefulSet.
+		var live appsv1.StatefulSet
+		if err := r.Client.Get(ctx, req.NamespacedName, &live); err != nil {
+			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		a.Status.ReadyReplicas = live.Status.ReadyReplicas
+		want := int32(1)
+		if a.Spec.Replicas != nil {
+			want = *a.Spec.Replicas
+		}
+		if live.Status.ReadyReplicas == want && !runtimeBlocks {
+			a.Status.Phase = agentv1alpha1.PhaseReady
+		} else {
+			a.Status.Phase = agentv1alpha1.PhasePending
+		}
 	}
 	if err := r.Client.Status().Update(ctx, &a); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
@@ -308,6 +350,36 @@ func (r *ManagedAgentReconciler) applySSA(ctx context.Context, a *agentv1alpha1.
 	}
 	//nolint:staticcheck // SA1019: client.Apply SSA patch is the established path on controller-runtime v0.25.3; migrating to Client.Apply is out of scope here.
 	return r.Client.Patch(ctx, obj, client.Apply, client.FieldOwner("agent-operator"), client.ForceOwnership)
+}
+
+// deleteRuntimeChildren removes the runtime workload (STS, both Services, session
+// PVC) of an agent that dropped spec.image: each child is fetched and deleted only
+// when this agent controls it (UID precondition); an absent child doesn't stop cleanup.
+func (r *ManagedAgentReconciler) deleteRuntimeChildren(ctx context.Context, a *agentv1alpha1.ManagedAgent) error {
+	for _, obj := range []client.Object{
+		BuildHeadlessService(a),
+		BuildService(a),
+		BuildPVC(a),
+		BuildStatefulSet(a),
+	} {
+		if err := r.Client.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return err
+		}
+		if owner := metav1.GetControllerOf(obj); owner == nil || owner.UID != a.UID {
+			continue // name alone is not proof of ownership
+		}
+		// UID precondition closes the Get→Delete TOCTOU window; a Conflict
+		// means the child was replaced and the next reconcile re-checks.
+		uid := obj.GetUID()
+		if err := r.Client.Delete(ctx, obj, client.Preconditions{UID: &uid}); err != nil &&
+			!apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+			return err
+		}
+	}
+	return nil
 }
 
 // mapRuntimeToAgents wakes the agents referencing a changed AgentRuntime, so
@@ -350,6 +422,22 @@ func (r *ManagedAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 								Name: a.Name, Namespace: a.Namespace})
 							break
 						}
+					}
+				}
+				return reqs
+			})).
+		// Policy edits re-evaluate the harness image whitelist (HarnessReady).
+		Watches(&agentv1alpha1.AgentPolicy{}, handler.EnqueueRequestsFromMapFunc(
+			func(ctx context.Context, obj client.Object) []reconcile.Request {
+				var agents agentv1alpha1.ManagedAgentList
+				if err := r.Client.List(ctx, &agents, client.InNamespace(obj.GetNamespace())); err != nil {
+					return nil
+				}
+				var reqs []reconcile.Request
+				for _, a := range agents.Items {
+					if a.Spec.PolicyRef != nil && a.Spec.PolicyRef.Name == obj.GetName() {
+						reqs = append(reqs, reconcile.Request{
+							Name: a.Name, Namespace: a.Namespace})
 					}
 				}
 				return reqs

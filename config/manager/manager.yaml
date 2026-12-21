@@ -23,6 +23,7 @@ spec:
             - --leader-elect=true
             - --event-api-image=agent-event-api:dev
             - --event-store-backend=memory
+            - --harness-image=agent-harness:dev
           env:
             # Default target namespace for the operator-managed event-api.
             - name: POD_NAMESPACE

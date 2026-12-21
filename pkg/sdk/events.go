@@ -33,8 +33,8 @@ import (
 // ErrEventNotFound is returned by GetEvent when the event does not exist (404).
 var ErrEventNotFound = errors.New("event not found")
 
-// errStreamTerminal marks a permanent (4xx) stream failure: reconnecting
-// cannot succeed, so stream reports it and stops.
+// errStreamTerminal marks a permanent 4xx stream failure (except transient
+// 408/429): reconnecting cannot succeed, so stream reports it and stops.
 var errStreamTerminal = errors.New("terminal stream error")
 
 const (
@@ -219,9 +219,9 @@ func (c *Client) GetCheckpoint(ctx context.Context, ns, session string) (*Checkp
 }
 
 // stream maintains the SSE connection until ctx is done, reconnecting with
-// the last observed sequence after drops. A permanent (4xx) failure stops the
-// loop after reporting the error. visibility ("" = server default) is sent on
-// every connection, including reconnects.
+// the last observed sequence after drops. A permanent 4xx failure (except
+// 408/429) stops the loop after reporting the error. visibility ("" = server
+// default) is sent on every connection, including reconnects.
 func (c *Client) stream(ctx context.Context, ns, session string, after int64, visibility string, ch chan Event, errCh chan error) {
 	last := after
 	var bo reconnectBackoff
@@ -285,7 +285,9 @@ func (c *Client) streamOnce(ctx context.Context, ns, session string, after int64
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, maxFrameBytes))
-		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+		// 408/429 are transient (timeout / rate limit): reconnect like 5xx.
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 &&
+			resp.StatusCode != http.StatusRequestTimeout && resp.StatusCode != http.StatusTooManyRequests {
 			return last, gotFrame, fmt.Errorf("%w: stream session %q: status %d: %s",
 				errStreamTerminal, session, resp.StatusCode, apiErrorMessage(data))
 		}

@@ -13,8 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Build and publish the four agent-operator container images
-# (agent-operator, mock-runtime, agent-toolserver, agent-event-api).
+# Build and publish the five agent-operator container images
+# (agent-operator, mock-runtime, agent-toolserver, agent-event-api,
+# agent-harness).
 # Used by .github/workflows/publish.yaml; registry auth must already be
 # configured (docker login) before invoking this script.
 #
@@ -45,7 +46,7 @@ case "$PUSH_LATEST" in
 esac
 
 # Keep in sync with Makefile image-build.
-IMAGES=(agent-operator mock-runtime agent-toolserver agent-event-api)
+IMAGES=(agent-operator mock-runtime agent-toolserver agent-event-api agent-harness)
 
 make image-build
 

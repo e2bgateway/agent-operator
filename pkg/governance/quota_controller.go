@@ -18,12 +18,22 @@ import (
 	"context"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
+	"github.com/e2bgateway/agent-operator/pkg/eventapi"
+)
+
+// Harness pod peer label, single-sourced from eventapi so quota counting
+// and the event-api ingress NP admission cannot drift (no import cycle:
+// eventapi only depends on the root version package).
+const (
+	harnessPodLabelKey   = eventapi.DefaultPeerLabelKey
+	harnessPodLabelValue = eventapi.HarnessPeerName
 )
 
 // AgentQuotaReconciler aggregates namespace usage into AgentQuota status.
@@ -36,6 +46,7 @@ type AgentQuotaReconciler struct {
 // +kubebuilder:rbac:groups=agent.managed.io,resources=agentquotas/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=agent.managed.io,resources=agenttasks,verbs=get;list;watch
 // +kubebuilder:rbac:groups=agent.managed.io,resources=agentsessions,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 
 func (r *AgentQuotaReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var q agentv1alpha1.AgentQuota
@@ -97,14 +108,26 @@ func aggregateUsage(ctx context.Context, c client.Client, ns string) (agentv1alp
 			used.ConcurrentSessions++
 		}
 	}
+	var pods corev1.PodList
+	if err := c.List(ctx, &pods, client.InNamespace(ns),
+		client.MatchingLabels{harnessPodLabelKey: harnessPodLabelValue}); err != nil {
+		return used, err
+	}
+	for _, p := range pods.Items {
+		// Terminal Pods no longer consume a slot; terminating Pods still do
+		// until the API object disappears.
+		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		used.HarnessPods++
+	}
 	return used, nil
 }
 
-// CheckQuota reports whether adding the given counts stays within the namespace quota.
-// It reads the AgentQuota named "default" in the namespace; no such object →
-// allowed, and a hard field of 0 means unlimited. Uses live aggregation (not
-// status) to avoid staleness races.
-func CheckQuota(ctx context.Context, c client.Client, ns string, addAgents, addTasks int64) (bool, string, error) {
+// CheckQuota reports whether adding the given counts stays within the
+// namespace quota ("default"; absent → allowed, hard 0 → unlimited). Live
+// aggregation is TOCTOU: concurrent admissions may briefly exceed a limit.
+func CheckQuota(ctx context.Context, c client.Client, ns string, addAgents, addTasks, addHarnessPods int64) (bool, string, error) {
 	var q agentv1alpha1.AgentQuota
 	err := c.Get(ctx, types.NamespacedName{Name: "default", Namespace: ns}, &q)
 	if err != nil {
@@ -125,6 +148,30 @@ func CheckQuota(ctx context.Context, c client.Client, ns string, addAgents, addT
 	}
 	if q.Spec.Hard.GPU > 0 && used.GPU > q.Spec.Hard.GPU {
 		return false, "gpu quota exceeded", nil
+	}
+	// Gate only callers requesting a harness slot: existing over-cap usage
+	// (e.g. the cap was lowered) must not block unrelated task/agent admission.
+	if addHarnessPods > 0 && q.Spec.Hard.HarnessPods > 0 && used.HarnessPods+addHarnessPods > q.Spec.Hard.HarnessPods {
+		return false, "harnessPods quota exceeded", nil
+	}
+	return true, "", nil
+}
+
+// CheckHarnessReplacement gates a net-zero harness Pod replacement (config or
+// image roll): the rolled Pod already occupies a slot, so refuse only when
+// usage is strictly over the cap (e.g. the cap was lowered). At cap the
+// replacement is net-zero and proceeds, so a roll never deadlocks itself.
+func CheckHarnessReplacement(ctx context.Context, c client.Client, ns string) (bool, string, error) {
+	var q agentv1alpha1.AgentQuota
+	if err := c.Get(ctx, types.NamespacedName{Name: "default", Namespace: ns}, &q); err != nil {
+		return true, "", client.IgnoreNotFound(err)
+	}
+	used, err := aggregateUsage(ctx, c, ns)
+	if err != nil {
+		return false, "", err
+	}
+	if q.Spec.Hard.HarnessPods > 0 && used.HarnessPods > q.Spec.Hard.HarnessPods {
+		return false, "harnessPods quota exceeded", nil
 	}
 	return true, "", nil
 }

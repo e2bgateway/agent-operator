@@ -395,7 +395,9 @@ components:
             arbitrary JSON. Sensitive content is replaced with "[REDACTED]"
             (redaction.applied=true). Payloads over the inline limit are
             offloaded to object storage and replaced by a stub
-            {"$ref": "<sessionID>/<eventID>", "size": <original bytes>}.
+            {"$ref": "<escaped sessionID>/<escaped eventID>%2f<nonce>",
+            "size": <original bytes>} — a sibling object key (lowercase %2f
+            separator, fresh nonce per offload), not a directory.
         visibility:
           type: string
           enum: [user, internal]

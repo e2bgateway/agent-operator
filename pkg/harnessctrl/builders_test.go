@@ -1,0 +1,271 @@
+// Copyright e2bgateway
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package harnessctrl
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	"sigs.k8s.io/yaml"
+
+	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
+	"github.com/e2bgateway/agent-operator/pkg/harness"
+)
+
+func testAgent() *agentv1alpha1.ManagedAgent {
+	turns := int32(3)
+	dur := int64(60)
+	temp := "0.2"
+	maxOut := int32(256)
+	return &agentv1alpha1.ManagedAgent{
+		Name: "demo", Namespace: "default",
+		Spec: agentv1alpha1.ManagedAgentSpec{
+			Image:        "mock-runtime:dev",
+			SystemPrompt: "You are helpful.",
+			Model: agentv1alpha1.ModelSpec{
+				Endpoint: "http://llm:8000", Name: "test-model", Provider: "anthropic",
+				Parameters: &agentv1alpha1.ModelParameters{Temperature: &temp, MaxOutputTokens: &maxOut},
+			},
+			Harness: &agentv1alpha1.HarnessSpec{MaxTurns: &turns, MaxDurationSeconds: &dur, Version: "v1"},
+		},
+	}
+}
+
+func testSession() *agentv1alpha1.AgentSession {
+	return &agentv1alpha1.AgentSession{
+		Name: "sess", Namespace: "default",
+		Spec: agentv1alpha1.AgentSessionSpec{
+			AgentRef: corev1.LocalObjectReference{Name: "demo"},
+		},
+	}
+}
+
+func TestBuildConfigRendersAgent(t *testing.T) {
+	a := testAgent()
+	tools := []*agentv1alpha1.AgentTool{{
+		Name: "echo", Namespace: "default",
+		Spec: agentv1alpha1.AgentToolSpec{
+			Type: "http",
+			HTTP: &agentv1alpha1.HTTPToolSpec{URL: "http://echo:9000", Method: "POST"},
+		},
+	}}
+	cfg, err := BuildConfig(a, tools, RenderOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "You are helpful.", cfg.SystemPrompt)
+	assert.Equal(t, "test-model", cfg.Model.Name)
+	assert.Equal(t, "http://llm:8000", cfg.Model.Endpoint)
+	assert.Equal(t, "anthropic", cfg.Model.Provider)
+	assert.Equal(t, "0.2", cfg.Model.Parameters.Temperature)
+	assert.Equal(t, int32(256), cfg.Model.Parameters.MaxOutputTokens)
+	require.Len(t, cfg.Tools, 1)
+	assert.Equal(t, "echo", cfg.Tools[0].Name)
+	assert.Equal(t, "http://echo:9000", cfg.Tools[0].Endpoint)
+	assert.Equal(t, "POST", cfg.Tools[0].Method)
+	assert.Equal(t, harness.Limits{MaxTurns: 3, MaxDurationSeconds: 60}, cfg.Harness)
+	// The API key is env-only, never rendered into the config file.
+	data, err := yaml.Marshal(cfg)
+	require.NoError(t, err)
+	assert.NotContains(t, string(data), "apiKey")
+}
+
+func TestBuildConfigToolFiltering(t *testing.T) {
+	a := testAgent()
+	disabled := false
+	tools := []*agentv1alpha1.AgentTool{
+		{Name: "on", Spec: agentv1alpha1.AgentToolSpec{Type: "http", HTTP: &agentv1alpha1.HTTPToolSpec{URL: "http://on"}}},
+		{Name: "off", Spec: agentv1alpha1.AgentToolSpec{Type: "http", Enabled: &disabled, HTTP: &agentv1alpha1.HTTPToolSpec{URL: "http://off"}}},
+		{Name: "denied", Spec: agentv1alpha1.AgentToolSpec{Type: "http", HTTP: &agentv1alpha1.HTTPToolSpec{URL: "http://denied"}}},
+	}
+	cfg, err := BuildConfig(a, tools, RenderOptions{DeniedTools: []string{"denied"}})
+	require.NoError(t, err)
+	require.Len(t, cfg.Tools, 1)
+	assert.Equal(t, "on", cfg.Tools[0].Name)
+
+	cfg, err = BuildConfig(a, tools, RenderOptions{AllowedTools: []string{"off"}})
+	require.NoError(t, err)
+	assert.Empty(t, cfg.Tools) // allowed but disabled
+}
+
+func TestBuildConfigBuiltinTool(t *testing.T) {
+	a := testAgent()
+	tools := []*agentv1alpha1.AgentTool{{
+		Name: "web-search", Namespace: "default",
+		Spec: agentv1alpha1.AgentToolSpec{Type: "builtin", Builtin: &agentv1alpha1.BuiltinToolSpec{Name: "web_search"}},
+	}}
+	cfg, err := BuildConfig(a, tools, RenderOptions{})
+	require.NoError(t, err)
+	require.Len(t, cfg.Tools, 1)
+	assert.Equal(t, "web_search", cfg.Tools[0].Name)
+	assert.Equal(t, BuiltinEndpoint("default", "web_search"), cfg.Tools[0].Endpoint)
+	assert.NotEmpty(t, cfg.Tools[0].InputSchema)
+}
+
+func TestBuildConfigUnsetLimits(t *testing.T) {
+	a := testAgent()
+	a.Spec.Harness.MaxTurns = nil
+	a.Spec.Harness.MaxDurationSeconds = nil
+	cfg, err := BuildConfig(a, nil, RenderOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, harness.Limits{}, cfg.Harness)
+}
+
+// policy.harness caps maxTurns at min(spec, policy) and records maxToolCalls.
+func TestBuildConfigPolicyCaps(t *testing.T) {
+	p3, p4, p5, p7 := int32(3), int32(4), int32(5), int32(7)
+	cases := []struct {
+		name         string
+		specTurns    *int32
+		policyTurns  *int32
+		policyTools  *int32
+		wantTurns    int32
+		wantToolCall int32
+	}{
+		{name: "policy caps spec", specTurns: &p5, policyTurns: &p3, wantTurns: 3},
+		{name: "spec below policy", specTurns: &p3, policyTurns: &p5, wantTurns: 3},
+		{name: "spec unset takes policy", policyTurns: &p4, wantTurns: 4},
+		{name: "policy unset keeps spec", specTurns: &p3, wantTurns: 3},
+		{name: "maxToolCalls recorded", specTurns: &p5, policyTurns: &p3, policyTools: &p7, wantTurns: 3, wantToolCall: 7},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := testAgent()
+			a.Spec.Harness.MaxTurns = tc.specTurns
+			cfg, err := BuildConfig(a, nil, RenderOptions{MaxTurns: tc.policyTurns, MaxToolCalls: tc.policyTools})
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantTurns, cfg.Harness.MaxTurns)
+			assert.Equal(t, tc.wantToolCall, cfg.Harness.MaxToolCalls)
+		})
+	}
+}
+
+func TestBuildConfigRendersCheckpointRecovery(t *testing.T) {
+	a := testAgent()
+	every := int32(2)
+	enabled := true
+	attempts := int32(7)
+	a.Spec.Harness.Context = &agentv1alpha1.HarnessContext{CheckpointEveryTurns: &every}
+	a.Spec.Harness.Recovery = &agentv1alpha1.HarnessRecovery{Enabled: &enabled, MaxAttempts: &attempts, Backoff: "linear"}
+	cfg, err := BuildConfig(a, nil, RenderOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, int32(2), cfg.Harness.CheckpointEveryTurns)
+	require.NotNil(t, cfg.Harness.Recovery.Enabled)
+	assert.True(t, *cfg.Harness.Recovery.Enabled)
+	assert.Equal(t, int32(7), cfg.Harness.Recovery.MaxAttempts)
+	assert.Equal(t, "linear", cfg.Harness.Recovery.Backoff)
+}
+
+func TestBuildConfigRecoveryUnset(t *testing.T) {
+	cfg, err := BuildConfig(testAgent(), nil, RenderOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, int32(0), cfg.Harness.CheckpointEveryTurns)
+	assert.Nil(t, cfg.Harness.Recovery.Enabled)
+	assert.Equal(t, int32(0), cfg.Harness.Recovery.MaxAttempts)
+	assert.Empty(t, cfg.Harness.Recovery.Backoff)
+}
+
+func TestBuildConfigRendersStreaming(t *testing.T) {
+	a := testAgent()
+	off := false
+	a.Spec.Harness.Streaming = &agentv1alpha1.HarnessStreaming{Enabled: &off, Protocol: "sse"}
+	cfg, err := BuildConfig(a, nil, RenderOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, cfg.Harness.Streaming.Enabled)
+	assert.False(t, *cfg.Harness.Streaming.Enabled)
+	assert.Equal(t, "sse", cfg.Harness.Streaming.Protocol)
+
+	// Unset streaming renders `streaming: {}` (omitempty keeps zero structs);
+	// the harness defaults (enabled, sse) apply to the empty object.
+	cfg, err = BuildConfig(testAgent(), nil, RenderOptions{})
+	require.NoError(t, err)
+	assert.Nil(t, cfg.Harness.Streaming.Enabled)
+	assert.Empty(t, cfg.Harness.Streaming.Protocol)
+	data, err := yaml.Marshal(cfg)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), "streaming: {}")
+}
+
+func TestBuildPodShape(t *testing.T) {
+	a := testAgent()
+	s := testSession()
+	pod := BuildPod(s, a, "agent-harness:test", "http://event-api:8082", "app.kubernetes.io/name", "agent-harness")
+	assert.Equal(t, "sess-harness", pod.Name)
+	assert.Equal(t, corev1.RestartPolicyOnFailure, pod.Spec.RestartPolicy)
+	assert.Equal(t, "sess-harness", pod.Spec.ServiceAccountName)
+	require.Len(t, pod.Spec.Containers, 1)
+	c := pod.Spec.Containers[0]
+	assert.Equal(t, "agent-harness:test", c.Image)
+	env := map[string]corev1.EnvVar{}
+	for _, e := range c.Env {
+		env[e.Name] = e
+	}
+	assert.Equal(t, "http://event-api:8082", env["EVENT_API_URL"].Value)
+	assert.Equal(t, "sess", env["AGENT_SESSION_NAME"].Value)
+	assert.Equal(t, "metadata.namespace", env["POD_NAMESPACE"].ValueFrom.FieldRef.FieldPath)
+	assert.Equal(t, "/etc/harness/config.yaml", env["AGENT_CONFIG_PATH"].Value)
+	// No apiKeySecretRef on the fixture agent: no API key env.
+	_, hasKey := env["AGENT_MODEL_API_KEY"]
+	assert.False(t, hasKey)
+	assert.Equal(t, "agent-harness", pod.Labels["app.kubernetes.io/name"])
+	assert.Equal(t, "sess", pod.Labels[SessionLabel])
+	// The agent label lets the AgentPolicy harness egress NP select this Pod.
+	assert.Equal(t, a.Name, pod.Labels["agent.managed.io/agent"])
+	require.Len(t, pod.Spec.Volumes, 1)
+	assert.Equal(t, "sess-harness-config", pod.Spec.Volumes[0].ConfigMap.Name)
+}
+
+func TestBuildPodAPIKeyEnv(t *testing.T) {
+	a := testAgent()
+	a.Spec.Model.APIKeySecretRef = &corev1.SecretKeySelector{
+		Name: "model-key",
+		Key:  "api-key",
+	}
+	pod := BuildPod(testSession(), a, "img", "url", "app.kubernetes.io/name", "agent-harness")
+	var key *corev1.EnvVar
+	for i := range pod.Spec.Containers[0].Env {
+		if pod.Spec.Containers[0].Env[i].Name == "AGENT_MODEL_API_KEY" {
+			key = &pod.Spec.Containers[0].Env[i]
+		}
+	}
+	require.NotNil(t, key)
+	require.NotNil(t, key.ValueFrom)
+	require.NotNil(t, key.ValueFrom.SecretKeyRef)
+	assert.Equal(t, "model-key", key.ValueFrom.SecretKeyRef.Name)
+	assert.Equal(t, "api-key", key.ValueFrom.SecretKeyRef.Key)
+}
+
+func TestBuildRoleGrantsUpdate(t *testing.T) {
+	role := BuildRole(testSession())
+	assert.Equal(t, "sess-harness", role.Name)
+	var sessions, status *rbacv1.PolicyRule
+	for i := range role.Rules {
+		switch role.Rules[i].Resources[0] {
+		case "agentsessions":
+			sessions = &role.Rules[i]
+		case "agentsessions/status":
+			status = &role.Rules[i]
+		}
+	}
+	require.NotNil(t, sessions)
+	require.NotNil(t, status)
+	// The Loop uses Update + Status().Update, not patch-only.
+	assert.Subset(t, sessions.Verbs, []string{"get", "list", "watch", "update", "patch"})
+	assert.Subset(t, status.Verbs, []string{"get", "update", "patch"})
+	// Least privilege: name-scoped rules (list/watch ignore resourceNames).
+	assert.Equal(t, []string{"sess"}, sessions.ResourceNames)
+	assert.Equal(t, []string{"sess"}, status.ResourceNames)
+}

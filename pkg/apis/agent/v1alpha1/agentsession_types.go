@@ -49,6 +49,10 @@ const (
 	// is current. False means the last write failed or is pending; the 30s
 	// retry re-attempts it even when status.lastCheckpointID is already set.
 	ConditionCheckpointReady = "CheckpointReady"
+	// ConditionHarnessFailed reports a crash-looping harness Pod (non-zero
+	// exit in CrashLoopBackOff). True holds the session phase Failed until
+	// the Pod recovers; set by the harness controller.
+	ConditionHarnessFailed = "HarnessFailed"
 )
 
 type AgentSessionSpec struct {

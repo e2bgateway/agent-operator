@@ -36,7 +36,7 @@ type QuotaList struct {
 	// concurrentSessions limits event-mode sessions in active phases.
 	// +optional
 	ConcurrentSessions int64 `json:"concurrentSessions,omitempty"`
-	// harnessPods limits harness Pods (enforcement arrives with phase 3).
+	// harnessPods limits active harness Pods (enforced at Pod creation).
 	// +optional
 	HarnessPods int64 `json:"harnessPods,omitempty"`
 	// sandboxes limits Sandbox objects (enforcement arrives with phase 4).

@@ -44,6 +44,12 @@ const (
 	DefaultPort = 8082
 	// DefaultNamespace is the fallback target namespace.
 	DefaultNamespace = "agent-system"
+	// HarnessPeerName is the app.kubernetes.io/name value identifying
+	// platform-harness pods, admitted to event-api from any session namespace.
+	HarnessPeerName = "agent-harness"
+	// DefaultPeerLabelKey is the default pod-label key for both the operator
+	// and harness NP peers; harnessctrl renders it on harness pods.
+	DefaultPeerLabelKey = "app.kubernetes.io/name"
 	// defaultReapplyInterval is the drift-correction re-apply period.
 	defaultReapplyInterval = 5 * time.Minute
 
@@ -88,6 +94,12 @@ type Options struct {
 	// cmd/operator sets it from POD_NAMESPACE. Empty defaults to Namespace
 	// (the default deployment co-locates operator and event-api).
 	PeerNamespace string
+	// HarnessPeerLabelKey/HarnessPeerLabelValue identify platform-harness
+	// pods, admitted from any session namespace (they run next to sessions,
+	// not next to the operator). Defaults: app.kubernetes.io/name /
+	// agent-harness — the label PR2b renders on harness pods.
+	HarnessPeerLabelKey   string
+	HarnessPeerLabelValue string
 }
 
 func (o Options) withDefaults() Options {
@@ -104,13 +116,19 @@ func (o Options) withDefaults() Options {
 		o.Port = DefaultPort
 	}
 	if o.PeerLabelKey == "" {
-		o.PeerLabelKey = "app.kubernetes.io/name"
+		o.PeerLabelKey = DefaultPeerLabelKey
 	}
 	if o.PeerLabelValue == "" {
 		o.PeerLabelValue = "agent-operator"
 	}
 	if o.PeerNamespace == "" {
 		o.PeerNamespace = o.Namespace
+	}
+	if o.HarnessPeerLabelKey == "" {
+		o.HarnessPeerLabelKey = DefaultPeerLabelKey
+	}
+	if o.HarnessPeerLabelValue == "" {
+		o.HarnessPeerLabelValue = HarnessPeerName
 	}
 	return o
 }
@@ -276,16 +294,8 @@ func desiredDeployment(opts Options) *appsv1.Deployment {
 }
 
 // desiredIngressNetworkPolicy restricts event-api ingress to the configured
-// operator pods (PeerLabelKey=PeerLabelValue, default
-// app.kubernetes.io/name=agent-operator) in PeerNamespace, on the listen
-// port only. The peer identity is configurable because helm's operator pod
-// label follows nameOverride and --event-api-namespace may differ from the
-// operator's own namespace; a hardcoded same-namespace peer would silently
-// block operator→event-api on NP-enforcing CNIs. The Event API has no
-// authentication until Phase 4 capability tokens; this NP is the network
-// boundary until then. Note: kindnetd does not enforce NetworkPolicies, and
-// kubectl/client-go port-forward traverses the kubelet, so neither is
-// affected by this NP.
+// operator pods in PeerNamespace plus platform-harness pods in any session
+// namespace, on the listen port only (the pre-Phase-4 network boundary).
 func desiredIngressNetworkPolicy(opts Options) *networkingv1.NetworkPolicy {
 	labels := map[string]string{"app.kubernetes.io/name": Name}
 	tcp := corev1.ProtocolTCP
@@ -305,6 +315,13 @@ func desiredIngressNetworkPolicy(opts Options) *networkingv1.NetworkPolicy {
 					NamespaceSelector: &metav1.LabelSelector{
 						MatchLabels: map[string]string{"kubernetes.io/metadata.name": opts.PeerNamespace},
 					},
+				}, {
+					// Harness pods run in session namespaces: the empty
+					// namespace selector admits the harness label cluster-wide.
+					PodSelector: &metav1.LabelSelector{
+						MatchLabels: map[string]string{opts.HarnessPeerLabelKey: opts.HarnessPeerLabelValue},
+					},
+					NamespaceSelector: &metav1.LabelSelector{},
 				}},
 				Ports: []networkingv1.NetworkPolicyPort{{
 					Protocol: &tcp,

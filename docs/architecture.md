@@ -109,10 +109,17 @@ pkg/
   runtime/         runtime-contract HTTP client + protocol adapter registry
                    (legacy-http/a2a/agentscope/custom), async JobRegistry,
                    runtimeRef/target resolution
+  harness/         platform-harness agent loop (event-driven turns, tool
+                   calls, limits/pause/completion) + runtime config loader
+  harnessctrl/     per-session harness Pod + identity + config reconciler
+                   (spec.harness; session ownerRef cascade)
+  modeladapter/    Anthropic-compatible messages client (parameters,
+                   tool_use) for the harness
   mockruntime/     in-process reference runtime for tests
   mocka2a/         in-process A2A v0.3 JSON-RPC mock for tests
   mockagentscope/  in-process agentscope Agent API SSE mock for tests
   mockcustom/      in-process custom-contract mock for tests
+  mockllm/         in-process mock Anthropic messages gateway for tests
   sdk/             SEPARATE MODULE: Go client SDK — sessions/tasks via
                    pkg/client, events via the Event API (HTTP/SSE)
   toolserver/      tool handlers (bash/read/write/edit/glob/grep/web-fetch/
@@ -174,15 +181,15 @@ controller behavior yet — the full list is in
 
 | Kind | Purpose | Key status |
 | --- | --- | --- |
-| ManagedAgent | agent workload definition (image, model, tools, sandbox, storage, policyRef, environmentRef, sessionDefaults, runtimeRef; harness, systemPromptRef/quotaRef reserved) | phase, readyReplicas, currentRevision, conditions (incl. RuntimeReady); harness/environment/endpoints summaries reserved |
+| ManagedAgent | agent workload definition (image, model, tools, sandbox, storage, policyRef, environmentRef, sessionDefaults, runtimeRef, harness inline image/limits + context/recovery/streaming; harness context.compaction, systemPromptRef/quotaRef reserved) | phase, readyReplicas, currentRevision, conditions (incl. RuntimeReady, HarnessReady), harness summary; environment/endpoints summaries reserved |
 | AgentRuntime | reusable runtime description: protocol (legacy-http/a2a/agentscope/custom), pod port or external endpoint (exactly one), per-protocol options, timeoutSeconds | conditions (Ready), observedGeneration |
 | AgentTool | tool registry entry: http / mcp / shell / builtin; enabled, approvalPolicy; version/capability/execution/audit recorded (capability/execution/audit not yet enforced) | ready, InvalidSpec condition; builtin policies rendered to toolserver config |
 | AgentTask | one-shot task: input (opaque RawExtension), retry, timeout, callback, environmentRef, execution (legacy / append-to-session / create-session, interrupt) | phase (Pending/Running/Succeeded/Failed/Timeout), attempts, output, usage, event pointers as output for session modes, conditions (QuotaExceeded/SessionNotRunning/EnvironmentNotReady/…) |
 | AgentSession | dual-track: legacy PVC continuity (Active/Idle) + event-mode state machine opted into via environmentRef/execution, driven by desiredState (Running/Paused/Cancelled/Completed); runtimeRef overrides the agent's runtime for bound tasks | phase (Pending/Starting/Running/Paused/Resuming, recoverable Failed, terminal Cancelled/Completed/Expired), sandbox (name/phase/endpoint), event pointers (sessionID/eventSequence/lastEventID/lastCheckpointID), usage, expiryTime snapshot, lastPauseTime/activityRevision/pauseActivityRevision/initialMessageEnqueuedTime markers, conditions (incl. EventStoreReady) |
 | AgentEnvironment | reusable execution environment: mode, sandbox templateRef, network boundary (allowedCIDRs enforced, allowedDomains recorded), lifecycle (idleTimeout/maxLifetime/cleanupPolicy); credentials/filesystem/resources recorded | phase (Ready/Degraded), sandboxTemplateReady, networkPolicyReady, conditions |
 | AgentRevision | immutable spec snapshot `<agent>-rev-<n>` (full ManagedAgentSpec JSON — new spec fields are covered automatically) | hash-deduplicated, pruned to revisionHistoryLimit |
-| AgentPolicy | selector + allowedTools whitelist + deniedTools + CIDR egress rules; allowedEgressDomains/session/harness/credentials/approvals recorded | appliedAgents; NetworkPolicies rendered |
-| AgentQuota | namespace budgets named `default`: agents/concurrentTasks/tokensPerDay/gpu/sessions/concurrentSessions enforced; harnessPods/sandboxes/toolCallsPerHour/eventsPerSession/storageBytes/estimatedCostPerDay recorded | usage accounting (30s aggregation) |
+| AgentPolicy | selector + allowedTools whitelist + deniedTools + CIDR egress rules + harness caps (allowedImages/maxTurns/maxToolCalls enforced); allowedEgressDomains/session/credentials/approvals recorded | appliedAgents; NetworkPolicies rendered |
+| AgentQuota | namespace budgets named `default`: agents/concurrentTasks/tokensPerDay/gpu/sessions/concurrentSessions/harnessPods enforced; sandboxes/toolCallsPerHour/eventsPerSession/storageBytes/estimatedCostPerDay recorded | usage accounting (30s aggregation) |
 
 API conventions are enforced by kube-api-linter (`.golangci-kal.yml`, 15/17
 prom-op linters). Documented exemptions: `nobools` (AgentToolSpec.Enabled
@@ -210,13 +217,19 @@ Reconcile order (`controller.go`):
 3. **Policy resolution** — `spec.policyRef` supplies AllowedTools /
    DeniedTools / OutputFilter / ResourceCaps. A missing policy imposes no
    constraints (no condition surfaced).
-4. **Creation-only quota gate** — only agents without a StatefulSet yet
-   consume quota (`CheckQuota(addAgents=0, addTasks=0)`: the agent already
-   exists in the aggregation). Existing agents keep reconciling over budget.
-   Denied → Degraded + QuotaExceeded, 30s requeue.
-5. **Children** — ConfigMap (runtime config) and session PVC via
-   CreateOrUpdate (PVC spec is immutable: populated only on create);
-   StatefulSet and both Services (headless + ClusterIP) via server-side apply
+4. **Creation-only quota gate** — only agents without a revision yet
+   (`status.currentRevision` unset and no AgentRevision retained) consume
+   quota (`CheckQuota(addAgents=0, addTasks=0)`: the agent already exists in
+   the aggregation). Admitted agents — image or harness-only — keep
+   reconciling over budget. Denied → Degraded + QuotaExceeded, 30s requeue.
+5. **Children** — ConfigMap (runtime config) always; harness-only agents
+   (no `spec.image`) stop here plus revisions — no runtime workload.
+   Removing `spec.image` from an image+harness agent deletes the orphaned
+   runtime children (StatefulSet, both Services, session PVC); the harness
+   ConfigMap and revisions stay.
+   Otherwise session PVC via CreateOrUpdate (PVC spec is immutable:
+   populated only on create); StatefulSet and both Services (headless +
+   ClusterIP) via server-side apply
    (field manager `agent-operator`, force ownership) so API-server defaults
    survive and steady-state reconciles issue no full-spec updates. A resolved
    pod-mode AgentRuntime (`spec.port`) additively exposes the protocol port
@@ -231,7 +244,9 @@ Reconcile order (`controller.go`):
    annotation restores a snapshot's spec and clears the annotation in the
    same Update.
 7. **Status** — phase Ready when `readyReplicas == spec.replicas` AND the
-   RuntimeReady gate passes, else Pending. With `spec.runtimeRef` set, the
+   RuntimeReady gate passes, else Pending; harness-only agents have
+   readyReplicas 0 and gate Ready on HarnessReady instead. With
+   `spec.runtimeRef` set, the
    referenced AgentRuntime must resolve and be Ready (condition
    `RuntimeReady`, reason RuntimeNotReady otherwise); without a ref the
    condition is absent. AgentRuntime changes wake referencing agents
@@ -619,8 +634,8 @@ governed dispatch: it resolves the named AgentSession (auto-creating an
 event-mode session when absent), submits the prompt as a session-bound
 AgentTask in the **default dispatch mode**, waits for the terminal phase,
 and prints `status.output`. It does NOT use append-to-session — that mode
-only stores a `user.message` event until Phase 3 and never reaches the
-runtime. Auto-created sessions stay Pending without an environmentRef, and
+stores a `user.message` event for the platform harness to answer (Phase 3)
+instead of dispatching a runtime task. Auto-created sessions stay Pending without an environmentRef, and
 each auto-create yields a fresh generated-name session (no cross-call
 continuity).
 
@@ -663,7 +678,10 @@ SearXNG via optional Secret/ConfigMap env refs; unconfigured → 503.
   `eventapi.Renderer` and injects
   `events.NewHTTPStore("http://agent-event-api.<ns>.svc:<port>")` into the
   session/task reconcilers. Invalid backend, postgres without a DSN Secret,
-  or a malformed `--event-api-peer-label` exit at startup.
+  or a malformed `--event-api-peer-label` exit at startup. With the store
+  enabled the manager also registers `harnessctrl.Reconciler` (per-session
+  harness Pods, §11) and passes `--harness-image` + event-store presence to
+  the agent reconciler for `HarnessReady`.
 
 ## 8. Deployment
 
@@ -692,17 +710,20 @@ storage), `dsnSecret` (Secret with key `dsn`, required for postgres), and
 `--event-store-dsn-secret`, `--event-api-disabled`, plus
 `--event-api-peer-label` (key=value operator pod label allowed ingress by the
 rendered NetworkPolicy; the chart wires it from the same name helper as the
-operator pod labels, honoring nameOverride). The memory backend keeps events
-in-process and offloaded payloads on an emptyDir: a single replica on one
-node — Pod restart loses events; use postgres for anything durable.
+operator pod labels, honoring nameOverride). Harness runtime: `harness.image`
+values feed `--harness-image`, the default image for agents whose
+`spec.harness.image` is empty (kind e2e overrides to `agent-harness:dev`).
+The memory backend keeps events in-process and offloaded payloads on an
+emptyDir: a single replica on one node — Pod restart loses events; use
+postgres for anything durable.
 
 ## 9. Testing strategy
 
 | Layer | Tooling | Scope |
 | --- | --- | --- |
 | Unit | go test | pure builders, dispatch logic, tool handlers, goruntime/metrics, session cleanup finalizer (delete/retain/CRD-absent/transient-error); runtime adapters + JobRegistry + protocol mocks, SDK (separate module), query-cli; events: shared store contract suite (memory always; postgres gated on EVENTS_POSTGRES_DSN), append-if-absent/replay, redaction, size limits + offload, HTTPStore (against a real httptest handler), event-api handler, eventapi singleton renderer |
-| Integration | envtest (setup-envtest; Makefile default 1.33.x, CI 1.37.x) | reconcilers against a real API server; sandbox status driven by hand; suites: pkg/agent, pkg/tool, pkg/task, pkg/governance, pkg/apiscompat (CRD schema: session, task/tool, agentruntime, environment, validation hardening), pkg/environment (gates, degraded → recovery, NP ownership/TOCTOU), pkg/eventapi (singleton rendering, ingress NP, image pinning), pkg/agentruntime (Ready condition, watches); session event-mode lifecycle (Starting → Running, pause/resume, cancel-over-quota, admission retention, expiry snapshot, reference loss) + task dispatch gating / session sandbox reuse / environmentRef template source; session lifecycle events + initialMessage enqueue + status pointers + EventStoreReady failure/recovery + retention sweep (running/terminal); task session modes (append-to-session/create-session/interrupt); runtimeRef dispatch (pod + external modes, annotation survival, assistant.message) |
-| e2e | kind + helm install + real images | 14 tests: task, session, pod-loss recovery, builtin tools, file tools, rollback, quota, sandboxed task, MCP adapter, event-mode (environment + session → Running on the real agent-sandbox controller; sandbox Pod environment label matched by the `<env>-egress` NetworkPolicy podSelector; event-api append/list/SSE via in-process port-forward; append-to-session task; pause/resume with lifecycle events in the store; initialMessage enqueued as user.message; desiredState=Completed → session.completed), native runtime dispatch (pod-mode legacy-http runtimeRef; external a2a/agentscope/custom runtimes on plain mock-runtime Deployments, assistant.message in the event store; custom fail injection → Failed) |
+| Integration | envtest (setup-envtest; Makefile default 1.33.x, CI 1.37.x) | reconcilers against a real API server; sandbox status driven by hand; suites: pkg/agent, pkg/tool, pkg/task, pkg/governance, pkg/apiscompat (CRD schema: session, task/tool, agentruntime, environment, validation hardening), pkg/environment (gates, degraded → recovery, NP ownership/TOCTOU), pkg/eventapi (singleton rendering, ingress NP, image pinning), pkg/agentruntime (Ready condition, watches), pkg/harnessctrl (per-session harness Pod/identity/config, terminal/delete cleanup, steady-state UID, HarnessReady); session event-mode lifecycle (Starting → Running, pause/resume, cancel-over-quota, admission retention, expiry snapshot, reference loss) + task dispatch gating / session sandbox reuse / environmentRef template source; session lifecycle events + initialMessage enqueue + status pointers + EventStoreReady failure/recovery + retention sweep (running/terminal); task session modes (append-to-session/create-session/interrupt); runtimeRef dispatch (pod + external modes, annotation survival, assistant.message) |
+| e2e | kind + helm install + real images | 16 tests: task, session, pod-loss recovery, builtin tools, file tools, rollback, quota, sandboxed task, MCP adapter, event-mode (environment + session → Running on the real agent-sandbox controller; sandbox Pod environment label matched by the `<env>-egress` NetworkPolicy podSelector; event-api append/list/SSE via in-process port-forward; append-to-session task; pause/resume with lifecycle events in the store; initialMessage enqueued as user.message; desiredState=Completed → session.completed), native runtime dispatch (pod-mode legacy-http runtimeRef; external a2a/agentscope/custom runtimes on plain mock-runtime Deployments, assistant.message in the event store; custom fail injection → Failed), platform harness (manual round-trip; operator-provisioned harness-only agents: streaming deltas internal-only, sync reply, restart-from-checkpoint recovery, interrupt pause/resume, policy allowedImages and harnessPods quota) |
 
 The event-mode kind scenarios cover what envtest cannot: real sandbox Pod
 labels built by the upstream controller from the operator-merged podTemplate,
@@ -722,7 +743,7 @@ uploaded to the Security tab even when findings fail the scan),
 `.github/workflows/cspell.json`), **stale** (60/120/180-day issue/PR
 housekeeping), **automerge-dependabot** (minor/patch auto-approve +
 auto-merge; requires the repo's allow_auto_merge setting), **publish**
-(four images → ghcr.io/e2bgateway, cosign keyless signing by digest; v*
+(five images → ghcr.io/e2bgateway, cosign keyless signing by digest; v*
 tags publish version + :latest, main/release-* publish sha-<short> only)
 and **release** (on release creation: upload bundle.yaml + packaged helm
 chart tgz; the tgz name follows Chart.yaml `version`, currently 0.1.0,
@@ -763,8 +784,10 @@ idempotencyKey/payload/visibility/redaction) and `Checkpoint`
 covers session lifecycle, user/assistant messages, tool calls (incl.
 approval events), sandbox and harness events. `assistant.message` is
 produced by the task controller on runtimeRef task success when the runtime
-still resolves (§4); constants for not-yet-produced types
-(assistant.thinking/tool/harness) exist for forward compatibility.
+still resolves (§4) and by the platform harness (§11 Platform harness);
+the harness also produces assistant.thinking.started/completed,
+assistant.delta (streaming chunks), tool.call.* and harness.started.
+Approval events are not produced yet.
 
 The eight-method `EventStore` contract (`store.go`):
 
@@ -931,9 +954,9 @@ clients advance past fully-filtered pages); the SSE handler skips
 non-matching backlog/live frames while advancing its cursor, so delivered
 id values may gap — the id line stays authoritative. Get by ID is
 intentionally unfiltered (direct reference).
-No producer emits `internal` events yet (harness, PR2), so the default
-changes no observable behavior today; this is a read filter, not access
-control — authentication remains Phase 4.
+The platform harness produces `internal` events (thinking/tool/harness),
+so the user-only default now hides real traffic from external readers;
+this is a read filter, not access control — authentication remains Phase 4.
 
 Retention boundaries (`DeleteOlderThan`, consumed by the session
 controller's per-pass sweep — see Session lifecycle events): deletion
@@ -956,14 +979,15 @@ still applies) — a declared boundary.
 No authentication until Phase 4 (capability tokens); the rendered
 `agent-event-api-ingress` NetworkPolicy is the boundary until then — the
 DELETE events route is a destructive surface under that same NP-only
-boundary. Only
-pods carrying the configured operator label
+boundary. Pods carrying the configured operator label
 (`--event-api-peer-label`, default `app.kubernetes.io/name=agent-operator`)
 in the configured peer namespace (the operator's own POD_NAMESPACE, which
-may differ from `--event-api-namespace`) may reach the listen port/TCP.
-kindnetd does not enforce NetworkPolicies, and kubectl/client-go port-forward
-traverses the kubelet, so neither is affected by this NP. External clients
-need port-forward until Phase 4.
+may differ from `--event-api-namespace`), plus platform-harness pods
+(`app.kubernetes.io/name=agent-harness`) in any session namespace, may reach
+the listen port/TCP. kind >= v0.24 enforces NetworkPolicies by default
+(kube-network-policies in kindnet); kubectl/client-go port-forward traverses
+the kubelet and is unaffected by this NP. External clients need port-forward
+until Phase 4.
 
 `cmd/event-api` flags: `--bind-address` (:8082), `--store-backend`
 (memory|postgres), `--store-dsn` / `--store-dsn-file` (mounted Secret),
@@ -1077,7 +1101,10 @@ latest-wins with the controller's lifecycle anchors, so `CheckpointReady` /
 `lastCheckpointID` describe the controller's last write, not exclusive
 ownership.
 Failure is best-effort and never demotes the phase; Events==nil/legacy skips
-it. Harness conversation-state checkpoints (`checkpointEveryTurns`) remain PR2.
+it. The harness also writes conversation-state checkpoints (`harness_<UID>_<turn>`,
+`checkpointEveryTurns`) into the same latest-wins slot; harness recovery reads
+only `harness_` IDs, so a lifecycle anchor written afterwards supersedes the
+harness checkpoint and recovery falls back to a fresh start (§11).
 
 Retention (`sweepRetention` in `session_lifecycle.go`): with
 `spec.retention.eventRetentionSeconds` set, every event-mode pass — including
@@ -1101,7 +1128,25 @@ enumeration).
 ### Task session modes
 
 - `append-to-session` appends a `user.message` (idempotency key `task:<UID>`,
-  correlationId = task name, payload = the opaque task input).
+  correlationId = task name, payload = the opaque task input). With the
+  session's `execution.mode=sync` the task then stays Running (SyncWaiting
+  condition, 1s requeue poll) until the `assistant.message` correlated to
+  that event lands; the output gains `assistantMessage`/`assistantEventId`/
+  `assistantSequence`. The FIRST correlated reply wins: in a multi-turn tool
+  loop the task may return intermediate turn text, not the final answer. The
+  wait is bounded (60s from the store-assigned user.message timestamp,
+  restart-safe; store/operator clock skew shifts the effective wait) and
+  expiry fails the task terminally (TaskFailed "sync execution timed out ...
+  awaiting assistant reply"). A reply STORED after the trigger deadline is
+  rejected (store clocks on both sides); one stored before expiry still
+  succeeds when read after a restart. If store reads keep failing AFTER
+  SyncWaiting is recorded, the condition's age (not the trigger timestamp)
+  enforces the bound so an outage cannot suspend it; a read failure before the
+  condition exists has no deadline yet — only controller backoff.
+  A create-session task reusing a sync
+  `<task>-sess` resolves that name on the wait fast path (it carries no
+  sessionRef). asynchronous (default) succeeds on the stored event,
+  unchanged.
 - `create-session` first provisions `<task>-sess` (no ownerRef — it outlives
   the task; CEL forbids sessionRef for this mode; names over 63 chars are
   deterministically truncated with an fnv-1a hash suffix; an existing session
@@ -1113,9 +1158,14 @@ enumeration).
   (whole input verbatim otherwise). The session controller also enqueues
   `input.initialMessage` as `user.message` (key `initial:<UID>`) at first
   Running, so both the `task:<UID>` and `initial:<UID>` messages exist;
-  consumers dedupe semantically (harness, Phase 3).
+  the harness collapses consecutive identical user messages when it
+  replays the conversation. Each still drives its own turn (replay collapses
+  only the text): with `maxTurns=1` the first wake consumes the limit, so a
+  sync create-session task can time out waiting for its own correlated reply
+  — dispatch dedup that preserves the task correlation is a follow-up.
 - `interrupt` appends `session.interrupted` (key `interrupt:<UID>`) and sets
-  desiredState=Paused (conflict-retried). Gate: Running or Paused
+  desiredState=Paused (conflict-retried); the harness observes either signal
+  mid-turn and cancels the in-flight model call (§11). Gate: Running or Paused
   (interrupting an already-paused session is a no-op success); a legacy
   session is refused with "session is not event-mode". A session with
   `execution.interruptible=false` fails the interrupt task terminally
@@ -1128,9 +1178,257 @@ These tasks never dispatch to a runtime: they succeed once the event is
 durably stored, with `{eventId, sequence, sessionRef}` as output
 (+`sessionName` for create-session, `{"interrupted":true}` for interrupt).
 Quota admission and the Running/idle-wake session gate still apply; a session
-without an assigned `status.sessionID` requeues SessionNotRunning. Harness
-consumption of events (assistant/tool event production, checkpoints) arrives
-with Phase 3; a harness completes a session via `desiredState=Completed`.
+without an assigned `status.sessionID` requeues SessionNotRunning. The
+platform harness (below) consumes these events and completes a session via
+`desiredState=Completed` when its limits are hit.
+
+### Platform harness (`pkg/harness`, Phase 3)
+
+The harness is the platform-managed agent loop: one `Loop.Run` per session
+(`Namespace` + `SessionName`), talking to the event store (`events.EventStore`,
+in practice `HTTPStore`), the Kubernetes API (in-cluster client) and an
+Anthropic-compatible model endpoint (`modeladapter.Client`; `pkg/mockllm`
+is the test gateway).
+
+- **Config** (`LoadConfig`, YAML at `AGENT_CONFIG_PATH`): the pkg/agent
+  runtime config shape (systemPrompt, tools with name/endpoint/inputSchema)
+  plus `model` (name/endpoint/provider/parameters — a bare model name string
+  is also accepted) and `harness.maxTurns`/`maxDurationSeconds` (0 =
+  unlimited), `harness.checkpointEveryTurns` and `harness.recovery`
+  (enabled/maxAttempts/backoff). `AGENT_MODEL_ENDPOINT`/`NAME`/`API_KEY`
+  override the file; the API key is env-only and sent only over https
+  (loopback HTTP stays available for local mocks; plaintext redirect hops
+  are refused).
+- **Startup**: resolve the session (wait for `status.sessionID`), append
+  `harness.started` once (internal, key `harness-started:<UID>`), then catch
+  up the stream from sequence 0 — `status.eventSequence` may already point
+  past the initial `user.message` — and Subscribe from the last processed
+  sequence. Skipped Subscribe deliveries are backfilled via Read after each
+  turn and on resume.
+- **Restart semantics**: every harness `assistant.message`/`tool.call.result`
+  carries `correlationId` = the triggering user.message's eventId; catch-up
+  and backfill drive only user.messages with no correlated harness reply, so
+  a restart never re-drives completed turns or re-POSTs a tool whose result
+  (or correlated reply) already landed, and a message arriving mid-turn is
+  never misattributed to another turn's reply. The turn counter is seeded
+  from existing harness idempotency keys, so new turns never collide with
+  pre-restart keys. A `tool.call.result` marks its message answered even if
+  the turn crashed before the final model call — recovery does not re-drive,
+  and therefore never completes, a turn that crashed mid-tool after its
+  result landed (a normal pause/interrupt after a tool result has the same
+  effect: no final reply on resume). Two crash windows sit outside that
+  guard: a stop after the assistant text is stored but before its requested
+  tools run (the text marks the trigger answered, so restart skips the
+  tools), and a stop after a tool POST succeeds but before its
+  `tool.call.result` is stored (the trigger looks unanswered, so recovery
+  may re-POST). Side-effecting tool endpoints need their own idempotency
+  protection; durable invocation identity is a follow-up. Replay keeps
+  correlated replies attached to their triggering message even when a newer
+  user message arrived mid-turn; a turn's replay is bounded at its triggering
+  message, so a later unanswered user message (and its reply) is excluded from
+  the current turn's context — it still gets its own turn — while checkpoint
+  snapshots replay the full stream unbounded. Across a checkpoint prefix boundary, replies
+  correlated to a PREFIX user message land at the tail (the prefix carries
+  no EventIDs to re-attach the thread).
+- **Checkpoints + recovery** (`checkpoint.go`): every
+  `harness.checkpointEveryTurns` model turns the loop snapshots the full
+  conversation (`[]modeladapter.Message` + turn count + covered sequence) via
+  `CreateCheckpoint` under `harness_<UID>_<turn>` and emits
+  `harness.checkpointed` (internal, key `harness-checkpointed:<UID>:<turn>`).
+  On startup with `harness.recovery.enabled` (default true) it reads the
+  latest checkpoint: a `harness_` ID restores the conversation prefix, turn
+  counter and stream cursor (Subscribe resumes from `checkpoint.sequence`),
+  emits `harness.recovered` (internal, key
+  `harness-recovered:<UID>:<checkpointSequence>:<attempt>`) and replays only
+  events after the checkpoint — so retention-deleted history survives. The
+  checkpoint slot is shared latest-wins with the session controller's
+  lifecycle anchors (`ckpt_<UID>_<phase>`): recovery reads only `harness_`
+  IDs, so an anchor written after a harness checkpoint supersedes it and
+  recovery falls back to a fresh start (if retention has since removed the
+  covered events, that conversation is no longer recoverable — separate
+  checkpoint storage is a follow-up); an unreadable or invalid checkpoint
+  state (bad JSON, negative turns/sequence, state/checkpoint sequence
+  mismatch, turns without messages) logs and starts fresh too — the slot is
+  client-writable, so corruption never wedges the session. A terminal
+  session skips recovery entirely (no backoff, no `harness.recovered`). Recovery
+  attempts are counted from `harness.recovered` events after the checkpoint's
+  sequence (the current crash loop only): a healthy recovery followed by a
+  new checkpoint resets the budget, and the checkpoint sequence in the
+  recovered-event key keeps the new loop's events from deduping against the
+  old loop's. Before each restore the loop sleeps a `backoff`-scaled delay
+  (exponential doubling or linear, base 250ms, capped 5s). At `maxAttempts`
+  (default 5) it appends `session.failed` (user visibility, key
+  `harness-failed:<UID>`, best-effort with a bounded 30s retry budget so a
+  store outage cannot block the exit) and returns a terminal error, exiting
+  non-zero with desiredState unchanged. The Pod's restartPolicy OnFailure
+  supplies the restart + Kubernetes CrashLoopBackOff on top, and the operator
+  surfaces the failure as session phase Failed (see Operator wiring below).
+- **Turns**: each `user.message` replays the conversation (user/assistant
+  messages, all visibilities; `{"message":...}` or `{"prompt":...}` payloads;
+  consecutive identical user messages collapse) and calls the model. Each
+  model call is one turn: it touches session activity
+  (`lastActiveTime` + `activityRevision++`, conflict-retried, UID-guarded),
+  appends `assistant.thinking.completed` (internal, key
+  `harness-thinking:<UID>:<turn>`) when thinking is non-empty and
+  `assistant.message` (user visibility, key `harness-assistant:<UID>:<turn>`,
+  payload `{message, model}`, correlationId = the triggering user.message's
+  eventId) when text is non-empty. Appends retry with backoff; the
+  idempotency keys dedupe.
+- **Streaming**: with `harness.streaming.enabled` (default true) the session
+  `streamProtocol` overrides the config default and the effective protocol
+  must be `sse` (the only enum); the model call is `POST /v1/messages` with
+  `stream:true`; each SSE
+  text/thinking chunk appends `assistant.delta` (internal, key
+  `harness-delta:<UID>:<turn>:<n>`, payload `{kind, delta, model}`,
+  correlationId = trigger) and the first thinking chunk also appends
+  `assistant.thinking.started` (internal, key
+  `harness-thinking-started:<UID>:<turn>`). The final
+  thinking.completed/assistant.message events are unchanged; disabled
+  streaming keeps the non-streaming path byte-identical. Delta keys seed
+  the turn counter on restart; deltas never mark a message answered.
+  Default-on streaming appends one internal `assistant.delta` per SSE chunk,
+  so event volume scales with response length — disable it for
+  volume-sensitive deployments.
+- **Tool loop**: `tool_use` blocks POST the configured tool endpoint
+  (flattened input + `sessionId`, the runtime tool-call convention; the
+  sessionId is assigned after the argument copy so model arguments cannot
+  reroute the call to another session). `mcp`-type tools dispatch as a
+  JSON-RPC `tools/call` request instead, and a protocol error or `isError`
+  result is reported as a tool failure. Events append
+  `tool.call.started`/`tool.call.result` (internal, keys
+  `harness-tool-{started,result}:<UID>:<turn>:<toolUseId>`, correlationId =
+  the triggering user.message's eventId) and feed the result back as the
+  next user message; the model's own reply text stays in context ahead of
+  the feedback. The result payload carries the full result/error plus a
+  bounded `summary` (256 runes, `...`-truncated). Configured tools are
+  approval-free; approval events are not produced. Unknown tools and HTTP
+  failures feed an error result back instead of aborting. The loop runs
+  until the model replies without tools or a limit is hit. Within a turn
+  the tool context is in-memory; across turns replay carries user/assistant
+  text only — full `tool_use`/`tool_result` block fidelity is a follow-up
+  (adapter Message extension).
+- **Limits and completion**: `maxTurns`, `maxToolCalls` (per wake; at the
+  cap remaining tool calls of the turn are dropped) and `maxDurationSeconds`
+  (active processing time only — paused time never counts; the remaining
+  budget also deadlines a pending model call and bounds append retries, so a
+  hanging endpoint or a sustained store outage during a run completes the
+  session at expiry rather than keeping it Running — an already-running tool
+  POST still finishes durably; a startup checkpoint read error exits for Pod
+  restart and a corrupt checkpoint starts fresh — neither is budget
+  completion) set
+  `spec.desiredState=Completed` via Update (implicit resourceVersion lock,
+  conflict-retried, UID-guarded; the owner's Cancelled/Completed intent
+  wins) and exit. Shutdown (Pod deletion/roll/restart, ctx cancel) leaves the
+  session Running so a restarted harness recovers the conversation —
+  completion is driven only by the limits or the owner's desiredState. A
+  plain assistant reply leaves the session Running awaiting the next
+  `user.message` — the harness never completes on idle.
+- **Pause/cancel/interrupt**: `desiredState=Paused` stops consumption
+  between turns. Observed mid-turn (state poll or a `session.interrupted`
+  event, same cadence) it cancels the in-flight model call via context,
+  snapshots a conversation checkpoint (`harness.checkpointed`) and pauses
+  cleanly; every queued tool call of the current model response finishes
+  first (no half-executed tool; pause latency scales with tool count). A
+  pause after a tool result landed leaves the message answered — resume
+  produces no final reply for it (the mid-tool caveat above). Resume
+  backfills the stream and re-drives only unanswered messages — the
+  interrupted turn once, completed turns never. `desiredState=Cancelled`/
+  `Completed` or a terminal phase exits (mid-turn too). A deleted+recreated
+  session (UID mismatch) exits.
+
+The `cmd/harness` binary (`agent-harness` image) runs one Loop per pod:
+config/event-API/session/namespace come from `AGENT_CONFIG_PATH`,
+`EVENT_API_URL`, `AGENT_SESSION_NAME`, `POD_NAMESPACE` (or flags), healthz
+serves on `--addr` (default `:8081`), Kubernetes access is in-cluster.
+`--mock-llm`/`--mock-text` instead serve the `pkg/mockllm` gateway — the e2e
+mock model endpoint. The kind e2e `TestHarnessSession` provisions the
+harness shape manually (framework `ProvisionHarness`: ServiceAccount +
+agentsessions RBAC + ConfigMap + Deployment, all ownerRef'd to the session)
+and round-trips an append-to-session `user.message` through the mock LLM to
+`assistant.message` and maxTurns completion. `TestHarnessOperator` exercises
+the operator-provisioned path on harness-only agents: streaming deltas
+(internal-only), sync reply, restart-from-checkpoint recovery, interrupt
+pause/resume, policy allowedImages and harnessPods quota. The operator renders
+the same contract from `spec.harness` (`pkg/harnessctrl`, below). Harness pods carry
+`app.kubernetes.io/name=agent-harness`, the peer label the event-api ingress
+NP admits from any session namespace (kind >= v0.24 enforces NPs).
+
+### Operator wiring (`pkg/harnessctrl`)
+
+The harness controller renders one workload per event-mode session whose
+agent sets `spec.harness`: Pod `<session>-harness` (restartPolicy OnFailure;
+the loop exits on terminal phases and the controller deletes the Pod),
+ServiceAccount/Role/RoleBinding `<session>-harness` (agentsessions
+get/list/watch/update/patch + status get/update/patch, name-scoped via
+resourceNames — the Loop uses Update, not patch-only; list/watch ignore
+resourceNames and stay read-only) and ConfigMap `<session>-harness-config` (the
+harness Config rendered from the agent: systemPrompt, model
+name/endpoint/provider/parameters, tools, harness limits,
+`context.checkpointEveryTurns` and `recovery` enabled/maxAttempts/backoff; the
+API key is env-only via `AGENT_MODEL_API_KEY` from `model.apiKeySecretRef`). All
+children carry a session controller ownerRef (cascade GC) and an
+`agent.managed.io/managed-by=harnessctrl` label; child cleanup is UID-checked
+and only removes marked children, so a same-named replacement's adopted
+children — and same-named children provisioned by other actors (the manual
+e2e harness) — survive. The Pod is create-only: an image change OR a config/env change
+(config-hash annotation over the rendered config, event-api URL and model key
+secret ref) rolls it via delete + recreate — ConfigMap updates alone never
+reach a running harness process. Pods created before the annotation existed
+carry an empty hash and roll once on the first reconcile after the upgrade
+(one-time). The hash covers the secret REF (name/key),
+not its value: rotating the API-key secret in place does not roll the Pod
+(hashing content would need secret-read RBAC). Image:
+`spec.harness.image` or the operator `--harness-image` default (helm
+`harness.image`). The agent controller populates `status.harness`
+{ready,version} + `HarnessReady`: ready needs a configured image, the
+event store enabled, and policy allowedImages to admit the resolved image
+(`EventAPIDisabled` / `ImageNotConfigured` / `PolicyRejected` otherwise).
+
+Governance gates the harness workload: `hard.harnessPods` counts active Pods
+labeled `app.kubernetes.io/name=agent-harness` (Succeeded/Failed excluded) and
+gates Pod creation (denied → `QuotaExceeded` on the session + 10s requeue;
+existing Pods keep running; terminal/policy-rejected sessions clear a stale
+denial). `policy.harness.allowedImages` is a prefix whitelist on the
+resolved image (rejected → no Pod), `maxTurns` caps the rendered config at
+min(spec, policy), and `maxToolCalls` takes the policy value and is enforced
+by the harness loop per wake: at the cap the session completes gracefully
+(like maxTurns) and remaining tool calls in the turn are dropped. AgentPolicy
+egress rules also cover harness pods: the `<agent>-egress` podSelector matches
+`agent.managed.io/agent` plus an In expression on `app.kubernetes.io/name`
+(`managed-agent` + `agent-harness`), and the harness Pod carries the agent
+label. The agent creation quota gate is keyed on revision admission (§4 step 4): admitted
+harness-only agents skip it and keep reconciling over budget; new agents are
+gated with add=0, so usage at exactly the limit never blocks them.
+
+Session-Failed promotion: the harness controller mirrors the Pod's crash-loop
+state onto the session as `HarnessFailed` — True when a container waits in
+`CrashLoopBackOff` after a non-zero exit (the recovery-exhaustion / fatal
+signature), removed once the Pod is healthy or gone. The session controller
+holds phase `Failed` (30s requeue) while the condition is True instead of
+publishing Running, and recovers to Running when it clears. Detection is
+Pod-state based, not event consumption: it works even when the harness's
+best-effort `session.failed` append failed (the exit code is authoritative),
+needs no operator event-store read path, and reuses the existing `Owns(Pod)`
+watch. Recoverable single restarts (running again) and zero-exit backoff never
+set the condition.
+
+Pod-drop grace contract: shutdown (SIGTERM/ctx cancel) never completes the
+session — completion is driven only by the limits or the owner's desiredState
+— so infrastructure Pod loss (drain, eviction, operator drop) leaves the
+session Running for restart recovery. The controller force-deletes (grace 0 →
+SIGKILL) on the non-terminal roll and policy-rejected paths and on the terminal
+`deletePod` (the session is already terminal there) for a prompt drop; the
+`deleteChildren` Pod delete keeps the default grace, which is safe under these
+semantics. The grace period is a drain-latency choice, not a correctness one.
+
+Harness-only agents (no `spec.image`) are admitted since Phase 3: CEL
+requires non-empty image or harness, and the agent controller skips the
+runtime StatefulSet/Services/PVC — ConfigMap + revisions still render and
+the Ready phase gates on HarnessReady. Removing `spec.image` from an
+image+harness agent deletes the orphaned runtime children (§4 step 5).
+Conversation-state checkpoints (`checkpointEveryTurns`), restart-from-
+checkpoint recovery and streaming (above) are implemented; context
+compaction remains unimplemented.
 
 ## 12. Compatibility guarantees
 
@@ -1148,7 +1446,8 @@ with Phase 3; a harness completes a session via `desiredState=Completed`.
   (pinned by apiscompat + snapshot key-absence tests); a set but
   unresolvable/not-Ready ref requeues RuntimeNotReady — never a silent
   legacy fallback.
-- **`spec.image` stays required** (harness-only agents are Phase 3).
+- **`spec.image` is optional since Phase 3** (CEL: image or harness);
+  legacy image-only rendering is byte-identical.
 - **`AgentPolicy.spec.egress` stays `[]EgressRule` (CIDR)**; the domain
   whitelist is the additive `allowedEgressDomains` field.
 - **High-frequency events never enter CRD status** — pointers/summaries only.

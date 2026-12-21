@@ -45,6 +45,7 @@ spec:
             # the NetworkPolicy peer can never drift from the actual pods.
             - --event-api-peer-label=app.kubernetes.io/name={{ include "agent-operator.name" . }}
             - --event-store-backend={{ .Values.eventAPI.backend }}
+            - --harness-image={{ .Values.harness.image.repository }}:{{ .Values.harness.image.tag }}
             {{- if .Values.eventAPI.dsnSecret }}
             - --event-store-dsn-secret={{ .Values.eventAPI.dsnSecret }}
             {{- end }}

@@ -15,6 +15,7 @@ kind load docker-image agent-operator:dev --name "$CLUSTER"
 kind load docker-image mock-runtime:dev --name "$CLUSTER"
 kind load docker-image agent-toolserver:dev --name "$CLUSTER"
 kind load docker-image agent-event-api:dev --name "$CLUSTER"
+kind load docker-image agent-harness:dev --name "$CLUSTER"
 
 # Helm install path (mirrors CI). Release name agent-operator keeps resource
 # names identical to the kustomize manifests; toolserver stays in default ns
@@ -24,7 +25,8 @@ helm install agent-operator ./helm/agent-operator \
   --set toolserver.namespace=default \
   --set toolserver.persistence.accessMode=ReadWriteOnce \
   --set eventAPI.image.repository=agent-event-api \
-  --set eventAPI.image.tag=dev
+  --set eventAPI.image.tag=dev \
+  --set harness.image.repository=agent-harness
 kubectl -n agent-system rollout status deployment/agent-operator --timeout=180s
 # The tool server's workspace PVC can take ~1m to provision; without this gate
 # the first builtin-tool task races pod startup and gets connection refused.
@@ -48,8 +50,9 @@ AGENT_SANDBOX_CLUSTER="$CLUSTER" hack/install-agent-sandbox.sh
 
 KC=$(mktemp)
 kind get kubeconfig --name "$CLUSTER" > "$KC"
-# 15m: the legacy suite plus phase-2 event-mode scenarios (real sandbox
-# provisioning + event-api assertions) can exceed the old 10m budget.
-E2E_KUBECONFIG="$KC" go test ./test/e2e/... -count=1 -timeout 15m -v
+# 20m: the legacy suite plus phase-2 event-mode and phase-3 harness scenarios
+# (real sandbox provisioning + event-api assertions + operator harness legs)
+# can exceed the old 15m budget. 16 tests total.
+E2E_KUBECONFIG="$KC" go test ./test/e2e/... -count=1 -timeout 20m -v
 rm -f "$KC"
 echo "E2E OK"

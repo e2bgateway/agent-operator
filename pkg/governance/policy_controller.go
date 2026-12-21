@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
+	"github.com/e2bgateway/agent-operator/pkg/eventapi"
 )
 
 type AgentPolicyReconciler struct {
@@ -70,7 +71,17 @@ func (r *AgentPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		_, err := controllerutil.CreateOrUpdate(ctx, r.Client, np, func() error {
 			np.Labels = lbls
 			np.Spec = networkingv1.NetworkPolicySpec{
-				PodSelector: metav1.LabelSelector{MatchLabels: lbls},
+				// One selector covers runtime AND harness pods: both carry
+				// the agent label, but the name label differs (managed-agent
+				// vs the harness peer), so match it with an In expression.
+				PodSelector: metav1.LabelSelector{
+					MatchLabels: map[string]string{"agent.managed.io/agent": a.Name},
+					MatchExpressions: []metav1.LabelSelectorRequirement{{
+						Key:      "app.kubernetes.io/name",
+						Operator: metav1.LabelSelectorOpIn,
+						Values:   []string{"managed-agent", eventapi.HarnessPeerName},
+					}},
+				},
 				PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
 				Egress:      BuildEgress(p.Spec.Egress),
 			}

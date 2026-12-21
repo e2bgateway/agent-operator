@@ -32,6 +32,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -47,9 +48,13 @@ import (
 	"k8s.io/client-go/tools/portforward"
 	"k8s.io/client-go/transport/spdy"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/yaml"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
+	"github.com/e2bgateway/agent-operator/pkg/eventapi"
 	"github.com/e2bgateway/agent-operator/pkg/events"
+	"github.com/e2bgateway/agent-operator/pkg/harness"
 )
 
 type Framework struct {
@@ -739,14 +744,18 @@ func (f *Framework) PostEvent(ctx context.Context, base, sessionID string, req E
 	return &out, nil
 }
 
-// GetEvents lists events via GET /v1/sessions/{session}/events.
-func (f *Framework) GetEvents(ctx context.Context, base, sessionID string, afterSequence int64, limit int) ([]events.Event, error) {
+// GetEvents lists events via GET /v1/sessions/{session}/events. An optional
+// visibility ("user"/"internal"/"all") overrides the API's user-only default.
+func (f *Framework) GetEvents(ctx context.Context, base, sessionID string, afterSequence int64, limit int, visibility ...string) ([]events.Event, error) {
 	q := url.Values{}
 	if afterSequence > 0 {
 		q.Set("afterSequence", fmt.Sprintf("%d", afterSequence))
 	}
 	if limit > 0 {
 		q.Set("limit", fmt.Sprintf("%d", limit))
+	}
+	if len(visibility) > 0 && visibility[0] != "" {
+		q.Set("visibility", visibility[0])
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, f.eventURL(base, sessionID, "/events", q), nil)
 	if err != nil {
@@ -978,4 +987,305 @@ func (f *Framework) CreateMockProtocolDeployment(ctx context.Context, name, prot
 		return "", fmt.Errorf("mock %s deployment not ready: %w", protocol, err)
 	}
 	return "http://" + name + "." + f.Namespace + ".svc:8080", nil
+}
+
+// DeploymentLogs collects current and previous logs of the pods labeled
+// app=<name> (best-effort failure diagnostics; missing pods/logs are skipped).
+func (f *Framework) DeploymentLogs(ctx context.Context, name string) string {
+	cs, err := kubernetes.NewForConfig(f.restConfig)
+	if err != nil {
+		return "clientset: " + err.Error()
+	}
+	var pods corev1.PodList
+	if err := f.Client.List(ctx, &pods,
+		client.InNamespace(f.Namespace), client.MatchingLabels{"app": name}); err != nil {
+		return "list pods: " + err.Error()
+	}
+	var b strings.Builder
+	for _, p := range pods.Items {
+		for _, previous := range []bool{false, true} {
+			raw, err := cs.CoreV1().Pods(p.Namespace).
+				GetLogs(p.Name, &corev1.PodLogOptions{Previous: previous}).Do(ctx).Raw()
+			if err != nil || len(raw) == 0 {
+				continue // no previous container on first-run pods
+			}
+			fmt.Fprintf(&b, "--- pod %s (previous=%v) ---\n%s\n", p.Name, previous, raw)
+		}
+	}
+	return b.String()
+}
+
+// --- Phase 3: platform-harness helpers ---
+
+// CreateMockLLMDeployment runs agent-harness:dev --mock-llm (the pkg/mockllm
+// gateway replaying text) as a plain Deployment + Service and waits for a
+// Ready replica. Returns the in-cluster Service URL (model endpoint base).
+func (f *Framework) CreateMockLLMDeployment(ctx context.Context, name, text string) (string, error) {
+	sel := map[string]string{"app": name}
+	deploy := &appsv1.Deployment{
+		Name: name, Namespace: f.Namespace,
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptrInt32(1),
+			Selector: &metav1.LabelSelector{MatchLabels: sel},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: sel},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name:            "mock-llm",
+						Image:           "agent-harness:dev",
+						ImagePullPolicy: corev1.PullIfNotPresent,
+						Command:         []string{"/harness", "--mock-llm", "--mock-text=" + text, "--addr=:8000"},
+						Ports:           []corev1.ContainerPort{{ContainerPort: 8000}},
+						ReadinessProbe: &corev1.Probe{
+							HTTPGet: &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromInt32(8000)},
+						},
+					}},
+				},
+			},
+		},
+	}
+	if err := f.Client.Create(ctx, deploy); err != nil && !apierrors.IsAlreadyExists(err) {
+		return "", err
+	}
+	svc := &corev1.Service{
+		Name: name, Namespace: f.Namespace,
+		Spec: corev1.ServiceSpec{
+			Selector: sel,
+			Ports:    []corev1.ServicePort{{Port: 8000, TargetPort: intstr.FromInt32(8000)}},
+		},
+	}
+	if err := f.Client.Create(ctx, svc); err != nil && !apierrors.IsAlreadyExists(err) {
+		return "", err
+	}
+	if err := f.poll(ctx, 2*time.Minute, func() bool {
+		var live appsv1.Deployment
+		if err := f.Client.Get(ctx, types.NamespacedName{Name: name, Namespace: f.Namespace}, &live); err != nil {
+			return false
+		}
+		return live.Status.ReadyReplicas >= 1
+	}); err != nil {
+		return "", fmt.Errorf("mock LLM deployment not ready: %w", err)
+	}
+	return "http://" + name + "." + f.Namespace + ".svc:8000", nil
+}
+
+// ProvisionHarness manually provisions the harness shape for a session:
+// SA + Role/RoleBinding (agentsessions get/list/watch/patch/update + status),
+// a ConfigMap holding the harness Config (maxTurns 1) and an agent-harness:dev
+// Deployment; all ownerRef'd to the session. The operator renders the same
+// contract from spec.harness (pkg/harnessctrl); TestHarnessOperator uses that.
+func (f *Framework) ProvisionHarness(ctx context.Context, sessionName, modelEndpoint string) error {
+	var sess agentv1alpha1.AgentSession
+	if err := f.Client.Get(ctx, types.NamespacedName{Name: sessionName, Namespace: f.Namespace}, &sess); err != nil {
+		return err
+	}
+	name := sessionName + "-harness"
+	own := func(obj client.Object) error {
+		return controllerutil.SetControllerReference(&sess, obj, f.Client.Scheme())
+	}
+
+	sa := &corev1.ServiceAccount{Name: name, Namespace: f.Namespace}
+	role := &rbacv1.Role{
+		Name: name, Namespace: f.Namespace,
+		Rules: []rbacv1.PolicyRule{
+			{
+				APIGroups: []string{agentv1alpha1.GroupVersion.Group},
+				Resources: []string{"agentsessions"},
+				Verbs:     []string{"get", "list", "watch", "patch", "update"},
+			},
+			{
+				APIGroups: []string{agentv1alpha1.GroupVersion.Group},
+				Resources: []string{"agentsessions/status"},
+				Verbs:     []string{"get", "patch", "update"},
+			},
+		},
+	}
+	rb := &rbacv1.RoleBinding{
+		Name: name, Namespace: f.Namespace,
+		RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: name},
+		Subjects: []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: name, Namespace: f.Namespace}},
+	}
+
+	cfg := harness.Config{
+		SystemPrompt: "You are the e2e platform harness.",
+		Model:        harness.ModelConfig{Name: "mock-model", Endpoint: modelEndpoint, Provider: "anthropic"},
+		Harness:      harness.Limits{MaxTurns: 1},
+	}
+	cfgYAML, err := yaml.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	cm := &corev1.ConfigMap{
+		Name: name + "-config", Namespace: f.Namespace,
+		Data: map[string]string{"config.yaml": string(cfgYAML)},
+	}
+
+	deploy := &appsv1.Deployment{
+		Name: name, Namespace: f.Namespace,
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptrInt32(1),
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": name}},
+			Template: corev1.PodTemplateSpec{
+				// The harness peer label admits the pod through the event-api
+				// ingress NetworkPolicy (kind >= v0.24 enforces NPs).
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+					"app":                    name,
+					"app.kubernetes.io/name": eventapi.HarnessPeerName,
+				}},
+				Spec: corev1.PodSpec{
+					ServiceAccountName: name,
+					Containers: []corev1.Container{{
+						Name:            "harness",
+						Image:           "agent-harness:dev",
+						ImagePullPolicy: corev1.PullIfNotPresent,
+						Env: []corev1.EnvVar{
+							{Name: "EVENT_API_URL", Value: "http://agent-event-api.agent-system.svc:8082"},
+							{Name: "AGENT_SESSION_NAME", Value: sessionName},
+							{Name: "POD_NAMESPACE", ValueFrom: &corev1.EnvVarSource{
+								FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"},
+							}},
+							{Name: "AGENT_CONFIG_PATH", Value: "/etc/harness/config.yaml"},
+						},
+						Ports: []corev1.ContainerPort{{ContainerPort: 8081}},
+						ReadinessProbe: &corev1.Probe{
+							HTTPGet: &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromInt32(8081)},
+						},
+						VolumeMounts: []corev1.VolumeMount{{Name: "config", MountPath: "/etc/harness", ReadOnly: true}},
+					}},
+					Volumes: []corev1.Volume{{
+						Name: "config",
+						ConfigMap: &corev1.ConfigMapVolumeSource{
+							Name: name + "-config",
+						},
+					}},
+				},
+			},
+		},
+	}
+
+	for _, obj := range []client.Object{sa, role, rb, cm, deploy} {
+		if err := own(obj); err != nil {
+			return err
+		}
+		if err := f.Client.Create(ctx, obj); err != nil && !apierrors.IsAlreadyExists(err) {
+			return err
+		}
+	}
+	if err := f.poll(ctx, 2*time.Minute, func() bool {
+		var live appsv1.Deployment
+		if err := f.Client.Get(ctx, types.NamespacedName{Name: name, Namespace: f.Namespace}, &live); err != nil {
+			return false
+		}
+		return live.Status.ReadyReplicas >= 1
+	}); err != nil {
+		return fmt.Errorf("harness deployment not ready: %w", err)
+	}
+	return nil
+}
+
+// --- Phase 3: operator-provisioned harness helpers (spec.harness) ---
+
+// PodLogs returns the current + previous container logs of a named Pod
+// (operator-provisioned harness Pods carry no "app" label, so DeploymentLogs
+// cannot find them).
+func (f *Framework) PodLogs(ctx context.Context, name string) string {
+	cs, err := kubernetes.NewForConfig(f.restConfig)
+	if err != nil {
+		return "clientset: " + err.Error()
+	}
+	var b strings.Builder
+	for _, previous := range []bool{false, true} {
+		raw, err := cs.CoreV1().Pods(f.Namespace).
+			GetLogs(name, &corev1.PodLogOptions{Previous: previous}).Do(ctx).Raw()
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		fmt.Fprintf(&b, "--- pod %s (previous=%v) ---\n%s\n", name, previous, raw)
+	}
+	return b.String()
+}
+
+// CreateHarnessAgent creates a harness-only ManagedAgent (no spec.image):
+// the operator renders the per-session harness Pod from spec.harness.
+func (f *Framework) CreateHarnessAgent(ctx context.Context, name, modelEndpoint string, h *agentv1alpha1.HarnessSpec) error {
+	a := &agentv1alpha1.ManagedAgent{
+		Name: name, Namespace: f.Namespace,
+		Spec: agentv1alpha1.ManagedAgentSpec{
+			SystemPrompt: "You are the e2e platform harness.",
+			Model:        agentv1alpha1.ModelSpec{Endpoint: modelEndpoint, Name: "mock-model", Provider: "anthropic"},
+			Harness:      h,
+		},
+	}
+	err := f.Client.Create(ctx, a)
+	if apierrors.IsAlreadyExists(err) {
+		return nil
+	}
+	return err
+}
+
+// CreateBareEnvironment creates a Ready-able AgentEnvironment without a
+// sandbox template: harness-only sessions need no runtime sandbox Pod.
+func (f *Framework) CreateBareEnvironment(ctx context.Context, name string) error {
+	env := &agentv1alpha1.AgentEnvironment{
+		Name: name, Namespace: f.Namespace,
+		Spec: agentv1alpha1.AgentEnvironmentSpec{
+			Network: &agentv1alpha1.EnvironmentNetwork{AllowedCIDRs: []string{"0.0.0.0/0"}},
+		},
+	}
+	err := f.Client.Create(ctx, env)
+	if apierrors.IsAlreadyExists(err) {
+		return nil
+	}
+	return err
+}
+
+// WaitForHarnessPod waits for the operator-provisioned per-session harness
+// Pod to exist and report Ready (its /healthz probe passed).
+func (f *Framework) WaitForHarnessPod(ctx context.Context, sessionName string, timeout time.Duration) (*corev1.Pod, error) {
+	var out corev1.Pod
+	err := f.poll(ctx, timeout, func() bool {
+		if err := f.Client.Get(ctx, types.NamespacedName{Name: sessionName + "-harness", Namespace: f.Namespace}, &out); err != nil {
+			return false
+		}
+		for _, c := range out.Status.Conditions {
+			if c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue {
+				return true
+			}
+		}
+		return false
+	})
+	if err != nil {
+		return nil, fmt.Errorf("harness pod for session %s not ready: %w", sessionName, err)
+	}
+	return &out, nil
+}
+
+// WaitForSessionCondition waits for a True condition on the session.
+func (f *Framework) WaitForSessionCondition(ctx context.Context, name, condType string, timeout time.Duration) error {
+	return f.poll(ctx, timeout, func() bool {
+		var s agentv1alpha1.AgentSession
+		if err := f.Client.Get(ctx, types.NamespacedName{Name: name, Namespace: f.Namespace}, &s); err != nil {
+			return false
+		}
+		return meta.IsStatusConditionTrue(s.Status.Conditions, condType)
+	})
+}
+
+// CreateInterruptTask creates an interrupt AgentTask: it appends
+// session.interrupted and pauses the session (no work enqueued).
+func (f *Framework) CreateInterruptTask(ctx context.Context, name, agentName, sessionRef string) error {
+	t := &agentv1alpha1.AgentTask{
+		Name: name, Namespace: f.Namespace,
+		Spec: agentv1alpha1.AgentTaskSpec{
+			AgentRef:   corev1.LocalObjectReference{Name: agentName},
+			SessionRef: &corev1.LocalObjectReference{Name: sessionRef},
+			Input:      runtime.RawExtension{Raw: []byte(`{}`)},
+			Execution:  &agentv1alpha1.TaskExecution{Mode: "append-to-session", Interrupt: new(true)},
+		},
+	}
+	err := f.Client.Create(ctx, t)
+	if apierrors.IsAlreadyExists(err) {
+		return nil
+	}
+	return err
 }

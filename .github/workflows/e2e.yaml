@@ -26,7 +26,7 @@ jobs:
       # it creates/deletes its own kind cluster, loads ALL images (including
       # agent-event-api), helm-installs with the eventAPI image overrides,
       # port-forwards the toolserver and exports TOOLSERVER_URL, installs
-      # agent-sandbox, and runs go test with the 15m budget. An inline copy
+      # agent-sandbox, and runs go test with the 20m budget. An inline copy
       # here previously drifted from the script (missing event-api image /
       # overrides / TOOLSERVER_URL) and broke PR #5 CI — do not duplicate it.
       # kind and helm are preinstalled on ubuntu-latest runners.

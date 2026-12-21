@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -423,6 +424,58 @@ func TestStream5xxReconnects(t *testing.T) {
 	for range evCh {
 	}
 	for range errCh {
+	}
+}
+
+// 408 (request timeout) and 429 (rate limited) are transient: the stream
+// reports the error and reconnects like a 5xx, unlike other 4xx which are
+// terminal.
+func TestStream408And429Reconnect(t *testing.T) {
+	for _, status := range []int{http.StatusRequestTimeout, http.StatusTooManyRequests} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			var mu sync.Mutex
+			reqs := 0
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /v1/sessions/{session}/stream", func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				reqs++
+				n := reqs
+				mu.Unlock()
+				if n == 1 {
+					writeTestJSON(w, status, map[string]string{"error": "try later"})
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				flusher := w.(http.Flusher)
+				data, _ := json.Marshal(testEvent)
+				_, _ = fmt.Fprintf(w, "id: 1\ndata: %s\n\n", data)
+				flusher.Flush()
+				<-r.Context().Done()
+			})
+			srv := newFakeEventAPI(t, mux)
+			c := NewClientFromInterfaces(fake.NewSimpleClientset(), srv.URL)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			evCh, errCh := c.StreamEvents(ctx, "default", "s1", 0)
+			select {
+			case err := <-errCh:
+				require.Contains(t, err.Error(), strconv.Itoa(status))
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for the transient report")
+			}
+			select {
+			case ev := <-evCh:
+				require.Equal(t, "evt_1", ev.EventID)
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%d must keep reconnecting, not terminate the stream", status)
+			}
+			cancel()
+			for range evCh {
+			}
+			for range errCh {
+			}
+		})
 	}
 }
 

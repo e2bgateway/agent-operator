@@ -79,8 +79,8 @@ spec:
                     format: int64
                     type: integer
                   harnessPods:
-                    description: harnessPods limits harness Pods (enforcement arrives
-                      with phase 3).
+                    description: harnessPods limits active harness Pods (enforced
+                      at Pod creation).
                     format: int64
                     type: integer
                   sandboxes:
@@ -202,8 +202,8 @@ spec:
                     format: int64
                     type: integer
                   harnessPods:
-                    description: harnessPods limits harness Pods (enforcement arrives
-                      with phase 3).
+                    description: harnessPods limits active harness Pods (enforced
+                      at Pod creation).
                     format: int64
                     type: integer
                   sandboxes:
