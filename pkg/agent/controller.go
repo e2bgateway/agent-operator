@@ -353,21 +353,30 @@ func (r *ManagedAgentReconciler) applySSA(ctx context.Context, a *agentv1alpha1.
 }
 
 // deleteRuntimeChildren removes the runtime workload (StatefulSet, both
-// Services, session PVC) of an agent that dropped spec.image. The StatefulSet
-// is deleted LAST and its absence short-circuits the cleanup, so steady-state
-// harness-only reconciles issue no NotFound Deletes; NotFound is ignored.
+// Services, session PVC) of an agent that dropped spec.image. Each child is
+// fetched and deleted only when this agent controls it (UID precondition);
+// an absent child never short-circuits the remaining cleanup.
 func (r *ManagedAgentReconciler) deleteRuntimeChildren(ctx context.Context, a *agentv1alpha1.ManagedAgent) error {
-	sts := BuildStatefulSet(a)
-	if err := r.Client.Get(ctx, client.ObjectKeyFromObject(sts), sts); err != nil {
-		return client.IgnoreNotFound(err) // absent STS: nothing was ever rendered or cleanup already finished
-	}
 	for _, obj := range []client.Object{
 		BuildHeadlessService(a),
 		BuildService(a),
 		BuildPVC(a),
-		sts,
+		BuildStatefulSet(a),
 	} {
-		if err := r.Client.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
+		if err := r.Client.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return err
+		}
+		if owner := metav1.GetControllerOf(obj); owner == nil || owner.UID != a.UID {
+			continue // name alone is not proof of ownership
+		}
+		// UID precondition closes the Get→Delete TOCTOU window; a Conflict
+		// means the child was replaced and the next reconcile re-checks.
+		uid := obj.GetUID()
+		if err := r.Client.Delete(ctx, obj, client.Preconditions{UID: &uid}); err != nil &&
+			!apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
 			return err
 		}
 	}

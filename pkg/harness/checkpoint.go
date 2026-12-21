@@ -53,7 +53,7 @@ func harnessCheckpointID(uid string, turn int32) string {
 // harness_<UID>_<turn>) and emits harness.checkpointed (internal). The
 // checkpoint write is single-attempt: a failure aborts the turn (restart re-drives).
 func (l *Loop) saveCheckpoint(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState) error {
-	msgs, seq, err := l.replaySeq(ctx, streamKey, st)
+	msgs, seq, err := l.replaySeq(ctx, streamKey, st, 0)
 	if err != nil {
 		return err
 	}

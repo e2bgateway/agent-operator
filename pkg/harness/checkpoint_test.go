@@ -63,9 +63,12 @@ func TestCheckpointEveryNTurns(t *testing.T) {
 	f.run(t, f.loop(Config{Harness: Limits{CheckpointEveryTurns: 1}}))
 	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 1 })
 	f.appendUser(t, "second")
+	// The checkpoint write precedes its harness.checkpointed append: wait for
+	// the notification too, or the count assertion races the append.
 	waitFor(t, func() bool {
 		cp := f.checkpoint(t)
-		return cp != nil && cp.CheckpointID == harnessCheckpointID("uid-s1", 2)
+		return cp != nil && cp.CheckpointID == harnessCheckpointID("uid-s1", 2) &&
+			len(f.eventsOfType(t, events.TypeHarnessCheckpointed)) == 2
 	})
 
 	cp := f.checkpoint(t)
@@ -97,7 +100,8 @@ func TestCheckpointCadenceSkipsOffTurns(t *testing.T) {
 	f.appendUser(t, "second")
 	waitFor(t, func() bool {
 		cp := f.checkpoint(t)
-		return cp != nil && cp.CheckpointID == harnessCheckpointID("uid-s1", 2)
+		return cp != nil && cp.CheckpointID == harnessCheckpointID("uid-s1", 2) &&
+			len(f.eventsOfType(t, events.TypeHarnessCheckpointed)) == 1
 	})
 	require.Len(t, f.eventsOfType(t, events.TypeHarnessCheckpointed), 1)
 }

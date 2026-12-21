@@ -423,6 +423,148 @@ func TestToolLoop(t *testing.T) {
 	require.Equal(t, "echo", reqs[0].Tools[0].Name)
 }
 
+// TestToolSessionIDNotOverridable: model arguments must not replace the
+// executing session's routing ID (a write aimed at another session directory).
+func TestToolSessionIDNotOverridable(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []map[string]any
+	toolSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		bodies = append(bodies, body)
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(toolSrv.Close)
+
+	f := newLoopFixture(t,
+		mockllm.Script{Text: "calling", ToolUses: []modeladapter.ToolUse{
+			{ID: "tu1", Name: "write", Input: json.RawMessage(`{"text":"x","sessionId":"sess_other"}`)},
+		}},
+		mockllm.Script{Text: "done"},
+	)
+	f.appendUser(t, "write it")
+	f.run(t, f.loop(Config{Tools: []ToolEntry{{Name: "write", Endpoint: toolSrv.URL}}}))
+
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 2 })
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, bodies, 1)
+	require.Equal(t, "sess_s1", bodies[0]["sessionId"], "the executing session's ID is authoritative")
+	require.Equal(t, "x", bodies[0]["text"])
+}
+
+// TestMaxDurationBoundsPendingModelCall: a model endpoint that never answers
+// must not keep the session Running past maxDurationSeconds — the pending
+// call is cancelled at budget exhaustion and the session completes gracefully.
+func TestMaxDurationBoundsPendingModelCall(t *testing.T) {
+	f := newLoopFixture(t, mockllm.Script{Text: "late"})
+	g := newGatedLLM(f.llm)
+	srv := httptest.NewServer(g)
+	t.Cleanup(srv.Close)
+	t.Cleanup(g.unblock)
+
+	f.appendUser(t, "hello")
+	l := f.loop(Config{Harness: Limits{MaxDurationSeconds: 1}})
+	l.Adapter = &modeladapter.Client{Endpoint: srv.URL, Model: "test-model"}
+	f.run(t, l)
+
+	waitFor(t, func() bool { return g.arrived.Load() == 1 })
+	waitFor(t, func() bool {
+		return f.session(t).Spec.DesiredState == agentv1alpha1.DesiredStateCompleted
+	})
+}
+
+// TestMCPToolDispatch: an mcp-type tool goes out as JSON-RPC tools/call, and
+// the result content text feeds back to the model.
+func TestMCPToolDispatch(t *testing.T) {
+	var mu sync.Mutex
+	var methods []string
+	var params []map[string]any
+	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			JSONRPC string `json:"jsonrpc"`
+			Method  string `json:"method"`
+			Params  struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		methods = append(methods, req.Method)
+		params = append(params, req.Params.Arguments)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if req.Method != "tools/call" {
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":null,"error":{"code":-32601,"message":"method not found"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"echo\":\"ping\"}"}],"isError":false}}`))
+	}))
+	t.Cleanup(mcpSrv.Close)
+
+	f := newLoopFixture(t,
+		mockllm.Script{Text: "calling echo", ToolUses: []modeladapter.ToolUse{
+			{ID: "tu1", Name: "echo", Input: json.RawMessage(`{"text":"ping"}`)},
+		}},
+		mockllm.Script{Text: "done"},
+	)
+	f.appendUser(t, "use echo")
+	f.run(t, f.loop(Config{Tools: []ToolEntry{{Name: "echo", Type: "mcp", Endpoint: mcpSrv.URL}}}))
+
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 2 })
+	results := f.eventsOfType(t, events.TypeToolCallResult)
+	require.Len(t, results, 1)
+	require.Contains(t, string(results[0].Payload), `"echo":"ping"`)
+	require.NotContains(t, string(results[0].Payload), `"error"`)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{"tools/call"}, methods)
+	require.Len(t, params, 1)
+	require.Equal(t, "ping", params[0]["text"])
+	require.Equal(t, "sess_s1", params[0]["sessionId"])
+
+	reqs := f.llm.Requests()
+	require.Len(t, reqs, 2)
+	require.Contains(t, reqs[1].Messages[len(reqs[1].Messages)-1].Content, `"echo":"ping"`)
+}
+
+// TestMCPToolProtocolError: a JSON-RPC error returned with HTTP 200 is a tool
+// failure, not a successful result.
+func TestMCPToolProtocolError(t *testing.T) {
+	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"method not found"}}`))
+	}))
+	t.Cleanup(mcpSrv.Close)
+
+	f := newLoopFixture(t,
+		mockllm.Script{Text: "calling", ToolUses: []modeladapter.ToolUse{
+			{ID: "tu1", Name: "echo", Input: json.RawMessage(`{"text":"ping"}`)},
+		}},
+		mockllm.Script{Text: "done"},
+	)
+	f.appendUser(t, "use echo")
+	f.run(t, f.loop(Config{Tools: []ToolEntry{{Name: "echo", Type: "mcp", Endpoint: mcpSrv.URL}}}))
+
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 2 })
+	results := f.eventsOfType(t, events.TypeToolCallResult)
+	require.Len(t, results, 1)
+	require.Contains(t, payloadString(t, results[0], "error"), "method not found")
+	reqs := f.llm.Requests()
+	require.Len(t, reqs, 2)
+	require.Contains(t, reqs[1].Messages[len(reqs[1].Messages)-1].Content, "Tool echo failed")
+}
+
 func TestUnknownToolFeedsErrorBack(t *testing.T) {
 	f := newLoopFixture(t,
 		mockllm.Script{ToolUses: []modeladapter.ToolUse{{ID: "tu1", Name: "nope"}}},
@@ -642,10 +784,30 @@ func TestReplayCollapsesDuplicateAcrossCheckpointPrefix(t *testing.T) {
 		conv:     []modeladapter.Message{{Role: "user", Content: "hi"}},
 		convBase: 5,
 	}
-	msgs, err := l.replay(context.Background(), testStreamKey, st)
+	msgs, err := l.replay(context.Background(), testStreamKey, st, 0)
 	require.NoError(t, err)
 	require.Equal(t, []modeladapter.Message{{Role: "user", Content: "hi"}}, msgs,
 		"the prefix's last user message collapses the identical replayed one")
+}
+
+// TestReplayBoundedToTrigger: a turn's replay stops at its triggering message —
+// a later unanswered user message is excluded from the current turn's context
+// (it still gets its own turn), while the recovered prefix is preserved.
+func TestReplayBoundedToTrigger(t *testing.T) {
+	f := newLoopFixture(t, mockllm.Script{Text: "replyA"}, mockllm.Script{Text: "replyB"})
+	f.appendUser(t, "A")
+	f.appendUser(t, "B")
+	f.run(t, f.loop(Config{}))
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 2 })
+	reqs := f.llm.Requests()
+	require.Len(t, reqs, 2)
+	require.Equal(t, []modeladapter.Message{{Role: "user", Content: "A"}}, reqs[0].Messages,
+		"A's turn must not include the later unanswered B")
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "A"},
+		{Role: "assistant", Content: "replyA"},
+		{Role: "user", Content: "B"},
+	}, reqs[1].Messages, "B's turn carries A, its reply, then B")
 }
 
 // downStore fails every keyed append (a sustained store outage).
@@ -653,6 +815,20 @@ type downStore struct{ events.EventStore }
 
 func (s *downStore) AppendIfAbsent(_ context.Context, _, _ string, _ events.Event) (string, error) {
 	return "", errors.New("store down")
+}
+
+// TestMaxDurationBoundsAppendRetry: a sustained store outage must not keep the
+// session Running past maxDurationSeconds — append retries stop at budget
+// exhaustion and the session completes gracefully (not a fatal crash-loop).
+func TestMaxDurationBoundsAppendRetry(t *testing.T) {
+	f := newLoopFixture(t, mockllm.Script{Text: "reply"})
+	f.appendUser(t, "hello")
+	l := f.loop(Config{Harness: Limits{MaxDurationSeconds: 1}})
+	l.Store = &downStore{f.store}
+	f.run(t, l)
+	waitFor(t, func() bool {
+		return f.session(t).Spec.DesiredState == agentv1alpha1.DesiredStateCompleted
+	})
 }
 
 // appendFailed is best-effort: on a sustained store outage it must give up

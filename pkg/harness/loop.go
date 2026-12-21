@@ -72,11 +72,19 @@ type Loop struct {
 	retryBaseDelay      time.Duration
 	failedAppendTimeout time.Duration
 	toolClient          *http.Client
+
+	// active is the current run's state, set by run so appendWithRetry can
+	// enforce the active-time budget during a sustained store outage.
+	active *runState
 }
 
 // errStopped signals that the session was cancelled/replaced/terminal while
 // an append was retrying; Run exits cleanly on it.
 var errStopped = errors.New("session stopped during append retry")
+
+// errBudgetExhausted signals maxDuration reached while an append was retrying;
+// the turn/run converts it to graceful limit completion, not a fatal error.
+var errBudgetExhausted = errors.New("active-time budget exhausted during append retry")
 
 // runState carries the per-run turn/tool counters, stream cursor and
 // active-time accounting (maxDuration counts active processing only, never
@@ -142,9 +150,13 @@ func (l *Loop) run(ctx context.Context) error {
 	}
 	streamKey := l.streamKey(sess)
 	st := &runState{lastSeq: sess.Status.EventSequence, activeSince: time.Now()}
+	l.active = st
 
 	if l.Cfg.Harness.Recovery.enabled() {
 		if err := l.recover(ctx, sess, streamKey, st); err != nil {
+			if errors.Is(err, errBudgetExhausted) {
+				return l.completeSession(ctx, sess)
+			}
 			return err
 		}
 	}
@@ -155,6 +167,9 @@ func (l *Loop) run(ctx context.Context) error {
 		Visibility: events.VisibilityInternal,
 		Payload:    l.payload(map[string]string{"session": l.SessionName, "model": l.Cfg.Model.Name}),
 	}); err != nil {
+		if errors.Is(err, errBudgetExhausted) {
+			return l.completeSession(ctx, sess)
+		}
 		return err
 	}
 
@@ -250,7 +265,7 @@ func (l *Loop) run(ctx context.Context) error {
 			if ev.Type != events.TypeUserMessage {
 				continue
 			}
-			if err := l.turn(ctx, sess, streamKey, st, ev.EventID); err != nil {
+			if err := l.turn(ctx, sess, streamKey, st, ev.EventID, ev.Sequence); err != nil {
 				if errors.Is(err, errTurnPaused) {
 					// Resume re-runs catch-up: the interrupted message is
 					// unanswered and its sequence is already past lastSeq.
@@ -339,9 +354,10 @@ func (l *Loop) checkState(ctx context.Context, sess *agentv1alpha1.AgentSession)
 // for UNANSWERED user.message events: a harness-produced assistant.message
 // or tool.call.result whose CorrelationID matches the user message's EventID
 // marks it answered, so a restart never re-drives completed turns or re-POSTs
-// side-effecting tools — and a message arriving mid-turn is never misattributed
-// to another turn's reply. The turn counter is seeded from existing harness
-// idempotency keys so new turns never collide with pre-restart keys.
+// a tool whose result already landed (a crash before the result lands can still
+// re-POST — see architecture §11) — and a message arriving mid-turn is never
+// misattributed to another turn's reply. The turn counter is seeded from
+// existing harness idempotency keys so new turns never collide with pre-restart keys.
 func (l *Loop) processReads(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState, after int64) error {
 	var pending []events.Event
 	answered := make(map[string]bool)
@@ -382,7 +398,7 @@ func (l *Loop) processReads(ctx context.Context, sess *agentv1alpha1.AgentSessio
 		if l.limitsHit(st) || l.expired(st) || ctx.Err() != nil {
 			return nil
 		}
-		if err := l.turn(ctx, sess, streamKey, st, ev.EventID); err != nil {
+		if err := l.turn(ctx, sess, streamKey, st, ev.EventID, ev.Sequence); err != nil {
 			if errors.Is(err, errTurnPaused) {
 				return err
 			}
@@ -426,14 +442,32 @@ func turnFromKey(key string) (int32, bool) {
 // turn runs one user.message to completion (replay, model, assistant events,
 // tool loop); a mid-run pause/interrupt cancels the model call and checkpoints.
 // triggerID is the user.message EventID every reply/tool result correlates to.
-func (l *Loop) turn(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState, triggerID string) error {
-	msgs, err := l.replay(ctx, streamKey, st)
+func (l *Loop) turn(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState, triggerID string, triggerSeq int64) (err error) {
+	// Budget exhaustion mid-append ends the turn gracefully: the caller sees
+	// expired and completes the session, rather than crash-looping.
+	defer func() {
+		if errors.Is(err, errBudgetExhausted) {
+			err = nil
+		}
+	}()
+	msgs, err := l.replay(ctx, streamKey, st, triggerSeq)
 	if err != nil {
 		return err
 	}
 	tools := l.modelTools()
 	tctx, w := l.watchTurn(ctx, sess, streamKey, st.lastSeq)
 	defer w.stop()
+	// Bound pending model calls by the remaining active-time budget: a
+	// hanging endpoint must not keep the session Running past maxDuration.
+	if d := l.Cfg.Harness.MaxDurationSeconds; d > 0 {
+		remaining := time.Duration(d)*time.Second - st.activeTime()
+		if remaining <= 0 {
+			return nil
+		}
+		var cancel context.CancelFunc
+		tctx, cancel = context.WithTimeout(tctx, remaining)
+		defer cancel()
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -448,6 +482,9 @@ func (l *Loop) turn(ctx context.Context, sess *agentv1alpha1.AgentSession, strea
 		if err != nil {
 			if act := w.fired(); act != stateContinue && ctx.Err() == nil {
 				return l.endInterrupted(ctx, sess, streamKey, st, act)
+			}
+			if l.expired(st) {
+				return nil // budget exhausted mid-call: the caller completes gracefully
 			}
 			return fmt.Errorf("model complete: %w", err)
 		}
@@ -575,17 +612,21 @@ func (l *Loop) appendTurnEvents(ctx context.Context, sess *agentv1alpha1.AgentSe
 // replies stay attached to their triggering user message even when appended
 // after a newer mid-turn message; consecutive identical user messages
 // collapse (task:<UID> + initial:<UID> can enqueue the same prompt twice).
-func (l *Loop) replay(ctx context.Context, streamKey string, st *runState) ([]modeladapter.Message, error) {
-	msgs, _, err := l.replaySeq(ctx, streamKey, st)
+// upTo > 0 bounds the replay at the triggering message's sequence.
+func (l *Loop) replay(ctx context.Context, streamKey string, st *runState, upTo int64) ([]modeladapter.Message, error) {
+	msgs, _, err := l.replaySeq(ctx, streamKey, st, upTo)
 	return msgs, err
 }
 
 // replaySeq rebuilds the conversation and returns the highest sequence it
 // covers: a recovered prefix (st.conv up to st.convBase) is prepended, later
 // events replayed. Prefix-correlated replies land at the tail (no EventIDs).
-func (l *Loop) replaySeq(ctx context.Context, streamKey string, st *runState) ([]modeladapter.Message, int64, error) {
+// upTo > 0 excludes user messages after the trigger (and their replies) so a
+// turn's context stops at its own triggering message; 0 is unbounded.
+func (l *Loop) replaySeq(ctx context.Context, streamKey string, st *runState, upTo int64) ([]modeladapter.Message, int64, error) {
 	var entries [][]modeladapter.Message
 	threads := make(map[string]int)
+	excluded := make(map[string]bool)
 	var lastUser string
 	// Seed the duplicate collapse from the recovered prefix so an identical
 	// user message right after the checkpoint boundary still collapses.
@@ -605,6 +646,15 @@ func (l *Loop) replaySeq(ctx context.Context, streamKey string, st *runState) ([
 		for _, ev := range evs {
 			after = ev.Sequence
 			maxSeq = max(maxSeq, ev.Sequence)
+			// Later user messages belong to subsequent turns, not this one's
+			// context; drop their correlated replies too.
+			if upTo > 0 && ev.Sequence > upTo && ev.Type == events.TypeUserMessage {
+				excluded[ev.EventID] = true
+				continue
+			}
+			if ev.Type == events.TypeAssistantMessage && excluded[ev.CorrelationID] {
+				continue
+			}
 			text := messageText(ev.Payload)
 			if text == "" {
 				continue
@@ -713,8 +763,8 @@ func toolResultSummary(result []byte, callErr error) string {
 	return s
 }
 
-// postTool POSTs the tool input (flattened, plus sessionId) to the endpoint
-// configured for the tool, mirroring the runtime tool-call convention.
+// postTool dispatches one tool_use: REST tools get the flattened input plus
+// sessionId (the runtime convention); mcp tools go out as JSON-RPC tools/call.
 func (l *Loop) postTool(ctx context.Context, sess *agentv1alpha1.AgentSession, tu modeladapter.ToolUse) ([]byte, error) {
 	var entry *ToolEntry
 	for i := range l.Cfg.Tools {
@@ -726,12 +776,18 @@ func (l *Loop) postTool(ctx context.Context, sess *agentv1alpha1.AgentSession, t
 	if entry == nil || entry.Endpoint == "" {
 		return nil, fmt.Errorf("tool %s not in harness config", tu.Name)
 	}
-	body := map[string]any{"sessionId": sess.Status.SessionID}
+	body := map[string]any{}
 	if len(tu.Input) > 0 {
 		var args map[string]any
 		if err := json.Unmarshal(tu.Input, &args); err == nil {
 			maps.Copy(body, args)
 		}
+	}
+	// Assigned after the copy: model arguments must not reroute the call to
+	// another session's directory.
+	body["sessionId"] = sess.Status.SessionID
+	if entry.Type == "mcp" {
+		return l.postMCPTool(ctx, entry, tu.Name, body)
 	}
 	data, err := json.Marshal(body)
 	if err != nil {
@@ -759,6 +815,68 @@ func (l *Loop) postTool(ctx context.Context, sess *agentv1alpha1.AgentSession, t
 		return nil, fmt.Errorf("tool status %d: %s", resp.StatusCode, strings.TrimSpace(string(out)))
 	}
 	return out, nil
+}
+
+// postMCPTool dispatches one JSON-RPC tools/call request. Protocol errors
+// (returned with HTTP 200) and isError results are tool failures, not results.
+func (l *Loop) postMCPTool(ctx context.Context, entry *ToolEntry, name string, args map[string]any) ([]byte, error) {
+	data, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{"name": name, "arguments": args},
+	})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, entry.Endpoint, bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := l.toolHTTP().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	out, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("tool status %d: %s", resp.StatusCode, strings.TrimSpace(string(out)))
+	}
+	var rpc struct {
+		Result *struct {
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+			IsError bool `json:"isError"`
+		} `json:"result"`
+		Error *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(out, &rpc); err != nil {
+		return nil, fmt.Errorf("tool %s: decode MCP response: %w", name, err)
+	}
+	if rpc.Error != nil {
+		return nil, fmt.Errorf("tool %s: MCP error %d: %s", name, rpc.Error.Code, rpc.Error.Message)
+	}
+	if rpc.Result == nil {
+		return nil, fmt.Errorf("tool %s: MCP response carries no result", name)
+	}
+	var texts []string
+	for _, c := range rpc.Result.Content {
+		if c.Type == "text" {
+			texts = append(texts, c.Text)
+		}
+	}
+	text := strings.Join(texts, "\n")
+	if rpc.Result.IsError {
+		return nil, fmt.Errorf("tool %s: %s", name, text)
+	}
+	return []byte(text), nil
 }
 
 func (l *Loop) toolHTTP() *http.Client {
@@ -821,9 +939,9 @@ func (l *Loop) completeSession(ctx context.Context, sess *agentv1alpha1.AgentSes
 }
 
 // appendWithRetry appends under an idempotency key, retrying with
-// exponential backoff until the store accepts, ctx ends or the session is
-// cancelled/replaced/terminal (errStopped); the key dedupes any append that
-// actually landed.
+// exponential backoff until the store accepts, ctx ends, the session is
+// cancelled/replaced/terminal (errStopped) or the active-time budget expires
+// (errBudgetExhausted); the key dedupes any append that actually landed.
 func (l *Loop) appendWithRetry(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey, key string, ev events.Event) error {
 	delay := l.retryDelay()
 	for {
@@ -837,6 +955,10 @@ func (l *Loop) appendWithRetry(ctx context.Context, sess *agentv1alpha1.AgentSes
 		// The owner may cancel while the store is down: stop retrying.
 		if act, serr := l.checkState(ctx, sess); serr == nil && act == stateExit {
 			return errStopped
+		}
+		// A sustained outage must not keep the session Running past maxDuration.
+		if l.active != nil && l.expired(l.active) {
+			return errBudgetExhausted
 		}
 		log.FromContext(ctx).Error(err, "event append failed; retrying", "key", key)
 		select {

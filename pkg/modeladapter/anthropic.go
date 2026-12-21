@@ -21,7 +21,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -81,9 +83,61 @@ type Client struct {
 
 const defaultMaxOutputTokens = 1024
 
+// httpClient returns the transport for a request: an API key must never
+// travel over plaintext HTTP to a remote host, including redirect hops.
+// Keyless HTTP and loopback HTTP (local mocks/tests) stay available.
+func (c *Client) httpClient() (*http.Client, error) {
+	hc := c.HTTP
+	if hc == nil {
+		hc = http.DefaultClient
+	}
+	if c.APIKey == "" {
+		return hc, nil
+	}
+	u, err := url.Parse(c.Endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("model endpoint: %w", err)
+	}
+	if !secureForCredentials(u) {
+		return nil, fmt.Errorf("model endpoint %q: sending the API key requires https (or loopback)", c.Endpoint)
+	}
+	if hc.CheckRedirect == nil {
+		cp := *hc
+		cp.CheckRedirect = func(req *http.Request, _ []*http.Request) error {
+			if !secureForCredentials(req.URL) {
+				return fmt.Errorf("refusing redirect to %q: the API key must not travel over plaintext", req.URL)
+			}
+			return nil
+		}
+		hc = &cp
+	}
+	return hc, nil
+}
+
+// secureForCredentials reports whether u may carry an API key: https anywhere,
+// or plain HTTP only to a loopback host (never traverses the network).
+func secureForCredentials(u *url.URL) bool {
+	if u.Scheme == "https" {
+		return true
+	}
+	if u.Scheme != "http" {
+		return false
+	}
+	host := u.Hostname()
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 // Complete posts one messages request and aggregates the response blocks.
 func (c *Client) Complete(ctx context.Context, req Request) (Response, error) {
 	body, err := c.requestBody(req)
+	if err != nil {
+		return Response{}, err
+	}
+	hc, err := c.httpClient()
 	if err != nil {
 		return Response{}, err
 	}
@@ -94,10 +148,6 @@ func (c *Client) Complete(ctx context.Context, req Request) (Response, error) {
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+c.APIKey)
 	httpReq.Header.Set("anthropic-version", "2023-06-01")
-	hc := c.HTTP
-	if hc == nil {
-		hc = http.DefaultClient
-	}
 	resp, err := hc.Do(httpReq)
 	if err != nil {
 		return Response{}, err

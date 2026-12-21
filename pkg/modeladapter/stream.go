@@ -35,18 +35,24 @@ type Delta struct {
 
 // CompleteStream posts a stream:true messages request, invokes onDelta for
 // each text/thinking chunk (a callback error aborts the call) and aggregates
-// the full response exactly as Complete does.
+// the response as Complete does; EOF before message_stop is an error.
 func (c *Client) CompleteStream(ctx context.Context, req Request, onDelta func(Delta) error) (Response, error) {
 	body, err := c.requestBody(req)
 	if err != nil {
 		return Response{}, err
 	}
-	var m map[string]any
+	// RawMessage values keep schema numbers exact (a map[string]any
+	// round-trip would lose integers above 2^53 to float64).
+	var m map[string]json.RawMessage
 	if err := json.Unmarshal(body, &m); err != nil {
 		return Response{}, err
 	}
-	m["stream"] = true
+	m["stream"] = json.RawMessage("true")
 	body, err = json.Marshal(m)
+	if err != nil {
+		return Response{}, err
+	}
+	hc, err := c.httpClient()
 	if err != nil {
 		return Response{}, err
 	}
@@ -58,10 +64,6 @@ func (c *Client) CompleteStream(ctx context.Context, req Request, onDelta func(D
 	httpReq.Header.Set("Accept", "text/event-stream")
 	httpReq.Header.Set("Authorization", "Bearer "+c.APIKey)
 	httpReq.Header.Set("anthropic-version", "2023-06-01")
-	hc := c.HTTP
-	if hc == nil {
-		hc = http.DefaultClient
-	}
 	resp, err := hc.Do(httpReq)
 	if err != nil {
 		return Response{}, err
@@ -208,6 +210,8 @@ func parseSSE(r io.Reader, onDelta func(Delta) error) (Response, error) {
 		if err := flush(); err != nil {
 			return Response{}, err
 		}
+		// EOF before message_stop: partial text is not a completed response.
+		return Response{}, fmt.Errorf("anthropic stream: incomplete stream (EOF before message_stop)")
 	}
 
 	var uses []ToolUse

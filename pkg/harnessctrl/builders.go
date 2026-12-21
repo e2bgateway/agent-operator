@@ -166,7 +166,13 @@ func BuildPod(s *agentv1alpha1.AgentSession, a *agentv1alpha1.ManagedAgent, imag
 	}
 	return &corev1.Pod{
 		Name: name, Namespace: s.Namespace,
-		Labels: map[string]string{peerLabelKey: peerLabelValue, SessionLabel: s.Name, ManagedByLabel: managedByValue},
+		// The agent label mirrors the AgentPolicy egress selector so the
+		// harness egress NetworkPolicy selects this Pod (peer label alone
+		// cannot match the managed-agent podSelector).
+		Labels: map[string]string{
+			peerLabelKey: peerLabelValue, SessionLabel: s.Name, ManagedByLabel: managedByValue,
+			"agent.managed.io/agent": a.Name,
+		},
 		Spec: corev1.PodSpec{
 			RestartPolicy:      corev1.RestartPolicyOnFailure,
 			ServiceAccountName: name,

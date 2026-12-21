@@ -27,15 +27,60 @@ import (
 )
 
 // newTestClient starts an httptest gateway and returns a Client pointed at it.
+// TLS: the credentialed test key requires https (plaintext is refused).
 func newTestClient(t *testing.T, h http.HandlerFunc) *Client {
 	t.Helper()
-	srv := httptest.NewServer(h)
+	srv := httptest.NewTLSServer(h)
 	t.Cleanup(srv.Close)
 	return &Client{Endpoint: srv.URL, Model: "claude-test", APIKey: "test-key", HTTP: srv.Client()}
 }
 
 func userRequest() Request {
 	return Request{Messages: []Message{{Role: "user", Content: "hi"}}}
+}
+
+// TestCompleteRejectsAPIKeyOverHTTP: a credentialed request must never go out
+// over plaintext HTTP to a remote host (CWE-319); keyless HTTP and loopback
+// HTTP (local mocks) stay available.
+func TestCompleteRejectsAPIKeyOverHTTP(t *testing.T) {
+	// TEST-NET address: the guard must reject before any dial.
+	c := &Client{Endpoint: "http://192.0.2.1:9", Model: "m", APIKey: "secret"}
+	_, err := c.Complete(context.Background(), userRequest())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "https")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"content":[]}`)
+	}))
+	t.Cleanup(srv.Close)
+	keyless := &Client{Endpoint: srv.URL, Model: "m", HTTP: srv.Client()}
+	_, err = keyless.Complete(context.Background(), userRequest())
+	require.NoError(t, err, "keyless HTTP (local mock) must keep working")
+
+	loopback := &Client{Endpoint: srv.URL, Model: "m", APIKey: "secret", HTTP: srv.Client()}
+	_, err = loopback.Complete(context.Background(), userRequest())
+	require.NoError(t, err, "loopback HTTP never traverses the network")
+}
+
+func TestCompleteStreamRejectsAPIKeyOverHTTP(t *testing.T) {
+	c := &Client{Endpoint: "http://192.0.2.1:9", Model: "m", APIKey: "secret"}
+	_, err := c.CompleteStream(context.Background(), userRequest(), nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "https")
+}
+
+// TestCompleteRefusesPlaintextRedirect: an https→http redirect hop to a
+// remote host must not carry the Authorization header onto plaintext.
+func TestCompleteRefusesPlaintextRedirect(t *testing.T) {
+	tls := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "http://192.0.2.1/v1/messages")
+		w.WriteHeader(http.StatusFound)
+	}))
+	t.Cleanup(tls.Close)
+	c := &Client{Endpoint: tls.URL, Model: "m", APIKey: "secret", HTTP: tls.Client()}
+	_, err := c.Complete(context.Background(), userRequest())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "plaintext")
 }
 
 func TestCompleteTextRoundTrip(t *testing.T) {

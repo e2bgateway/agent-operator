@@ -62,21 +62,45 @@ func harnessPod(name, ns string) *corev1.Pod {
 func TestQuotaAggregatesHarnessPods(t *testing.T) {
 	skipWithoutEnvtest(t)
 	require.NoError(t, k8sClient.Create(ctx, &corev1.Namespace{Name: "hquota-agg"}))
-	q := &agentv1alpha1.AgentQuota{
-		Name: "default", Namespace: "hquota-agg",
-		Spec: agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{HarnessPods: 5}},
-	}
-	require.NoError(t, k8sClient.Create(ctx, q))
+	// Pods first: the quota's initial reconciliation must see the intended
+	// inputs (a Pod created later may wait for the 30s periodic requeue).
 	require.NoError(t, k8sClient.Create(ctx, harnessPod("agg-harness", "hquota-agg")))
 	// An unlabeled Pod does not count.
 	plain := harnessPod("agg-plain", "hquota-agg")
 	plain.Labels = nil
 	require.NoError(t, k8sClient.Create(ctx, plain))
+	q := &agentv1alpha1.AgentQuota{
+		Name: "default", Namespace: "hquota-agg",
+		Spec: agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{HarnessPods: 5}},
+	}
+	require.NoError(t, k8sClient.Create(ctx, q))
 	eventually(t, 20*time.Second, func() bool {
 		var cur agentv1alpha1.AgentQuota
 		return k8sClient.Get(ctx, types.NamespacedName{Name: "default", Namespace: "hquota-agg"}, &cur) == nil &&
 			cur.Status.Used.HarnessPods == 1
 	})
+}
+
+// Over-cap harness usage must not refuse zero-request callers (ordinary
+// task/agent admission); only a caller requesting a new harness slot is gated.
+func TestCheckQuotaHarnessOverCapAllowsZeroRequest(t *testing.T) {
+	skipWithoutEnvtest(t)
+	require.NoError(t, k8sClient.Create(ctx, &corev1.Namespace{Name: "hquota-over"}))
+	require.NoError(t, k8sClient.Create(ctx, harnessPod("over-h1", "hquota-over")))
+	require.NoError(t, k8sClient.Create(ctx, harnessPod("over-h2", "hquota-over")))
+	require.NoError(t, k8sClient.Create(ctx, &agentv1alpha1.AgentQuota{
+		Name: "default", Namespace: "hquota-over",
+		Spec: agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{HarnessPods: 1}},
+	}))
+	// used=2 > hard=1: a task append (0 harness requested) still passes.
+	allowed, _, err := CheckQuota(ctx, k8sClient, "hquota-over", 0, 1, 0)
+	require.NoError(t, err)
+	require.True(t, allowed, "zero-harness admission must not be blocked by over-cap usage")
+	// A new harness Pod (1 requested) is still denied.
+	allowed, reason, err := CheckQuota(ctx, k8sClient, "hquota-over", 0, 0, 1)
+	require.NoError(t, err)
+	require.False(t, allowed)
+	require.Contains(t, reason, "harnessPods")
 }
 
 func TestCheckQuotaHarnessPods(t *testing.T) {

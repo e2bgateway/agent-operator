@@ -15,7 +15,9 @@
 package task
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -391,4 +393,144 @@ func TestTaskAsyncSessionUnchanged(t *testing.T) {
 	require.Nil(t, meta.FindStatusCondition(live.Status.Conditions, "SyncWaiting"))
 	_, submitted := f.submitted("tmas-task")
 	require.False(t, submitted)
+}
+
+// TestTaskSyncCreateSessionReuseResolves: a create-session task reusing an
+// existing sync-mode <task>-sess must keep polling the reply on the fast path
+// (no spec.sessionRef) instead of requeuing forever.
+func TestTaskSyncCreateSessionReuseResolves(t *testing.T) {
+	skipWithoutEnvtest(t)
+	createEnvWithTemplate(t, "tmc-env", "tmc-tmpl")
+	createReadyAgent(t, "tmc-agent")
+	cleanupAgent(t, "tmc-agent", "default")
+	cleanupSession(t, "tmc-task-sess", "default")
+	s := &agentv1alpha1.AgentSession{
+		Name: "tmc-task-sess", Namespace: "default",
+		Labels: map[string]string{taskSessionLabel: "tmc-task"},
+		Spec: agentv1alpha1.AgentSessionSpec{
+			AgentRef:       corev1.LocalObjectReference{Name: "tmc-agent"},
+			EnvironmentRef: &corev1.LocalObjectReference{Name: "tmc-env"},
+			Execution:      &agentv1alpha1.SessionExecution{Mode: "sync"},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, s))
+	driveSandboxReady(t, "tmc-task-sess-sbx", "default", "10.1.7.10")
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, "tmc-task-sess").Status.Phase == agentv1alpha1.SessionPhaseRunning
+	})
+
+	cleanupTask(t, "tmc-task", "default")
+	task := newTask("tmc-task", "tmc-agent")
+	task.Spec.Input.Raw = []byte(`{"message":"create sync"}`)
+	task.Spec.Execution = &agentv1alpha1.TaskExecution{Mode: "create-session"}
+	require.NoError(t, k8sClient.Create(ctx, task))
+
+	r := newFreshSyncReconciler()
+	eventually(t, 30*time.Second, func() bool {
+		_, _ = reconcileTask(t, r, "tmc-task")
+		return len(userMessages(t, getSession(t, "tmc-task-sess"))) > 0
+	})
+	sess := getSession(t, "tmc-task-sess")
+	var trigger events.Event
+	for _, ev := range userMessages(t, sess) {
+		if ev.CorrelationID == "tmc-task" {
+			trigger = ev
+		}
+	}
+	require.NotEmpty(t, trigger.EventID)
+	appendReplyTo(t, sess, trigger.EventID, "create sync reply")
+
+	eventually(t, 30*time.Second, func() bool {
+		_, _ = reconcileTask(t, r, "tmc-task")
+		return taskPhase(t, "tmc-task") == agentv1alpha1.TaskPhaseSucceeded
+	})
+	live := getTaskObj(t, "tmc-task")
+	var out map[string]any
+	require.NoError(t, json.Unmarshal(live.Status.Output.Raw, &out))
+	require.Equal(t, "create sync reply", out["assistantMessage"])
+	require.Equal(t, "tmc-task-sess", out["sessionRef"])
+	require.Nil(t, meta.FindStatusCondition(live.Status.Conditions, conditionSyncWaiting))
+}
+
+// TestTaskSyncLateReplyRejected: a reply STORED after the trigger deadline
+// must not succeed the task, even when read after an operator restart; the
+// wait still fails terminally at expiry.
+func TestTaskSyncLateReplyRejected(t *testing.T) {
+	skipWithoutEnvtest(t)
+	newSyncSessionFixture(t, "tml", "10.1.7.11")
+	newSyncTask(t, "tml")
+	r := newFreshSyncReconciler()
+	eventually(t, 30*time.Second, func() bool {
+		_, _ = reconcileTask(t, r, "tml-task")
+		return len(userMessages(t, getSession(t, "tml-sess"))) > 0
+	})
+	sess := getSession(t, "tml-sess")
+	var trigger events.Event
+	for _, ev := range userMessages(t, sess) {
+		if ev.CorrelationID == "tml-task" {
+			trigger = ev
+		}
+	}
+	require.NotEmpty(t, trigger.EventID)
+
+	// The reply's stored timestamp is past the 60s deadline (store clock on
+	// both sides — no operator-clock skew involved).
+	payload, err := json.Marshal(map[string]string{"message": "late reply"})
+	require.NoError(t, err)
+	_, err = suiteEvents.Append(ctx, sessionStreamKey(sess), events.Event{
+		Type:          events.TypeAssistantMessage,
+		Producer:      "agent-harness",
+		CorrelationID: trigger.EventID,
+		Visibility:    events.VisibilityUser,
+		Payload:       payload,
+		Timestamp:     trigger.Timestamp.Add(61 * time.Second),
+	})
+	require.NoError(t, err)
+
+	short := newFreshSyncReconciler()
+	short.syncWaitTimeout = 50 * time.Millisecond
+	eventually(t, 10*time.Second, func() bool {
+		_, _ = reconcileTask(t, short, "tml-task")
+		return taskPhase(t, "tml-task") == agentv1alpha1.TaskPhaseFailed
+	})
+	requireSyncTerminalFailed(t, "tml-task", "timed out")
+}
+
+// outageEventStore fails every Read while delegating the rest — a sustained
+// event-store outage during a sync wait.
+type outageEventStore struct{ events.EventStore }
+
+func (outageEventStore) Read(context.Context, string, int64, int) ([]events.Event, error) {
+	return nil, errors.New("event store outage")
+}
+
+// TestTaskSyncStoreOutageStillTimesOut: store read failures must not suspend
+// the sync deadline — a wait older than the timeout fails terminally even
+// when the trigger/reply cannot be read.
+func TestTaskSyncStoreOutageStillTimesOut(t *testing.T) {
+	skipWithoutEnvtest(t)
+	newSyncSessionFixture(t, "tmo", "10.1.7.12")
+	newSyncTask(t, "tmo")
+	r := newFreshSyncReconciler()
+	eventually(t, 30*time.Second, func() bool {
+		_, _ = reconcileTask(t, r, "tmo-task")
+		return meta.FindStatusCondition(getTaskObj(t, "tmo-task").Status.Conditions, conditionSyncWaiting) != nil
+	})
+
+	// Backdate the durable wait past the deadline (operator-restart shape).
+	pokeStatus(t, &agentv1alpha1.AgentTask{Name: "tmo-task", Namespace: "default"}, func(live *agentv1alpha1.AgentTask) {
+		for i := range live.Status.Conditions {
+			if live.Status.Conditions[i].Type == conditionSyncWaiting {
+				live.Status.Conditions[i].LastTransitionTime = metav1.NewTime(time.Now().Add(-2 * time.Minute))
+			}
+		}
+	})
+
+	outage := newFreshSyncReconciler()
+	outage.Events = outageEventStore{suiteEvents}
+	eventually(t, 10*time.Second, func() bool {
+		_, _ = reconcileTask(t, outage, "tmo-task")
+		return taskPhase(t, "tmo-task") == agentv1alpha1.TaskPhaseFailed
+	})
+	requireSyncTerminalFailed(t, "tmo-task", "timed out")
 }

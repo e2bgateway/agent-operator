@@ -175,16 +175,21 @@ func sessionSyncMode(sess *agentv1alpha1.AgentSession) bool {
 func (r *AgentTaskReconciler) awaitSyncReply(ctx context.Context, t *agentv1alpha1.AgentTask, sess *agentv1alpha1.AgentSession, trigger events.Event, out map[string]any) (ctrl.Result, error) {
 	reply, text, err := r.findSyncReply(ctx, sess, trigger)
 	if err != nil {
+		if r.syncWaitExpired(t) {
+			return r.failSyncWaitExpired(ctx, t)
+		}
 		return ctrl.Result{}, err
 	}
-	if reply != nil {
+	timeout := r.syncTimeout()
+	// A reply STORED after the trigger deadline is rejected (store clocks on
+	// both sides); one stored before expiry still succeeds after a restart.
+	if reply != nil && !reply.Timestamp.After(trigger.Timestamp.Add(timeout)) {
 		out["assistantMessage"] = text
 		out["assistantEventId"] = reply.EventID
 		out["assistantSequence"] = reply.Sequence
 		meta.RemoveStatusCondition(&t.Status.Conditions, conditionSyncWaiting)
 		return r.succeedSessionTask(ctx, t, sess, out)
 	}
-	timeout := r.syncTimeout()
 	if time.Since(trigger.Timestamp) >= timeout {
 		t.Status.Attempts++
 		meta.RemoveStatusCondition(&t.Status.Conditions, conditionSyncWaiting)
@@ -215,14 +220,23 @@ func (r *AgentTaskReconciler) awaitSyncReply(ctx context.Context, t *agentv1alph
 // re-appending or re-admitting: it re-resolves the session and the stored
 // user.message, then re-enters the bounded wait.
 func (r *AgentTaskReconciler) reconcileSyncWait(ctx context.Context, t *agentv1alpha1.AgentTask) (ctrl.Result, error) {
-	if r.Events == nil || t.Spec.SessionRef == nil {
+	if r.Events == nil {
 		// An unconfigured reconciler cannot read the store; requeue for one
 		// that can (never fall through to runtime polling).
 		return ctrl.Result{RequeueAfter: r.syncPoll()}, nil
 	}
+	// create-session tasks carry no sessionRef: the wait resolves the
+	// task-provisioned <task>-sess (CEL forbids sessionRef for that mode).
+	name := taskSessionName(t.Name)
+	if t.Spec.SessionRef != nil {
+		name = t.Spec.SessionRef.Name
+	}
 	var sess agentv1alpha1.AgentSession
-	if err := r.Client.Get(ctx, types.NamespacedName{Name: t.Spec.SessionRef.Name, Namespace: t.Namespace}, &sess); err != nil {
+	if err := r.Client.Get(ctx, types.NamespacedName{Name: name, Namespace: t.Namespace}, &sess); err != nil {
 		if !apierrors.IsNotFound(err) {
+			if r.syncWaitExpired(t) {
+				return r.failSyncWaitExpired(ctx, t)
+			}
 			return ctrl.Result{}, err
 		}
 		// The session is gone: no reply can ever land; fail terminally.
@@ -233,6 +247,9 @@ func (r *AgentTaskReconciler) reconcileSyncWait(ctx context.Context, t *agentv1a
 	}
 	trigger, err := r.syncTrigger(ctx, t, &sess)
 	if err != nil {
+		if r.syncWaitExpired(t) {
+			return r.failSyncWaitExpired(ctx, t)
+		}
 		return ctrl.Result{}, err
 	}
 	if trigger == nil {
@@ -301,6 +318,22 @@ func (r *AgentTaskReconciler) findSyncReply(ctx context.Context, sess *agentv1al
 			return nil, "", nil
 		}
 	}
+}
+
+// syncWaitExpired reports whether the durable SyncWaiting condition has aged
+// past the timeout — the fallback bound when store reads keep failing.
+func (r *AgentTaskReconciler) syncWaitExpired(t *agentv1alpha1.AgentTask) bool {
+	c := meta.FindStatusCondition(t.Status.Conditions, conditionSyncWaiting)
+	return c != nil && time.Since(c.LastTransitionTime.Time) >= r.syncTimeout()
+}
+
+// failSyncWaitExpired terminally fails a sync wait whose deadline passed while
+// the store was unreadable (no session touch: the store path is degraded).
+func (r *AgentTaskReconciler) failSyncWaitExpired(ctx context.Context, t *agentv1alpha1.AgentTask) (ctrl.Result, error) {
+	t.Status.Attempts++
+	meta.RemoveStatusCondition(&t.Status.Conditions, conditionSyncWaiting)
+	return r.finishTask(ctx, t, nil, agentv1alpha1.TaskPhaseFailed, agentv1alpha1.ConditionTaskFailed,
+		fmt.Sprintf("sync execution timed out after %s awaiting assistant reply (event store unreadable)", r.syncTimeout()))
 }
 
 func (r *AgentTaskReconciler) syncTimeout() time.Duration {

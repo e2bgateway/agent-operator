@@ -213,7 +213,9 @@ func TestCompleteStreamLargeDataLine(t *testing.T) {
 		"delta": map[string]string{"type": "text_delta", "text": big},
 	})
 	require.NoError(t, err)
-	body := "data: " + string(payload) + "\n\n"
+	body := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" +
+		"data: " + string(payload) + "\n\n" +
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
 	c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, body)
@@ -221,4 +223,34 @@ func TestCompleteStreamLargeDataLine(t *testing.T) {
 	resp, err := c.CompleteStream(context.Background(), userRequest(), nil)
 	require.NoError(t, err)
 	assert.Equal(t, big, resp.Text)
+}
+
+// TestCompleteStreamPrematureEOF: a body that ends before message_stop is an
+// incomplete stream, not a successful completion with partial text.
+func TestCompleteStreamPrematureEOF(t *testing.T) {
+	body := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" +
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n"
+	c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, body)
+	})
+	_, err := c.CompleteStream(context.Background(), userRequest(), nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "incomplete")
+}
+
+// TestCompleteStreamPreservesSchemaNumbers: injecting stream:true must not
+// round-trip tool-schema JSON numbers through float64 (2^53+1 loses precision).
+func TestCompleteStreamPreservesSchemaNumbers(t *testing.T) {
+	var rawBody []byte
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		rawBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, sseBody)
+	})
+	req := userRequest()
+	req.Tools = []Tool{{Name: "n", InputSchema: json.RawMessage(`{"type":"object","properties":{"n":{"enum":[9007199254740993]}}}`)}}
+	_, err := c.CompleteStream(context.Background(), req, nil)
+	require.NoError(t, err)
+	assert.Contains(t, string(rawBody), "9007199254740993", "large schema integer must survive the stream-flag injection")
 }

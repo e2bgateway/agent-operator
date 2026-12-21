@@ -137,7 +137,9 @@ Pinned by snapshot-completeness regression tests.
 ### AgentPolicy
 
 Implemented: selector, allowedTools whitelist, deniedTools blacklist
-(enforced in config rendering), CIDR egress → NetworkPolicies,
+(enforced in config rendering), CIDR egress → NetworkPolicies (the
+`<agent>-egress` selector also matches harness pods via an In expression on
+the name label plus the agent label),
 resourceCaps overlay, outputFilter passthrough, harness block
 (allowedImages prefix whitelist on the resolved harness image →
 HarnessReady=False PolicyRejected + no Pod; maxTurns capped at

@@ -1137,8 +1137,14 @@ enumeration).
   wait is bounded (60s from the store-assigned user.message timestamp,
   restart-safe; store/operator clock skew shifts the effective wait) and
   expiry fails the task terminally (TaskFailed "sync execution timed out ...
-  awaiting assistant reply"). asynchronous (default) succeeds on the stored
-  event, unchanged.
+  awaiting assistant reply"). A reply STORED after the trigger deadline is
+  rejected (store clocks on both sides); one stored before expiry still
+  succeeds when read after a restart. If store reads keep failing, the
+  durable SyncWaiting condition's age enforces the same deadline so an
+  outage cannot suspend the bound. A create-session task reusing a sync
+  `<task>-sess` resolves that name on the wait fast path (it carries no
+  sessionRef). asynchronous (default) succeeds on the stored event,
+  unchanged.
 - `create-session` first provisions `<task>-sess` (no ownerRef — it outlives
   the task; CEL forbids sessionRef for this mode; names over 63 chars are
   deterministically truncated with an fnv-1a hash suffix; an existing session
@@ -1151,7 +1157,10 @@ enumeration).
   `input.initialMessage` as `user.message` (key `initial:<UID>`) at first
   Running, so both the `task:<UID>` and `initial:<UID>` messages exist;
   the harness collapses consecutive identical user messages when it
-  replays the conversation.
+  replays the conversation. Each still drives its own turn (replay collapses
+  only the text): with `maxTurns=1` the first wake consumes the limit, so a
+  sync create-session task can time out waiting for its own correlated reply
+  — dispatch dedup that preserves the task correlation is a follow-up.
 - `interrupt` appends `session.interrupted` (key `interrupt:<UID>`) and sets
   desiredState=Paused (conflict-retried); the harness observes either signal
   mid-turn and cancels the in-flight model call (§11). Gate: Running or Paused
@@ -1185,7 +1194,9 @@ is the test gateway).
   is also accepted) and `harness.maxTurns`/`maxDurationSeconds` (0 =
   unlimited), `harness.checkpointEveryTurns` and `harness.recovery`
   (enabled/maxAttempts/backoff). `AGENT_MODEL_ENDPOINT`/`NAME`/`API_KEY`
-  override the file; the API key is env-only.
+  override the file; the API key is env-only and sent only over https
+  (loopback HTTP stays available for local mocks; plaintext redirect hops
+  are refused).
 - **Startup**: resolve the session (wait for `status.sessionID`), append
   `harness.started` once (internal, key `harness-started:<UID>`), then catch
   up the stream from sequence 0 — `status.eventSequence` may already point
@@ -1195,18 +1206,28 @@ is the test gateway).
 - **Restart semantics**: every harness `assistant.message`/`tool.call.result`
   carries `correlationId` = the triggering user.message's eventId; catch-up
   and backfill drive only user.messages with no correlated harness reply, so
-  a restart never re-drives completed turns or re-POSTs side-effecting
-  tools, and a message arriving mid-turn is never misattributed to another
-  turn's reply. The turn counter is seeded from existing harness idempotency
-  keys, so new turns never collide with pre-restart keys. A `tool.call.result`
-  marks its message answered even if the turn crashed before the final model
-  call — recovery does not re-drive, and therefore never completes, a turn
-  that crashed mid-tool after its result landed (a normal pause/interrupt
-  after a tool result has the same effect: no final reply on resume). Replay
-  keeps correlated replies attached to their triggering message even when a
-  newer user message arrived mid-turn; across a checkpoint prefix boundary,
-  replies correlated to a PREFIX user message land at the tail (the prefix
-  carries no EventIDs to re-attach the thread).
+  a restart never re-drives completed turns or re-POSTs a tool whose result
+  (or correlated reply) already landed, and a message arriving mid-turn is
+  never misattributed to another turn's reply. The turn counter is seeded
+  from existing harness idempotency keys, so new turns never collide with
+  pre-restart keys. A `tool.call.result` marks its message answered even if
+  the turn crashed before the final model call — recovery does not re-drive,
+  and therefore never completes, a turn that crashed mid-tool after its
+  result landed (a normal pause/interrupt after a tool result has the same
+  effect: no final reply on resume). Two crash windows sit outside that
+  guard: a stop after the assistant text is stored but before its requested
+  tools run (the text marks the trigger answered, so restart skips the
+  tools), and a stop after a tool POST succeeds but before its
+  `tool.call.result` is stored (the trigger looks unanswered, so recovery
+  may re-POST). Side-effecting tool endpoints need their own idempotency
+  protection; durable invocation identity is a follow-up. Replay keeps
+  correlated replies attached to their triggering message even when a newer
+  user message arrived mid-turn; a turn's replay is bounded at its triggering
+  message, so a later unanswered user message (and its reply) is excluded from
+  the current turn's context — it still gets its own turn — while checkpoint
+  snapshots replay the full stream unbounded. Across a checkpoint prefix boundary, replies
+  correlated to a PREFIX user message land at the tail (the prefix carries
+  no EventIDs to re-attach the thread).
 - **Checkpoints + recovery** (`checkpoint.go`): every
   `harness.checkpointEveryTurns` model turns the loop snapshots the full
   conversation (`[]modeladapter.Message` + turn count + covered sequence) via
@@ -1221,7 +1242,9 @@ is the test gateway).
   checkpoint slot is shared latest-wins with the session controller's
   lifecycle anchors (`ckpt_<UID>_<phase>`): recovery reads only `harness_`
   IDs, so an anchor written after a harness checkpoint supersedes it and
-  recovery falls back to a fresh start; an unreadable or invalid checkpoint
+  recovery falls back to a fresh start (if retention has since removed the
+  covered events, that conversation is no longer recoverable — separate
+  checkpoint storage is a follow-up); an unreadable or invalid checkpoint
   state (bad JSON, negative turns/sequence, state/checkpoint sequence
   mismatch, turns without messages) logs and starts fresh too — the slot is
   client-writable, so corruption never wedges the session. A terminal
@@ -1265,7 +1288,11 @@ is the test gateway).
   so event volume scales with response length — disable it for
   volume-sensitive deployments.
 - **Tool loop**: `tool_use` blocks POST the configured tool endpoint
-  (flattened input + `sessionId`, the runtime tool-call convention), append
+  (flattened input + `sessionId`, the runtime tool-call convention; the
+  sessionId is assigned after the argument copy so model arguments cannot
+  reroute the call to another session). `mcp`-type tools dispatch as a
+  JSON-RPC `tools/call` request instead, and a protocol error or `isError`
+  result is reported as a tool failure. Events append
   `tool.call.started`/`tool.call.result` (internal, keys
   `harness-tool-{started,result}:<UID>:<turn>:<toolUseId>`, correlationId =
   the triggering user.message's eventId) and feed the result back as the
@@ -1280,7 +1307,11 @@ is the test gateway).
   (adapter Message extension).
 - **Limits and completion**: `maxTurns`, `maxToolCalls` (per wake; at the
   cap remaining tool calls of the turn are dropped) and `maxDurationSeconds`
-  (active processing time only — paused time never counts) set
+  (active processing time only — paused time never counts; the remaining
+  budget also deadlines a pending model call and bounds append retries, so a
+  hanging endpoint or a sustained store outage completes the session at expiry
+  rather than keeping it Running — an already-running tool POST still finishes
+  durably) set
   `spec.desiredState=Completed` via Update (implicit resourceVersion lock,
   conflict-retried, UID-guarded; the owner's Cancelled/Completed intent
   wins) and exit. Shutdown (Pod deletion/roll/restart, ctx cancel) leaves the
@@ -1357,7 +1388,11 @@ denial). `policy.harness.allowedImages` is a prefix whitelist on the
 resolved image (rejected → no Pod), `maxTurns` caps the rendered config at
 min(spec, policy), and `maxToolCalls` takes the policy value and is enforced
 by the harness loop per wake: at the cap the session completes gracefully
-(like maxTurns) and remaining tool calls in the turn are dropped. The agent
+(like maxTurns) and remaining tool calls in the turn are dropped. AgentPolicy
+egress rules also cover harness pods: the `<agent>-egress` podSelector matches
+`agent.managed.io/agent` plus an In expression on `app.kubernetes.io/name`
+(`managed-agent` + `agent-harness`), and the harness Pod carries the agent
+label. The agent
 creation quota gate is keyed on revision admission (§4 step 4): admitted
 harness-only agents skip it and keep reconciling over budget; new agents are
 gated with add=0, so usage at exactly the limit never blocks them.

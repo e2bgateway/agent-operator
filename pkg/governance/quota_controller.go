@@ -149,7 +149,9 @@ func CheckQuota(ctx context.Context, c client.Client, ns string, addAgents, addT
 	if q.Spec.Hard.GPU > 0 && used.GPU > q.Spec.Hard.GPU {
 		return false, "gpu quota exceeded", nil
 	}
-	if q.Spec.Hard.HarnessPods > 0 && used.HarnessPods+addHarnessPods > q.Spec.Hard.HarnessPods {
+	// Gate only callers requesting a harness slot: existing over-cap usage
+	// (e.g. the cap was lowered) must not block unrelated task/agent admission.
+	if addHarnessPods > 0 && q.Spec.Hard.HarnessPods > 0 && used.HarnessPods+addHarnessPods > q.Spec.Hard.HarnessPods {
 		return false, "harnessPods quota exceeded", nil
 	}
 	return true, "", nil

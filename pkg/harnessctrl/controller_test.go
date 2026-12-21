@@ -231,6 +231,39 @@ func TestHarnessTerminalDeletesPod(t *testing.T) {
 	})
 }
 
+// A terminal session must not delete a same-named Pod owned by another actor:
+// deletePod requires the managed label and the session's controller UID.
+func TestHarnessTerminalDeletePodSparesForeignOwner(t *testing.T) {
+	skipWithoutEnvtest(t)
+	s := fixture(t, "termforeign", &agentv1alpha1.HarnessSpec{})
+	waitRunning(t, s.Name)
+	nn := types.NamespacedName{Name: s.Name + "-harness", Namespace: "default"}
+	eventually(t, 30*time.Second, func() bool {
+		var pod corev1.Pod
+		return k8sClient.Get(ctx, nn, &pod) == nil
+	})
+	// Adopt the Pod to a foreign controller UID (a replacement's workload).
+	eventually(t, 10*time.Second, func() bool {
+		var live corev1.Pod
+		if k8sClient.Get(ctx, nn, &live) != nil {
+			return false
+		}
+		live.OwnerReferences[0].UID = types.UID("foreign-terminal-uid")
+		return k8sClient.Update(ctx, &live) == nil
+	})
+	live := getSession(t, s.Name)
+	live.Spec.DesiredState = agentv1alpha1.DesiredStateCompleted
+	require.NoError(t, k8sClient.Update(ctx, live))
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, s.Name).Status.Phase == agentv1alpha1.SessionPhaseCompleted
+	})
+	// The foreign-owned Pod survives the terminal drop.
+	consistently(t, 2*time.Second, func() bool {
+		var pod corev1.Pod
+		return k8sClient.Get(ctx, nn, &pod) == nil
+	})
+}
+
 // Paused sessions keep the Pod: the loop waits out the pause in-place.
 func TestHarnessPausedKeepsPod(t *testing.T) {
 	skipWithoutEnvtest(t)

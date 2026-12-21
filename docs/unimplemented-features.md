@@ -216,12 +216,40 @@ Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
   Sequence the current `eventSequence`. A failed write is best-effort (30s
   requeue) and never demotes the phase. The harness writes conversation-state
   checkpoints (`checkpointEveryTurns`, `harness_<UID>_<turn>`) into the same
-  latest-wins slot; recovery reads only `harness_` IDs (§11).
-- **Runtime-child cleanup short-circuits on a missing StatefulSet**: dropping
-  `spec.image` deletes the runtime Services/PVC/STS only while the STS still
-  exists (so steady-state harness-only reconciles issue no Deletes). If the
-  STS was lost out-of-band in that window while Services/PVC remain, those
-  orphans are not cleaned — a narrow upgrade-window edge, manual deletion.
+  latest-wins slot; recovery reads only `harness_` IDs (§11). An idle-pause
+  anchor written after a conversation checkpoint therefore supersedes it:
+  recovery falls back to event replay, and if retention has removed the
+  covered events the conversation is no longer recoverable. Separate
+  conversation/lifecycle checkpoint storage is a follow-up.
+- **Harness reads do not resolve offloaded payloads**: the production
+  LimitingStore offloads payloads/state over 32 KiB to `{"$ref","size"}`
+  stubs, and the Event API returns them unchanged (no resolution route).
+  Harness replay, checkpoint recovery and the sync-reply reader parse inline
+  payloads only, so an oversized prompt/reply/checkpoint state is silently
+  empty to them (a >32 KiB prompt drops out of the conversation; an oversized
+  checkpoint state fails the sequence cross-check and starts fresh; an
+  oversized sync reply reports an empty assistantMessage). A payload
+  resolution path for remote readers is a follow-up; keep payloads under the
+  inline limit until then.
+- **Harness HTTP tool auth is not projected**: `AgentTool.spec.http.authSecretRef`
+  is honored by the legacy runtime config but the harness ToolEntry carries no
+  auth field and `postTool` sends only Content-Type, so a backend requiring the
+  configured token rejects every harness call. Carrying the ref through the
+  harness contract and resolving it (with scoped secret-read RBAC) is a
+  follow-up under Phase 4 credential projection.
+- **Harness tool re-drive crash windows**: the no-re-POST guarantee covers
+  turns whose correlated reply/result already landed. A crash after the
+  assistant text is stored but before its tools run skips those tools on
+  restart; a crash after a tool POST succeeds but before its result is stored
+  may re-POST. Side-effecting tool endpoints need their own idempotency
+  protection; durable tool-plan/invocation identity is a follow-up
+  (architecture §11).
+- **Duplicate wake dispatch**: a create-session task's `task:<UID>` and the
+  controller's `initial:<UID>` enqueues both drive their own turn (replay
+  collapses only the text). With `maxTurns=1` the first wake consumes the
+  limit, so a sync create-session task can time out waiting for its own
+  correlated reply; dispatch dedup preserving the task correlation is a
+  follow-up.
 - **Harness config-hash covers the secret ref, not its value**: the Pod-roll
   annotation hashes the rendered config, event-api URL and the model API-key
   secret REF (name/key). Rotating the secret's value in place does not roll

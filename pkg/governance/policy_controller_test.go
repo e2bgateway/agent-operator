@@ -22,6 +22,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 
@@ -168,6 +169,66 @@ func TestPolicyPreservesEnvironmentNetworkPolicy(t *testing.T) {
 	})
 	require.NoError(t, k8sClient.Get(ctx, types.NamespacedName{Name: "keep-env-egress", Namespace: ns}, &kept),
 		"environment-labeled egress NP must survive repeated policy reconciles")
+}
+
+// The agent egress NP selects harness pods too: both carry the agent label,
+// and the name label is matched with an In expression (managed-agent +
+// agent-harness). Cleanup removes the NP once the agent no longer matches.
+func TestPolicyEgressCoversHarnessPods(t *testing.T) {
+	skipWithoutEnvtest(t)
+	const ns = "harness-np"
+	require.NoError(t, k8sClient.Create(ctx, &corev1.Namespace{Name: ns}))
+	a := &agentv1alpha1.ManagedAgent{
+		Name: "hnp-agent", Namespace: ns, Labels: map[string]string{"tier": "hnp"},
+		Spec: agentv1alpha1.ManagedAgentSpec{
+			Model:   agentv1alpha1.ModelSpec{Endpoint: "http://llm:8000/v1", Name: "m"},
+			Harness: &agentv1alpha1.HarnessSpec{Image: "harness:1", Version: "v1"},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, a))
+	p := &agentv1alpha1.AgentPolicy{
+		Name: "hnp-pol", Namespace: ns,
+		Spec: agentv1alpha1.AgentPolicySpec{
+			Selector: metav1.LabelSelector{MatchLabels: map[string]string{"tier": "hnp"}},
+			Egress:   []agentv1alpha1.EgressRule{{CIDR: "10.0.0.0/8", Ports: []int32{443}}},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, p))
+	npNN := types.NamespacedName{Name: "hnp-agent-egress", Namespace: ns}
+	eventually(t, 15*time.Second, func() bool {
+		var np networkingv1.NetworkPolicy
+		return k8sClient.Get(ctx, npNN, &np) == nil
+	})
+	var np networkingv1.NetworkPolicy
+	require.NoError(t, k8sClient.Get(ctx, npNN, &np))
+	require.Equal(t, "hnp-agent", np.Spec.PodSelector.MatchLabels["agent.managed.io/agent"])
+	require.Len(t, np.Spec.PodSelector.MatchExpressions, 1)
+	expr := np.Spec.PodSelector.MatchExpressions[0]
+	require.Equal(t, "app.kubernetes.io/name", expr.Key)
+	require.Equal(t, metav1.LabelSelectorOpIn, expr.Operator)
+	require.ElementsMatch(t, []string{"managed-agent", "agent-harness"}, expr.Values)
+	require.Equal(t, "10.0.0.0/8", np.Spec.Egress[0].To[0].IPBlock.CIDR)
+
+	// The selector must match both a runtime pod and a harness pod.
+	sel, err := metav1.LabelSelectorAsSelector(&np.Spec.PodSelector)
+	require.NoError(t, err)
+	require.True(t, sel.Matches(labels.Set{"app.kubernetes.io/name": "managed-agent", "agent.managed.io/agent": "hnp-agent"}))
+	require.True(t, sel.Matches(labels.Set{"app.kubernetes.io/name": "agent-harness", "agent.managed.io/agent": "hnp-agent"}))
+	require.False(t, sel.Matches(labels.Set{"app.kubernetes.io/name": "agent-harness", "agent.managed.io/agent": "other"}))
+
+	// Narrow the selector: the NP must go away.
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var cur agentv1alpha1.AgentPolicy
+		if err := k8sClient.Get(ctx, types.NamespacedName{Name: "hnp-pol", Namespace: ns}, &cur); err != nil {
+			return err
+		}
+		cur.Spec.Selector = metav1.LabelSelector{MatchLabels: map[string]string{"tier": "none"}}
+		return k8sClient.Update(ctx, &cur)
+	}))
+	eventually(t, 15*time.Second, func() bool {
+		var np networkingv1.NetworkPolicy
+		return k8sClient.Get(ctx, npNN, &np) != nil
+	})
 }
 
 // A policy created BEFORE a matching agent must still apply: the agent watch

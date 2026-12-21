@@ -204,8 +204,68 @@ func TestImageRemovedDeletesRuntimeChildren(t *testing.T) {
 	require.True(t, got.Status.Harness.Ready)
 }
 
-// Steady-state harness-only reconciles must not issue NotFound Deletes for
-// the runtime children every pass: the StatefulSet Get guards the cleanup.
+// Same-named runtime children owned by another actor must survive the
+// harness-only cleanup: a name match alone never authorizes deletion.
+func TestImageRemovedCleanupSparesForeignChildren(t *testing.T) {
+	s := harnessOnlyScheme(t)
+	a := harnessOnlyAgent("foreign-children")
+	foreignSTS := BuildStatefulSet(a)
+	foreignSvc := BuildService(a)
+	foreignHeadless := BuildHeadlessService(a)
+	foreignPVC := BuildPVC(a)
+	c := fake.NewClientBuilder().WithScheme(s).
+		WithObjects(a, foreignSTS, foreignSvc, foreignHeadless, foreignPVC).
+		WithStatusSubresource(a).Build()
+	r := &ManagedAgentReconciler{Client: c, Scheme: s, EventAPIEnabled: true}
+	nn := types.NamespacedName{Name: a.Name, Namespace: a.Namespace}
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: nn})
+	require.NoError(t, err)
+
+	for _, obj := range []client.Object{
+		&appsv1.StatefulSet{},
+		&corev1.Service{},
+	} {
+		require.NoError(t, c.Get(context.Background(), nn, obj), "foreign runtime child must survive: %T", obj)
+	}
+	var hsvc corev1.Service
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: a.Name + "-headless", Namespace: a.Namespace}, &hsvc))
+	var pvc corev1.PersistentVolumeClaim
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: PVCName(a), Namespace: a.Namespace}, &pvc))
+}
+
+// An out-of-band StatefulSet loss must not strand the remaining runtime
+// children: cleanup continues per child instead of short-circuiting.
+func TestImageRemovedCleanupContinuesWithoutSTS(t *testing.T) {
+	s := harnessOnlyScheme(t)
+	a := harnessOnlyAgent("sts-lost")
+	a.Spec.Image = "mock-runtime:dev"
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(a).WithStatusSubresource(a).Build()
+	r := &ManagedAgentReconciler{Client: c, Scheme: s, EventAPIEnabled: true}
+	nn := types.NamespacedName{Name: a.Name, Namespace: a.Namespace}
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: nn})
+	require.NoError(t, err)
+
+	// The StatefulSet disappears out-of-band while Services/PVC remain.
+	require.NoError(t, c.Delete(context.Background(), BuildStatefulSet(a)))
+	require.NoError(t, c.Get(context.Background(), nn, a))
+	a.Spec.Image = ""
+	require.NoError(t, c.Update(context.Background(), a))
+	_, err = r.Reconcile(context.Background(), ctrl.Request{NamespacedName: nn})
+	require.NoError(t, err)
+
+	var svc corev1.Service
+	err = c.Get(context.Background(), nn, &svc)
+	require.True(t, apierrors.IsNotFound(err), "orphaned Service must be deleted without the STS")
+	var hsvc corev1.Service
+	err = c.Get(context.Background(), types.NamespacedName{Name: a.Name + "-headless", Namespace: a.Namespace}, &hsvc)
+	require.True(t, apierrors.IsNotFound(err), "orphaned headless Service must be deleted without the STS")
+	var pvc corev1.PersistentVolumeClaim
+	err = c.Get(context.Background(), types.NamespacedName{Name: PVCName(a), Namespace: a.Namespace}, &pvc)
+	require.True(t, apierrors.IsNotFound(err), "orphaned session PVC must be deleted without the STS")
+}
+
+// Steady-state harness-only reconciles must not issue Deletes for absent
+// runtime children: each child Get short-circuits on NotFound.
 func TestHarnessOnlyReconcileSkipsRuntimeDeletes(t *testing.T) {
 	s := harnessOnlyScheme(t)
 	a := harnessOnlyAgent("no-deletes")

@@ -125,7 +125,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	switch s.Status.Phase {
 	case agentv1alpha1.SessionPhaseCancelled, agentv1alpha1.SessionPhaseCompleted, agentv1alpha1.SessionPhaseExpired:
 		// Terminal: the loop exits; drop the Pod, keep identity until GC.
-		if err := r.deletePod(ctx, req.NamespacedName); err != nil {
+		if err := r.deletePod(ctx, req.NamespacedName, s.UID); err != nil {
 			return ctrl.Result{}, err
 		}
 		if err := r.syncHarnessFailed(ctx, &s, nil); err != nil {
@@ -171,7 +171,7 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 	if harnessPol != nil && !governance.HarnessImageAllowed(image, harnessPol.AllowedImages) {
 		// PolicyRejected: no Pod; drop one left from a prior image/policy.
 		// The agent controller surfaces HarnessReady=False PolicyRejected.
-		if err := r.deletePod(ctx, types.NamespacedName{Name: s.Name, Namespace: s.Namespace}); err != nil {
+		if err := r.deletePod(ctx, types.NamespacedName{Name: s.Name, Namespace: s.Namespace}, s.UID); err != nil {
 			return ctrl.Result{}, err
 		}
 		if err := r.syncHarnessFailed(ctx, s, nil); err != nil {
@@ -282,9 +282,10 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 	// the annotation existed carry "" and roll once on the first reconcile.
 	if live.Spec.Containers[0].Image != image || live.Annotations[configHashAnnotation] != hash {
 		// Force-delete (grace 0) drops the stale Pod promptly; the rolled Pod
-		// recovers a still-Running session (shutdown never completes it).
-		if err := r.Client.Delete(ctx, &live, client.GracePeriodSeconds(0)); err != nil {
-			return ctrl.Result{}, client.IgnoreNotFound(err)
+		// recovers a still-Running session (shutdown never completes it). The
+		// shared deletePod guard spares a same-named foreign-owned Pod.
+		if err := r.deletePod(ctx, types.NamespacedName{Name: s.Name, Namespace: s.Namespace}, s.UID); err != nil {
+			return ctrl.Result{}, err
 		}
 	}
 	return ctrl.Result{}, r.clearQuotaCondition(ctx, s)
@@ -418,11 +419,24 @@ func (r *Reconciler) deleteChildren(ctx context.Context, nn types.NamespacedName
 }
 
 // deletePod force-deletes the harness Pod (grace 0 → SIGKILL) for a prompt drop
-// on the terminal/policy-rejected paths. Shutdown never completes the session,
-// so the grace period is only a drain-latency choice, not a correctness one.
-func (r *Reconciler) deletePod(ctx context.Context, nn types.NamespacedName) error {
+// on the terminal/policy-rejected/roll paths. It requires the managed label and
+// the session's controller UID (name alone is not ownership) and deletes with a
+// UID precondition. Shutdown never completes the session, so grace is only a
+// drain-latency choice, not a correctness one.
+func (r *Reconciler) deletePod(ctx context.Context, nn types.NamespacedName, uid types.UID) error {
 	pod := &corev1.Pod{Name: nameFor(nn.Name), Namespace: nn.Namespace}
-	if err := r.Client.Delete(ctx, pod, client.GracePeriodSeconds(0)); err != nil && !apierrors.IsNotFound(err) {
+	if err := r.Client.Get(ctx, client.ObjectKeyFromObject(pod), pod); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if pod.Labels[ManagedByLabel] != managedByValue {
+		return nil // not rendered by this controller (e.g. a manual harness)
+	}
+	if owner := metav1.GetControllerOf(pod); owner == nil || owner.UID != uid {
+		return nil // a same-named replacement's Pod is not ours to drop
+	}
+	podUID := pod.GetUID()
+	if err := r.Client.Delete(ctx, pod, client.GracePeriodSeconds(0), client.Preconditions{UID: &podUID}); err != nil &&
+		!apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
 		return err
 	}
 	return nil

@@ -222,6 +222,8 @@ func TestBuildPodShape(t *testing.T) {
 	assert.False(t, hasKey)
 	assert.Equal(t, "agent-harness", pod.Labels["app.kubernetes.io/name"])
 	assert.Equal(t, "sess", pod.Labels[SessionLabel])
+	// The agent label lets the AgentPolicy harness egress NP select this Pod.
+	assert.Equal(t, a.Name, pod.Labels["agent.managed.io/agent"])
 	require.Len(t, pod.Spec.Volumes, 1)
 	assert.Equal(t, "sess-harness-config", pod.Spec.Volumes[0].ConfigMap.Name)
 }

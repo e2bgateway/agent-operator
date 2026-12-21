@@ -309,19 +309,29 @@ func TestHarnessOperator(t *testing.T) {
 			return err == nil && hasEventType(evs, events.TypeHarnessCheckpointed)
 		}, time.Minute, time.Second, "harness.checkpointed missing")
 
-		// Restart mid-conversation: force-delete (grace 0 → SIGKILL) so the
-		// harness shutdown hook cannot complete the session on SIGTERM; the
-		// operator recreates the create-only Pod and the loop recovers.
+		// Restart mid-conversation: force-delete (grace 0 → immediate SIGKILL,
+		// no grace-period wait); the operator recreates the create-only Pod
+		// and the loop recovers.
 		oldPod := &corev1.Pod{Name: sessName + "-harness", Namespace: f.Namespace}
 		require.NoError(t, f.Client.Delete(ctx, oldPod, client.GracePeriodSeconds(0)))
+		// Wait for the REPLACEMENT (new UID, not terminating, Ready): the
+		// controller may recreate before a poll observes the deletion gap.
 		nn := types.NamespacedName{Name: sessName + "-harness", Namespace: f.Namespace}
+		var second corev1.Pod
 		require.Eventually(t, func() bool {
-			var p corev1.Pod
-			return apierrors.IsNotFound(f.Client.Get(ctx, nn, &p))
-		}, 2*time.Minute, time.Second, "old harness pod not removed")
-		second, err := f.WaitForHarnessPod(ctx, sessName, 2*time.Minute)
-		require.NoError(t, err)
-		require.NotEqual(t, first.UID, second.UID)
+			if err := f.Client.Get(ctx, nn, &second); err != nil {
+				return false
+			}
+			if second.UID == first.UID || second.DeletionTimestamp != nil {
+				return false
+			}
+			for _, c := range second.Status.Conditions {
+				if c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue {
+					return true
+				}
+			}
+			return false
+		}, 2*time.Minute, time.Second, "replacement harness pod not Ready")
 		// The session stayed Running (no graceful completion).
 		var liveS agentv1alpha1.AgentSession
 		require.NoError(t, f.Client.Get(ctx, types.NamespacedName{Name: sessName, Namespace: f.Namespace}, &liveS))
