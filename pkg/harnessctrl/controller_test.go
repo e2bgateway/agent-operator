@@ -603,6 +603,188 @@ func TestHarnessConfigRollProceedsAtCap(t *testing.T) {
 	})
 }
 
+// policyHash canonicalizes AgentPolicy inputs: list order and nil-vs-empty
+// never change the hash; any policy input change does.
+func TestPolicyHashCanonical(t *testing.T) {
+	p3, p5 := int32(3), int32(5)
+	base := policyHash(RenderOptions{})
+	assert.Equal(t, base, policyHash(RenderOptions{AllowedTools: []string{}, DeniedTools: []string{}}))
+	assert.Equal(t,
+		policyHash(RenderOptions{AllowedTools: []string{"a", "b"}, DeniedTools: []string{"c"}, MaxTurns: &p3}),
+		policyHash(RenderOptions{AllowedTools: []string{"b", "a"}, DeniedTools: []string{"c"}, MaxTurns: &p3}))
+	assert.NotEqual(t, base, policyHash(RenderOptions{DeniedTools: []string{"a"}}))
+	assert.NotEqual(t, base, policyHash(RenderOptions{MaxTurns: &p3}))
+	assert.NotEqual(t, base, policyHash(RenderOptions{MaxToolCalls: &p3}))
+	assert.NotEqual(t, policyHash(RenderOptions{MaxTurns: &p3}), policyHash(RenderOptions{MaxTurns: &p5}))
+	assert.NotEqual(t,
+		policyHash(RenderOptions{AllowedTools: []string{"a"}}),
+		policyHash(RenderOptions{DeniedTools: []string{"a"}}))
+}
+
+// A policy edit (deniedTools) must stop policy-invalid execution even over
+// quota: the harness loads config once at startup, so keeping the old Pod
+// would leave now-denied tools callable. The Pod drops; recreate waits for
+// budget on the creation gate.
+func TestHarnessPolicyChangeDropsPodOverQuota(t *testing.T) {
+	skipWithoutEnvtest(t)
+	pol := &agentv1alpha1.AgentPolicy{
+		Name: "drop-policy", Namespace: "default",
+		Spec: agentv1alpha1.AgentPolicySpec{Selector: metav1.LabelSelector{}},
+	}
+	require.NoError(t, k8sClient.Create(ctx, pol))
+	cleanup(t, pol)
+	s := fixture(t, "poldrop", &agentv1alpha1.HarnessSpec{})
+	attachPolicy(t, "poldrop-agent", pol.Name)
+	waitRunning(t, s.Name)
+	nn := types.NamespacedName{Name: s.Name + "-harness", Namespace: "default"}
+	var first corev1.Pod
+	eventually(t, 30*time.Second, func() bool {
+		return k8sClient.Get(ctx, nn, &first) == nil
+	})
+
+	q := &agentv1alpha1.AgentQuota{
+		Name: "default", Namespace: "default",
+		Spec: agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{HarnessPods: 1}},
+	}
+	require.NoError(t, k8sClient.Create(ctx, q))
+	cleanup(t, q)
+	filler := &corev1.Pod{
+		Name: "poldrop-filler", Namespace: "default",
+		Labels: map[string]string{"app.kubernetes.io/name": "agent-harness"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "harness", Image: "agent-harness:test"}},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, filler))
+	cleanup(t, filler)
+
+	// Deny the fixture tool: both config-hash and policy-hash change.
+	eventually(t, 10*time.Second, func() bool {
+		var live agentv1alpha1.AgentPolicy
+		if k8sClient.Get(ctx, types.NamespacedName{Name: pol.Name, Namespace: "default"}, &live) != nil {
+			return false
+		}
+		live.Spec.DeniedTools = []string{"poldrop-tool"}
+		return k8sClient.Update(ctx, &live) == nil
+	})
+	eventually(t, 30*time.Second, func() bool {
+		var pod corev1.Pod
+		return apierrors.IsNotFound(k8sClient.Get(ctx, nn, &pod))
+	})
+	consistently(t, 2*time.Second, func() bool {
+		var pod corev1.Pod
+		return apierrors.IsNotFound(k8sClient.Get(ctx, nn, &pod))
+	})
+
+	// Free the slot: the Pod returns without the denied tool.
+	require.NoError(t, k8sClient.Delete(ctx, filler))
+	var next corev1.Pod
+	eventually(t, 30*time.Second, func() bool {
+		return k8sClient.Get(ctx, nn, &next) == nil && next.UID != first.UID
+	})
+	assert.NotEmpty(t, next.Annotations["agent.managed.io/policy-hash"])
+	assert.NotEqual(t, first.Annotations["agent.managed.io/policy-hash"], next.Annotations["agent.managed.io/policy-hash"])
+	var cm corev1.ConfigMap
+	require.NoError(t, k8sClient.Get(ctx, types.NamespacedName{Name: s.Name + "-harness-config", Namespace: "default"}, &cm))
+	var cfg harness.Config
+	require.NoError(t, yaml.Unmarshal([]byte(cm.Data["config.yaml"]), &cfg))
+	assert.Empty(t, cfg.Tools)
+}
+
+// A policy edit at exactly the cap rolls normally: the replacement is
+// net-zero, so the over-cap drop path is not involved.
+func TestHarnessPolicyChangeRollsAtCap(t *testing.T) {
+	skipWithoutEnvtest(t)
+	q := &agentv1alpha1.AgentQuota{
+		Name: "default", Namespace: "default",
+		Spec: agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{HarnessPods: 1}},
+	}
+	require.NoError(t, k8sClient.Create(ctx, q))
+	cleanup(t, q)
+	pol := &agentv1alpha1.AgentPolicy{
+		Name: "caproll-policy", Namespace: "default",
+		Spec: agentv1alpha1.AgentPolicySpec{Selector: metav1.LabelSelector{}},
+	}
+	require.NoError(t, k8sClient.Create(ctx, pol))
+	cleanup(t, pol)
+	s := fixture(t, "caproll", &agentv1alpha1.HarnessSpec{})
+	attachPolicy(t, "caproll-agent", pol.Name)
+	waitRunning(t, s.Name)
+	nn := types.NamespacedName{Name: s.Name + "-harness", Namespace: "default"}
+	var first corev1.Pod
+	eventually(t, 30*time.Second, func() bool {
+		return k8sClient.Get(ctx, nn, &first) == nil
+	})
+
+	eventually(t, 10*time.Second, func() bool {
+		var live agentv1alpha1.AgentPolicy
+		if k8sClient.Get(ctx, types.NamespacedName{Name: pol.Name, Namespace: "default"}, &live) != nil {
+			return false
+		}
+		live.Spec.DeniedTools = []string{"caproll-tool"}
+		return k8sClient.Update(ctx, &live) == nil
+	})
+	eventually(t, 30*time.Second, func() bool {
+		var pod corev1.Pod
+		return k8sClient.Get(ctx, nn, &pod) == nil && pod.UID != first.UID &&
+			pod.Annotations["agent.managed.io/policy-hash"] != first.Annotations["agent.managed.io/policy-hash"]
+	})
+}
+
+// A pre-annotation Pod ("") drops once on the first over-cap roll, the same
+// migration convention as config-hash: "" never matches a computed hash.
+func TestHarnessPolicyHashMigrationDropsPodOverQuota(t *testing.T) {
+	skipWithoutEnvtest(t)
+	s := fixture(t, "polmig", &agentv1alpha1.HarnessSpec{})
+	waitRunning(t, s.Name)
+	nn := types.NamespacedName{Name: s.Name + "-harness", Namespace: "default"}
+	eventually(t, 30*time.Second, func() bool {
+		var pod corev1.Pod
+		return k8sClient.Get(ctx, nn, &pod) == nil && pod.Annotations["agent.managed.io/policy-hash"] != ""
+	})
+
+	q := &agentv1alpha1.AgentQuota{
+		Name: "default", Namespace: "default",
+		Spec: agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{HarnessPods: 1}},
+	}
+	require.NoError(t, k8sClient.Create(ctx, q))
+	cleanup(t, q)
+	filler := &corev1.Pod{
+		Name: "polmig-filler", Namespace: "default",
+		Labels: map[string]string{"app.kubernetes.io/name": "agent-harness"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "harness", Image: "agent-harness:test"}},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, filler))
+	cleanup(t, filler)
+
+	// Simulate a Pod created before the annotation existed.
+	eventually(t, 10*time.Second, func() bool {
+		var live corev1.Pod
+		if k8sClient.Get(ctx, nn, &live) != nil {
+			return false
+		}
+		delete(live.Annotations, "agent.managed.io/policy-hash")
+		return k8sClient.Update(ctx, &live) == nil
+	})
+	// Policy-neutral spec edit: config-hash changes, policy-hash does not,
+	// but the "" live annotation still counts as a mismatch → drop.
+	eventually(t, 10*time.Second, func() bool {
+		var a agentv1alpha1.ManagedAgent
+		if k8sClient.Get(ctx, types.NamespacedName{Name: "polmig-agent", Namespace: "default"}, &a) != nil {
+			return false
+		}
+		p5 := int32(5)
+		a.Spec.Harness.MaxTurns = &p5
+		return k8sClient.Update(ctx, &a) == nil
+	})
+	eventually(t, 30*time.Second, func() bool {
+		var pod corev1.Pod
+		return apierrors.IsNotFound(k8sClient.Get(ctx, nn, &pod))
+	})
+}
+
 // An externally deleted Pod (crash, eviction, restart) must be healed: the
 // Owns(Pod) watch re-reconciles and recreates the create-only Pod so a
 // recovery-enabled harness resumes from its checkpoint on a still-Running session.
