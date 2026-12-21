@@ -165,7 +165,7 @@ func BuildPod(s *agentv1alpha1.AgentSession, a *agentv1alpha1.ManagedAgent, imag
 	}
 	return &corev1.Pod{
 		Name: name, Namespace: s.Namespace,
-		Labels: map[string]string{peerLabelKey: peerLabelValue, SessionLabel: s.Name},
+		Labels: map[string]string{peerLabelKey: peerLabelValue, SessionLabel: s.Name, ManagedByLabel: managedByValue},
 		Spec: corev1.PodSpec{
 			RestartPolicy:      corev1.RestartPolicyOnFailure,
 			ServiceAccountName: name,

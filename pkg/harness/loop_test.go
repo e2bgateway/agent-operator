@@ -607,8 +607,8 @@ func TestRestartNoDuplicateTurns(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("first run did not exit")
 	}
-	// ctx cancel completes best-effort; a real crash leaves desiredState
-	// Running — restore that state for the restart.
+	// Shutdown (ctx cancel) leaves desiredState Running — no completion — so
+	// the restart recovers; ensure Running for the second run.
 	f.setDesiredState(t, agentv1alpha1.DesiredStateRunning)
 
 	f.appendUser(t, "two")

@@ -58,6 +58,23 @@ const defaultPeerLabelKey = eventapi.DefaultPeerLabelKey
 // Pod; a change rolls the create-only Pod like an image change does.
 const configHashAnnotation = "agent.managed.io/config-hash"
 
+// ManagedByLabel marks children this controller rendered. deleteChildren only
+// removes marked children, so same-named children provisioned by other actors
+// (e.g. the manual e2e harness) survive a nil-harness/terminal reconcile.
+const ManagedByLabel = "agent.managed.io/managed-by"
+
+const managedByValue = "harnessctrl"
+
+// markManaged stamps the managed-by label on a rendered child.
+func markManaged(obj client.Object) {
+	labels := obj.GetLabels()
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	labels[ManagedByLabel] = managedByValue
+	obj.SetLabels(labels)
+}
+
 // Reconciler provisions one harness Pod per event-mode session whose agent
 // opts into platform-harness mode (spec.harness).
 type Reconciler struct {
@@ -168,6 +185,7 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 
 	sa := &corev1.ServiceAccount{Name: name, Namespace: s.Namespace}
 	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, sa, func() error {
+		markManaged(sa)
 		return controllerutil.SetControllerReference(s, sa, r.Scheme)
 	}); err != nil {
 		return ctrl.Result{}, err
@@ -176,6 +194,7 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 	desiredRole := BuildRole(s)
 	role := &rbacv1.Role{Name: name, Namespace: s.Namespace}
 	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, role, func() error {
+		markManaged(role)
 		role.Rules = desiredRole.Rules
 		return controllerutil.SetControllerReference(s, role, r.Scheme)
 	}); err != nil {
@@ -185,6 +204,7 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 	desiredRB := BuildRoleBinding(s)
 	rb := &rbacv1.RoleBinding{Name: name, Namespace: s.Namespace}
 	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, rb, func() error {
+		markManaged(rb)
 		if rb.ResourceVersion == "" {
 			rb.RoleRef = desiredRB.RoleRef // immutable after creation
 		}
@@ -217,6 +237,7 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 	cm := &corev1.ConfigMap{Name: ConfigMapName(s), Namespace: s.Namespace}
 	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, cm, func() error {
 		cm.Labels = map[string]string{SessionLabel: s.Name}
+		markManaged(cm)
 		cm.Data = map[string]string{"config.yaml": string(data)}
 		return controllerutil.SetControllerReference(s, cm, r.Scheme)
 	}); err != nil {
@@ -260,7 +281,9 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 	// it via delete + recreate on the Owns(Pod) watch. Pods created before
 	// the annotation existed carry "" and roll once on the first reconcile.
 	if live.Spec.Containers[0].Image != image || live.Annotations[configHashAnnotation] != hash {
-		if err := r.Client.Delete(ctx, &live); err != nil {
+		// Force-delete so the loop's SIGTERM hook cannot complete the session;
+		// the rolled Pod recovers a still-Running session.
+		if err := r.Client.Delete(ctx, &live, client.GracePeriodSeconds(0)); err != nil {
 			return ctrl.Result{}, client.IgnoreNotFound(err)
 		}
 	}
@@ -375,6 +398,9 @@ func (r *Reconciler) deleteChildren(ctx context.Context, nn types.NamespacedName
 			}
 			return err
 		}
+		if obj.GetLabels()[ManagedByLabel] != managedByValue {
+			continue // not rendered by this controller (e.g. a manual harness)
+		}
 		if uid != "" {
 			if owner := metav1.GetControllerOf(obj); owner == nil || owner.UID != uid {
 				continue // name alone is not proof of ownership
@@ -391,9 +417,12 @@ func (r *Reconciler) deleteChildren(ctx context.Context, nn types.NamespacedName
 	return nil
 }
 
+// deletePod force-deletes the harness Pod (grace 0 → SIGKILL): a graceful
+// SIGTERM runs the loop's shutdown hook and completes the session, which a
+// non-terminal drop (policy rejection, roll) must not do.
 func (r *Reconciler) deletePod(ctx context.Context, nn types.NamespacedName) error {
 	pod := &corev1.Pod{Name: nameFor(nn.Name), Namespace: nn.Namespace}
-	if err := r.Client.Delete(ctx, pod); err != nil && !apierrors.IsNotFound(err) {
+	if err := r.Client.Delete(ctx, pod, client.GracePeriodSeconds(0)); err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
 	return nil

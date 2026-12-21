@@ -29,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/yaml"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
@@ -572,5 +573,42 @@ func TestHarnessPolicyCapsConfig(t *testing.T) {
 			return false
 		}
 		return cfg.Harness.MaxTurns == 3 && cfg.Harness.MaxToolCalls == 5
+	})
+}
+
+// A nil-harness agent's session must not have same-named children deleted when
+// they were provisioned by another actor (no managed-by label): the manual e2e
+// harness shares the naming convention and must survive harnessctrl reconciles.
+func TestHarnessNilHarnessSparesUnmarkedChildren(t *testing.T) {
+	skipWithoutEnvtest(t)
+	s := fixture(t, "foreign", nil)
+	waitRunning(t, s.Name)
+	live := getSession(t, s.Name)
+	name := s.Name + "-harness"
+	own := func(obj client.Object) {
+		require.NoError(t, controllerutil.SetControllerReference(live, obj, k8sClient.Scheme()))
+	}
+	sa := &corev1.ServiceAccount{Name: name, Namespace: "default"}
+	own(sa)
+	cm := &corev1.ConfigMap{Name: name + "-config", Namespace: "default"}
+	own(cm)
+	pod := &corev1.Pod{
+		Name: name, Namespace: "default",
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "harness", Image: "agent-harness:test"}}},
+	}
+	own(pod)
+	for _, obj := range []client.Object{sa, cm, pod} {
+		require.NoError(t, k8sClient.Create(ctx, obj))
+		cleanup(t, obj)
+	}
+	// The Pod create wakes the Owns(Pod) watch; the nil-harness reconcile must
+	// spare all three unmarked children.
+	consistently(t, 3*time.Second, func() bool {
+		var gotSA corev1.ServiceAccount
+		var gotCM corev1.ConfigMap
+		var gotPod corev1.Pod
+		return k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, &gotSA) == nil &&
+			k8sClient.Get(ctx, types.NamespacedName{Name: name + "-config", Namespace: "default"}, &gotCM) == nil &&
+			k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, &gotPod) == nil
 	})
 }

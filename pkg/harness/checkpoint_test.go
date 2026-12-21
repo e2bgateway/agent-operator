@@ -35,8 +35,8 @@ func (f *loopFixture) checkpoint(t *testing.T) *events.Checkpoint {
 	return cp
 }
 
-// runOnce drives one conversation to its first checkpoint, then cancels and
-// restores desiredState=Running (a real crash leaves it Running).
+// runToCheckpoint drives one conversation to its first checkpoint, then
+// cancels; shutdown leaves desiredState Running (no completion) for recovery.
 func (f *loopFixture) runToCheckpoint(t *testing.T, cfg Config, turn int32) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())

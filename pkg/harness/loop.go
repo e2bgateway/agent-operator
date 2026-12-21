@@ -49,15 +49,15 @@ const (
 	// Bound on the tool.call.result summary field (runes).
 	toolSummaryMaxRunes = 256
 	replayPageSize      = 1000
-	shutdownTimeout     = 5 * time.Second
 	// Budget for the best-effort session.failed append on recovery exhaustion.
 	defaultFailedAppendTimeout = 30 * time.Second
 )
 
 // Loop drives one session: it consumes user.message events, calls the model
 // adapter, executes tool_use requests and appends assistant/tool events.
-// It completes the session only on maxTurns/maxDuration (or ctx cancel);
-// a plain assistant reply leaves the session Running awaiting the next message.
+// It completes the session only on maxTurns/maxDuration; a plain assistant
+// reply leaves the session Running awaiting the next message, and shutdown
+// (Pod deletion/roll/restart) leaves it Running so recovery can resume.
 type Loop struct {
 	Store       events.EventStore
 	Kube        client.Client
@@ -170,9 +170,6 @@ func (l *Loop) run(ctx context.Context) error {
 			return err
 		}
 		if act == stateExit {
-			if ctx.Err() != nil {
-				l.completeBestEffort(sess)
-			}
 			return nil
 		}
 		if act == statePause {
@@ -218,7 +215,10 @@ func (l *Loop) run(ctx context.Context) error {
 		}
 		select {
 		case <-ctx.Done():
-			l.completeBestEffort(sess)
+			// Shutdown (Pod deletion/roll/restart) leaves the session Running:
+			// completion is driven only by limits or the owner's desiredState,
+			// so a restarted harness recovers the conversation instead of
+			// finding a Completed session.
 			return nil
 		case <-tick.C:
 			// Recheck session state and limits on the next iteration.
@@ -255,7 +255,6 @@ func (l *Loop) run(ctx context.Context) error {
 					continue
 				}
 				if ctx.Err() != nil {
-					l.completeBestEffort(sess)
 					return nil
 				}
 				return err
@@ -809,16 +808,6 @@ func (l *Loop) completeSession(ctx context.Context, sess *agentv1alpha1.AgentSes
 		cur.Spec.DesiredState = agentv1alpha1.DesiredStateCompleted
 		return l.Kube.Update(ctx, &cur)
 	})
-}
-
-// completeBestEffort marks the session Completed on shutdown (ctx cancel)
-// without blocking exit on API errors.
-func (l *Loop) completeBestEffort(sess *agentv1alpha1.AgentSession) {
-	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-	defer cancel()
-	if err := l.completeSession(ctx, sess); err != nil {
-		log.FromContext(ctx).Error(err, "completion patch on shutdown failed", "session", l.SessionName)
-	}
 }
 
 // appendWithRetry appends under an idempotency key, retrying with
