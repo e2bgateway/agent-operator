@@ -20,6 +20,9 @@ package harnessctrl
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -46,9 +49,13 @@ import (
 // spec.harness.image is empty; pinned to the repo VERSION like event-api.
 var DefaultImage = "ghcr.io/e2bgateway/agent-harness:" + agentoperator.Version()
 
-// defaultPeerLabelKey is the NP peer label key rendered on harness pods
-// (matches eventapi.Options.HarnessPeerLabelKey's default).
-const defaultPeerLabelKey = "app.kubernetes.io/name"
+// defaultPeerLabelKey is the NP peer label key rendered on harness pods,
+// shared with eventapi's NP peer default so the two cannot drift.
+const defaultPeerLabelKey = eventapi.DefaultPeerLabelKey
+
+// configHashAnnotation fingerprints the rendered config + env inputs on the
+// Pod; a change rolls the create-only Pod like an image change does.
+const configHashAnnotation = "agent.managed.io/config-hash"
 
 // Reconciler provisions one harness Pod per event-mode session whose agent
 // opts into platform-harness mode (spec.harness).
@@ -79,10 +86,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 		// envtest runs no GC controller: delete children on session loss
 		// (ownerRefs still cover real-cluster cascade).
-		return ctrl.Result{}, r.deleteChildren(ctx, req.NamespacedName)
+		return ctrl.Result{}, r.deleteChildren(ctx, req.NamespacedName, "")
 	}
 	if !s.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, r.deleteChildren(ctx, req.NamespacedName)
+		return ctrl.Result{}, r.deleteChildren(ctx, req.NamespacedName, s.UID)
 	}
 	if !s.IsEventMode() {
 		return ctrl.Result{}, nil // legacy sessions keep the runtime contract
@@ -90,17 +97,20 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	var a agentv1alpha1.ManagedAgent
 	if err := r.Client.Get(ctx, types.NamespacedName{Name: s.Spec.AgentRef.Name, Namespace: s.Namespace}, &a); err != nil {
 		if apierrors.IsNotFound(err) {
-			return ctrl.Result{}, r.deleteChildren(ctx, req.NamespacedName)
+			return ctrl.Result{}, r.deleteChildren(ctx, req.NamespacedName, s.UID)
 		}
 		return ctrl.Result{}, err
 	}
 	if a.Spec.Harness == nil {
-		return ctrl.Result{}, r.deleteChildren(ctx, req.NamespacedName)
+		return ctrl.Result{}, r.deleteChildren(ctx, req.NamespacedName, s.UID)
 	}
 	switch s.Status.Phase {
 	case agentv1alpha1.SessionPhaseCancelled, agentv1alpha1.SessionPhaseCompleted, agentv1alpha1.SessionPhaseExpired:
 		// Terminal: the loop exits; drop the Pod, keep identity until GC.
-		return ctrl.Result{}, r.deletePod(ctx, req.NamespacedName)
+		if err := r.deletePod(ctx, req.NamespacedName); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, r.clearQuotaCondition(ctx, &s)
 	case "", agentv1alpha1.SessionPhasePending:
 		return ctrl.Result{}, nil // not admitted yet
 	}
@@ -110,8 +120,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 }
 
 // ensureHarness applies the identity + config children and creates the Pod
-// if absent. The Pod is create-only (its spec is largely immutable); an
-// image change rolls it via delete + recreate on the Owns(Pod) watch.
+// if absent. The Pod is create-only (its spec is largely immutable); image
+// and config/env changes roll it via delete + recreate on the Owns(Pod) watch.
 func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSession, a *agentv1alpha1.ManagedAgent) (ctrl.Result, error) {
 	image := a.Spec.Harness.Image
 	if image == "" {
@@ -140,7 +150,10 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 	if harnessPol != nil && !governance.HarnessImageAllowed(image, harnessPol.AllowedImages) {
 		// PolicyRejected: no Pod; drop one left from a prior image/policy.
 		// The agent controller surfaces HarnessReady=False PolicyRejected.
-		return ctrl.Result{}, r.deletePod(ctx, types.NamespacedName{Name: s.Name, Namespace: s.Namespace})
+		if err := r.deletePod(ctx, types.NamespacedName{Name: s.Name, Namespace: s.Namespace}); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, r.clearQuotaCondition(ctx, s)
 	}
 
 	name := HarnessName(s)
@@ -193,6 +206,7 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	hash := configHash(data, r.EventAPIURL, a.Spec.Model.APIKeySecretRef)
 	cm := &corev1.ConfigMap{Name: ConfigMapName(s), Namespace: s.Namespace}
 	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, cm, func() error {
 		cm.Labels = map[string]string{SessionLabel: s.Name}
@@ -218,6 +232,7 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 		}
 		pod := BuildPod(s, a, image, r.EventAPIURL, defaultPeerLabelKey, eventapi.HarnessPeerName)
+		pod.Annotations = map[string]string{configHashAnnotation: hash}
 		if err := controllerutil.SetControllerReference(s, pod, r.Scheme); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -226,12 +241,28 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 		}
 		return ctrl.Result{}, r.clearQuotaCondition(ctx, s)
 	}
-	if live.Spec.Containers[0].Image != image {
+	// The Pod spec is largely immutable: an image OR config/env change rolls
+	// it via delete + recreate on the Owns(Pod) watch. Pods created before
+	// the annotation existed carry "" and roll once on the first reconcile.
+	if live.Spec.Containers[0].Image != image || live.Annotations[configHashAnnotation] != hash {
 		if err := r.Client.Delete(ctx, &live); err != nil {
 			return ctrl.Result{}, client.IgnoreNotFound(err)
 		}
 	}
 	return ctrl.Result{}, r.clearQuotaCondition(ctx, s)
+}
+
+// configHash fingerprints the rendered config plus the env inputs the
+// ConfigMap cannot carry (event-api URL, model key secret ref), so any of
+// them changing rolls the harness Pod.
+func configHash(config []byte, eventAPIURL string, keyRef *corev1.SecretKeySelector) string {
+	h := sha256.New()
+	_, _ = h.Write(config)
+	_, _ = io.WriteString(h, eventAPIURL)
+	if keyRef != nil {
+		_, _ = io.WriteString(h, keyRef.Name+"/"+keyRef.Key)
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // setQuotaCondition surfaces a harnessPods quota denial on the session. The
@@ -259,21 +290,44 @@ func (r *Reconciler) clearQuotaCondition(ctx context.Context, s *agentv1alpha1.A
 	return r.Client.Status().Update(ctx, s)
 }
 
-// deleteChildren removes every harness child derived from the session name.
-func (r *Reconciler) deleteChildren(ctx context.Context, nn types.NamespacedName) error {
-	name := nameFor(nn.Name)
-	meta := metav1.ObjectMeta{Namespace: nn.Namespace}
-	meta.Name = name
-	objs := []client.Object{
-		&corev1.Pod{ObjectMeta: meta},
-		&corev1.ServiceAccount{ObjectMeta: meta},
-		&rbacv1.Role{ObjectMeta: meta},
-		&rbacv1.RoleBinding{ObjectMeta: meta},
+// deleteChildren removes harness children owned by the session (UID-checked
+// when known, so a replacement's adopted children survive). With no UID
+// (session lost) a live same-named replacement aborts the cleanup entirely.
+func (r *Reconciler) deleteChildren(ctx context.Context, nn types.NamespacedName, uid types.UID) error {
+	if uid == "" {
+		var s agentv1alpha1.AgentSession
+		switch err := r.Client.Get(ctx, nn, &s); {
+		case err == nil:
+			return nil // a replacement session owns the children now
+		case !apierrors.IsNotFound(err):
+			return err
+		}
 	}
-	meta.Name = name + "-config"
-	objs = append(objs, &corev1.ConfigMap{ObjectMeta: meta})
+	name := nameFor(nn.Name)
+	objs := []client.Object{
+		&corev1.Pod{Namespace: nn.Namespace, Name: name},
+		&corev1.ServiceAccount{Namespace: nn.Namespace, Name: name},
+		&rbacv1.Role{Namespace: nn.Namespace, Name: name},
+		&rbacv1.RoleBinding{Namespace: nn.Namespace, Name: name},
+		&corev1.ConfigMap{Namespace: nn.Namespace, Name: name + "-config"},
+	}
 	for _, obj := range objs {
-		if err := r.Client.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
+		if err := r.Client.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return err
+		}
+		if uid != "" {
+			if owner := metav1.GetControllerOf(obj); owner == nil || owner.UID != uid {
+				continue // name alone is not proof of ownership
+			}
+		}
+		// UID precondition closes the Get→Delete TOCTOU window; a Conflict
+		// means the child was replaced and the next reconcile re-checks.
+		childUID := obj.GetUID()
+		if err := r.Client.Delete(ctx, obj, client.Preconditions{UID: &childUID}); err != nil &&
+			!apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
 			return err
 		}
 	}

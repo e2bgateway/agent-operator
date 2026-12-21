@@ -484,8 +484,9 @@ Session gate (Running or idle-wake), sessionID assignment, and quota
 admission apply exactly as to dispatch. No runtime submit and no per-task
 sandbox happen on the session-mode path. The harness observes the
 pause/interrupted event mid-turn: it cancels the in-flight model call,
-checkpoints the conversation and pauses (an in-flight tool POST finishes
-first); resume re-drives only unanswered messages.
+checkpoints the conversation and pauses (every queued tool call of the
+response finishes first); resume re-drives only unanswered messages — a
+message whose tool result already landed gets no final reply.
 
 ## 8. Control/data plane split
 

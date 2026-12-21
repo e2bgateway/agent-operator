@@ -188,11 +188,15 @@ func TestBuildConfigRendersStreaming(t *testing.T) {
 	assert.False(t, *cfg.Harness.Streaming.Enabled)
 	assert.Equal(t, "sse", cfg.Harness.Streaming.Protocol)
 
-	// Unset streaming renders nothing: the harness defaults (enabled, sse) apply.
+	// Unset streaming renders `streaming: {}` (omitempty keeps zero structs);
+	// the harness defaults (enabled, sse) apply to the empty object.
 	cfg, err = BuildConfig(testAgent(), nil, RenderOptions{})
 	require.NoError(t, err)
 	assert.Nil(t, cfg.Harness.Streaming.Enabled)
 	assert.Empty(t, cfg.Harness.Streaming.Protocol)
+	data, err := yaml.Marshal(cfg)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), "streaming: {}")
 }
 
 func TestBuildPodShape(t *testing.T) {
@@ -259,4 +263,7 @@ func TestBuildRoleGrantsUpdate(t *testing.T) {
 	// The Loop uses Update + Status().Update, not patch-only.
 	assert.Subset(t, sessions.Verbs, []string{"get", "list", "watch", "update", "patch"})
 	assert.Subset(t, status.Verbs, []string{"get", "update", "patch"})
+	// Least privilege: name-scoped rules (list/watch ignore resourceNames).
+	assert.Equal(t, []string{"sess"}, sessions.ResourceNames)
+	assert.Equal(t, []string{"sess"}, status.ResourceNames)
 }

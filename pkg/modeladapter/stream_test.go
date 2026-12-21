@@ -154,11 +154,15 @@ func TestCompleteStreamErrorEvent(t *testing.T) {
 
 func TestCompleteStreamNonOK(t *testing.T) {
 	c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("request-id", "req_stream429")
 		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}`)
 	})
 	_, err := c.CompleteStream(context.Background(), userRequest(), nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "429")
+	assert.Contains(t, err.Error(), "slow down", "error must carry the response body")
+	assert.Contains(t, err.Error(), "req_stream429", "error must carry the gateway request id")
 }
 
 // TestCompleteStreamStopsAtMessageStop: message_stop ends the parse even if

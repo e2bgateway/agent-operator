@@ -476,6 +476,49 @@ func TestAssistantAppendRetry(t *testing.T) {
 	}
 }
 
+// The consecutive-duplicate-user collapse must span the checkpoint prefix
+// boundary: a prefix ending in user "hi" collapses a replayed "hi".
+func TestReplayCollapsesDuplicateAcrossCheckpointPrefix(t *testing.T) {
+	f := newLoopFixture(t)
+	for range 5 {
+		_, err := f.store.Append(context.Background(), testStreamKey, events.Event{
+			Type: events.TypeHarnessStarted, Producer: producer, Visibility: events.VisibilityInternal,
+		})
+		require.NoError(t, err)
+	}
+	f.appendUser(t, "hi") // sequence 6, after convBase
+	l := f.loop(Config{})
+	st := &runState{
+		conv:     []modeladapter.Message{{Role: "user", Content: "hi"}},
+		convBase: 5,
+	}
+	msgs, err := l.replay(context.Background(), testStreamKey, st)
+	require.NoError(t, err)
+	require.Equal(t, []modeladapter.Message{{Role: "user", Content: "hi"}}, msgs,
+		"the prefix's last user message collapses the identical replayed one")
+}
+
+// downStore fails every keyed append (a sustained store outage).
+type downStore struct{ events.EventStore }
+
+func (s *downStore) AppendIfAbsent(_ context.Context, _, _ string, _ events.Event) (string, error) {
+	return "", errors.New("store down")
+}
+
+// appendFailed is best-effort: on a sustained store outage it must give up
+// within its bounded budget, not block the exhaustion exit indefinitely.
+func TestAppendFailedBoundedOnStoreOutage(t *testing.T) {
+	f := newLoopFixture(t)
+	l := f.loop(Config{})
+	l.Store = &downStore{EventStore: f.store}
+	l.failedAppendTimeout = 50 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	start := time.Now()
+	l.appendFailed(ctx, f.session(t), testStreamKey, 5)
+	require.Less(t, time.Since(start), time.Second, "session.failed append must honor its bounded budget")
+}
+
 func TestPromptPayloadAccepted(t *testing.T) {
 	f := newLoopFixture(t, mockllm.Script{Text: "ok"})
 	payload, err := json.Marshal(map[string]string{"prompt": "via prompt"})
@@ -632,8 +675,8 @@ func TestMidTurnUserMessageGetsOwnTurn(t *testing.T) {
 	f := newLoopFixture(t, mockllm.Script{Text: "reply A"}, mockllm.Script{Text: "reply B"})
 	gate := newGatedLLM(f.llm)
 	srv := httptest.NewServer(gate)
-	t.Cleanup(gate.unblock)
 	t.Cleanup(srv.Close)
+	t.Cleanup(gate.unblock) // LIFO: release before Close so Close never waits on a gated call
 	f.llmURL = srv.URL
 
 	done := f.run(t, f.loop(Config{}))
@@ -682,7 +725,6 @@ func (g *failSecondLLM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func TestRestartMidTurnCorrelation(t *testing.T) {
 	toolRelease := make(chan struct{})
 	unblockTool := releaseOnce(toolRelease)
-	t.Cleanup(unblockTool)
 	var toolCalls atomic.Int32
 	toolSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		toolCalls.Add(1)
@@ -691,6 +733,7 @@ func TestRestartMidTurnCorrelation(t *testing.T) {
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
 	t.Cleanup(toolSrv.Close)
+	t.Cleanup(unblockTool) // LIFO: release before Close so Close never waits on a gated call
 
 	f := newLoopFixture(t,
 		mockllm.Script{ToolUses: []modeladapter.ToolUse{

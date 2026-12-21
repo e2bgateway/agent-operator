@@ -22,9 +22,9 @@ import (
 	"github.com/e2bgateway/agent-operator/pkg/governance"
 )
 
-// reconcileHarnessStatus populates status.harness + HarnessReady: ready needs
-// an image (spec or operator default), the event API enabled, and policy
-// allowedImages to admit it. spec.harness absent clears both.
+// reconcileHarnessStatus populates status.harness + HarnessReady (image +
+// event API + policy allowedImages); spec.harness absent clears both.
+// Degraded early returns defer it to the next full reconcile.
 func (r *ManagedAgentReconciler) reconcileHarnessStatus(a *agentv1alpha1.ManagedAgent, pol *agentv1alpha1.AgentPolicy) {
 	if a.Spec.Harness == nil {
 		a.Status.Harness = nil

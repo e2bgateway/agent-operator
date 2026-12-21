@@ -278,6 +278,7 @@ func (r *AgentTaskReconciler) syncTrigger(ctx context.Context, t *agentv1alpha1.
 
 // findSyncReply pages the stream after the trigger for the assistant.message
 // correlated to it (the harness replies with correlationId = user eventId).
+// FIRST match wins: a multi-turn tool loop may return intermediate turn text.
 func (r *AgentTaskReconciler) findSyncReply(ctx context.Context, sess *agentv1alpha1.AgentSession, trigger events.Event) (*events.Event, string, error) {
 	after := trigger.Sequence
 	for {

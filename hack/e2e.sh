@@ -25,7 +25,8 @@ helm install agent-operator ./helm/agent-operator \
   --set toolserver.namespace=default \
   --set toolserver.persistence.accessMode=ReadWriteOnce \
   --set eventAPI.image.repository=agent-event-api \
-  --set eventAPI.image.tag=dev
+  --set eventAPI.image.tag=dev \
+  --set harness.image.repository=agent-harness
 kubectl -n agent-system rollout status deployment/agent-operator --timeout=180s
 # The tool server's workspace PVC can take ~1m to provision; without this gate
 # the first builtin-tool task races pod startup and gets connection refused.

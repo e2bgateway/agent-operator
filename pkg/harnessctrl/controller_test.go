@@ -15,6 +15,7 @@
 package harnessctrl
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -418,6 +419,129 @@ func TestHarnessPolicyRejectsImage(t *testing.T) {
 	eventually(t, 30*time.Second, func() bool {
 		var pod corev1.Pod
 		return k8sClient.Get(ctx, nn, &pod) == nil
+	})
+}
+
+// A config change (here maxTurns) must roll the create-only Pod: the new
+// Pod carries a new UID and the updated config-hash annotation.
+func TestHarnessConfigChangeRollsPod(t *testing.T) {
+	skipWithoutEnvtest(t)
+	p3 := int32(3)
+	s := fixture(t, "roll", &agentv1alpha1.HarnessSpec{MaxTurns: &p3})
+	waitRunning(t, s.Name)
+	nn := types.NamespacedName{Name: s.Name + "-harness", Namespace: "default"}
+	var first corev1.Pod
+	eventually(t, 30*time.Second, func() bool {
+		return k8sClient.Get(ctx, nn, &first) == nil
+	})
+	require.NotEmpty(t, first.Annotations["agent.managed.io/config-hash"])
+
+	eventually(t, 10*time.Second, func() bool {
+		var a agentv1alpha1.ManagedAgent
+		if k8sClient.Get(ctx, types.NamespacedName{Name: "roll-agent", Namespace: "default"}, &a) != nil {
+			return false
+		}
+		p5 := int32(5)
+		a.Spec.Harness.MaxTurns = &p5
+		return k8sClient.Update(ctx, &a) == nil
+	})
+	eventually(t, 30*time.Second, func() bool {
+		var pod corev1.Pod
+		return k8sClient.Get(ctx, nn, &pod) == nil && pod.UID != first.UID &&
+			pod.Annotations["agent.managed.io/config-hash"] != first.Annotations["agent.managed.io/config-hash"]
+	})
+	var cm corev1.ConfigMap
+	require.NoError(t, k8sClient.Get(ctx, types.NamespacedName{Name: s.Name + "-harness-config", Namespace: "default"}, &cm))
+	var cfg harness.Config
+	require.NoError(t, yaml.Unmarshal([]byte(cm.Data["config.yaml"]), &cfg))
+	assert.Equal(t, int32(5), cfg.Harness.MaxTurns)
+}
+
+// deleteChildren must not delete a child adopted by a different owner: a
+// same-named replacement session's Pod survives the old session's cleanup.
+// A test finalizer holds the session in deleting so the UID-checked
+// deletion-timestamp path is observable before the object disappears.
+func TestHarnessDeleteChildrenSparesForeignOwner(t *testing.T) {
+	skipWithoutEnvtest(t)
+	s := fixture(t, "uidguard", &agentv1alpha1.HarnessSpec{})
+	waitRunning(t, s.Name)
+	nn := types.NamespacedName{Name: s.Name + "-harness", Namespace: "default"}
+	var pod corev1.Pod
+	eventually(t, 30*time.Second, func() bool {
+		return k8sClient.Get(ctx, nn, &pod) == nil
+	})
+
+	const holdFinalizer = "test.example.com/hold"
+	eventually(t, 10*time.Second, func() bool {
+		live := getSession(t, s.Name)
+		live.Finalizers = append(live.Finalizers, holdFinalizer)
+		return k8sClient.Update(ctx, live) == nil
+	})
+
+	// Simulate adoption by a replacement session: point the Pod's controller
+	// ownerRef at a foreign UID, then delete the original session.
+	eventually(t, 10*time.Second, func() bool {
+		var live corev1.Pod
+		if k8sClient.Get(ctx, nn, &live) != nil {
+			return false
+		}
+		live.OwnerReferences[0].UID = types.UID("foreign-replacement-uid")
+		return k8sClient.Update(ctx, &live) == nil
+	})
+	require.NoError(t, k8sClient.Delete(ctx, getSession(t, s.Name)))
+
+	// The same-owned identity children go; the foreign-owned Pod survives.
+	var sa corev1.ServiceAccount
+	eventually(t, 15*time.Second, func() bool {
+		return apierrors.IsNotFound(k8sClient.Get(ctx, nn, &sa))
+	})
+	require.NoError(t, k8sClient.Get(ctx, nn, &pod))
+
+	// Release the hold: the session disappears and the orphan Pod is cleaned.
+	eventually(t, 10*time.Second, func() bool {
+		live := getSession(t, s.Name)
+		live.Finalizers = slices.DeleteFunc(live.Finalizers, func(f string) bool { return f == holdFinalizer })
+		return k8sClient.Update(ctx, live) == nil
+	})
+	eventually(t, 15*time.Second, func() bool {
+		return apierrors.IsNotFound(k8sClient.Get(ctx, nn, &pod))
+	})
+}
+
+// A quota-denied session that goes terminal must not keep a stale
+// QuotaExceeded condition: the terminal deletePod path clears it.
+func TestHarnessTerminalClearsQuotaCondition(t *testing.T) {
+	skipWithoutEnvtest(t)
+	q := &agentv1alpha1.AgentQuota{
+		Name: "default", Namespace: "default",
+		Spec: agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{HarnessPods: 1}},
+	}
+	require.NoError(t, k8sClient.Create(ctx, q))
+	cleanup(t, q)
+	filler := &corev1.Pod{
+		Name: "quota-term-filler", Namespace: "default",
+		Labels: map[string]string{"app.kubernetes.io/name": "agent-harness"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "harness", Image: "agent-harness:test"}},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, filler))
+	cleanup(t, filler)
+
+	s := fixture(t, "qterm", &agentv1alpha1.HarnessSpec{})
+	waitRunning(t, s.Name)
+	eventually(t, 30*time.Second, func() bool {
+		cond := meta.FindStatusCondition(getSession(t, s.Name).Status.Conditions, agentv1alpha1.ConditionQuotaExceeded)
+		return cond != nil && cond.Status == metav1.ConditionTrue
+	})
+	live := getSession(t, s.Name)
+	live.Spec.DesiredState = agentv1alpha1.DesiredStateCompleted
+	require.NoError(t, k8sClient.Update(ctx, live))
+	eventually(t, 30*time.Second, func() bool {
+		return getSession(t, s.Name).Status.Phase == agentv1alpha1.SessionPhaseCompleted
+	})
+	eventually(t, 30*time.Second, func() bool {
+		return meta.FindStatusCondition(getSession(t, s.Name).Status.Conditions, agentv1alpha1.ConditionQuotaExceeded) == nil
 	})
 }
 

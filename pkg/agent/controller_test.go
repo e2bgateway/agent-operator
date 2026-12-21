@@ -201,14 +201,27 @@ func TestSteadyStateNoWrites(t *testing.T) {
 	skipWithoutEnvtest(t)
 	createToolAndAgent(t, "ssa")
 	nn := types.NamespacedName{Name: "ssa", Namespace: "default"}
-	eventually(t, 15*time.Second, func() bool {
-		var sts appsv1.StatefulSet
-		return k8sClient.Get(ctx, nn, &sts) == nil
-	})
+	// Wait out initial reconcile churn before snapshotting: a concurrent
+	// first-pass apply must not race the no-write assertions (flake guard).
+	// Both resourceVersions must be stable across two reads 300ms apart.
 	var before appsv1.StatefulSet
-	require.NoError(t, k8sClient.Get(ctx, nn, &before))
 	var svcBefore corev1.Service
-	require.NoError(t, k8sClient.Get(ctx, nn, &svcBefore))
+	eventually(t, 15*time.Second, func() bool {
+		var sts1, sts2 appsv1.StatefulSet
+		var svc1, svc2 corev1.Service
+		if k8sClient.Get(ctx, nn, &sts1) != nil || k8sClient.Get(ctx, nn, &svc1) != nil {
+			return false
+		}
+		time.Sleep(300 * time.Millisecond)
+		if k8sClient.Get(ctx, nn, &sts2) != nil || k8sClient.Get(ctx, nn, &svc2) != nil {
+			return false
+		}
+		if sts1.ResourceVersion != sts2.ResourceVersion || svc1.ResourceVersion != svc2.ResourceVersion {
+			return false
+		}
+		before, svcBefore = sts2, svc2
+		return true
+	})
 
 	// Count full-spec Update RPCs for STS/Service: CreateOrUpdate issues one
 	// per reconcile even when nothing changed (the API server re-defaults the

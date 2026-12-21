@@ -246,6 +246,17 @@ func TestEnsureIngressNetworkPolicyCustomPeer(t *testing.T) {
 	assert.Equal(t, map[string]string{"app.kubernetes.io/name": "renamed-operator"}, np.Spec.Ingress[0].From[0].PodSelector.MatchLabels)
 	assert.Equal(t, map[string]string{"kubernetes.io/metadata.name": peerNS}, np.Spec.Ingress[0].From[0].NamespaceSelector.MatchLabels)
 	assert.Equal(t, map[string]string{"app.kubernetes.io/component": "renamed-harness"}, np.Spec.Ingress[0].From[1].PodSelector.MatchLabels)
+
+	// Drift on the harness peer too: narrowing its namespace selector to one
+	// namespace would block harness pods in every other session namespace.
+	np.Spec.Ingress[0].From[1].PodSelector.MatchLabels = map[string]string{"app.kubernetes.io/name": "intruder"}
+	np.Spec.Ingress[0].From[1].NamespaceSelector.MatchLabels = map[string]string{"kubernetes.io/metadata.name": ns}
+	require.NoError(t, k8sClient.Update(ctx, np))
+	require.NoError(t, Ensure(ctx, k8sClient, opts))
+	np = getNetworkPolicy(t, ns)
+	require.Len(t, np.Spec.Ingress[0].From, 2)
+	assert.Equal(t, map[string]string{"app.kubernetes.io/component": "renamed-harness"}, np.Spec.Ingress[0].From[1].PodSelector.MatchLabels)
+	assert.Empty(t, np.Spec.Ingress[0].From[1].NamespaceSelector.MatchLabels, "harness peer must stay cluster-wide")
 }
 
 // TestPeerOptionsDefaults: peer identity defaults to

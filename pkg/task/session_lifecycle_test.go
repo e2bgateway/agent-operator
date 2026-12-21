@@ -583,9 +583,9 @@ func TestEventSessionRunningKeepsPhaseOnAgentDeletion(t *testing.T) {
 		return false
 	})
 	// Well past a reconcile pass: the phase must be stable, not oscillating.
-	time.Sleep(2 * time.Second)
-	require.Equal(t, agentv1alpha1.SessionPhaseRunning, getSession(t, "agl-sess").Status.Phase,
-		"an admitted session must keep Running when its agent is deleted")
+	consistently(t, 2*time.Second, func() bool {
+		return getSession(t, "agl-sess").Status.Phase == agentv1alpha1.SessionPhaseRunning
+	})
 }
 
 // cancel: desiredState=Cancelled leads to the terminal Cancelled phase.
@@ -757,9 +757,9 @@ func TestEventSessionNotResumable(t *testing.T) {
 		cur := getSession(t, "nre-sess")
 		return cur.Status.ObservedGeneration == cur.Generation
 	})
-	time.Sleep(2 * time.Second)
-	require.Equal(t, agentv1alpha1.SessionPhasePaused, getSession(t, "nre-sess").Status.Phase,
-		"resumable=false must disable the explicit-resume wake")
+	consistently(t, 2*time.Second, func() bool {
+		return getSession(t, "nre-sess").Status.Phase == agentv1alpha1.SessionPhasePaused
+	})
 
 	// Wake-on-task still resumes a non-resumable session.
 	_, _ = newModeRuntime(t)

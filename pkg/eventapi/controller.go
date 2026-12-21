@@ -47,6 +47,9 @@ const (
 	// HarnessPeerName is the app.kubernetes.io/name value identifying
 	// platform-harness pods, admitted to event-api from any session namespace.
 	HarnessPeerName = "agent-harness"
+	// DefaultPeerLabelKey is the default pod-label key for both the operator
+	// and harness NP peers; harnessctrl renders it on harness pods.
+	DefaultPeerLabelKey = "app.kubernetes.io/name"
 	// defaultReapplyInterval is the drift-correction re-apply period.
 	defaultReapplyInterval = 5 * time.Minute
 
@@ -113,7 +116,7 @@ func (o Options) withDefaults() Options {
 		o.Port = DefaultPort
 	}
 	if o.PeerLabelKey == "" {
-		o.PeerLabelKey = "app.kubernetes.io/name"
+		o.PeerLabelKey = DefaultPeerLabelKey
 	}
 	if o.PeerLabelValue == "" {
 		o.PeerLabelValue = "agent-operator"
@@ -122,7 +125,7 @@ func (o Options) withDefaults() Options {
 		o.PeerNamespace = o.Namespace
 	}
 	if o.HarnessPeerLabelKey == "" {
-		o.HarnessPeerLabelKey = "app.kubernetes.io/name"
+		o.HarnessPeerLabelKey = DefaultPeerLabelKey
 	}
 	if o.HarnessPeerLabelValue == "" {
 		o.HarnessPeerLabelValue = HarnessPeerName
@@ -291,19 +294,8 @@ func desiredDeployment(opts Options) *appsv1.Deployment {
 }
 
 // desiredIngressNetworkPolicy restricts event-api ingress to the configured
-// operator pods (PeerLabelKey=PeerLabelValue, default
-// app.kubernetes.io/name=agent-operator) in PeerNamespace plus
-// platform-harness pods (HarnessPeerLabelKey/Value, default
-// app.kubernetes.io/name=agent-harness) in any session namespace, on the
-// listen port only. The operator peer identity is
-// configurable because helm's operator pod label follows nameOverride and
-// --event-api-namespace may differ from the operator's own namespace; a
-// hardcoded same-namespace peer would silently block operator→event-api on
-// NP-enforcing CNIs. The Event API has no authentication until Phase 4
-// capability tokens; this NP is the network boundary until then. Note: kind
-// >= v0.24 enforces NetworkPolicies by default (kube-network-policies in
-// kindnet); kubectl/client-go port-forward traverses the kubelet and is not
-// affected by this NP.
+// operator pods in PeerNamespace plus platform-harness pods in any session
+// namespace, on the listen port only (the pre-Phase-4 network boundary).
 func desiredIngressNetworkPolicy(opts Options) *networkingv1.NetworkPolicy {
 	labels := map[string]string{"app.kubernetes.io/name": Name}
 	tcp := corev1.ProtocolTCP

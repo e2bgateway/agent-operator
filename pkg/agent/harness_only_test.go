@@ -29,6 +29,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 )
@@ -201,6 +202,28 @@ func TestImageRemovedDeletesRuntimeChildren(t *testing.T) {
 	require.True(t, meta.IsStatusConditionTrue(got.Status.Conditions, agentv1alpha1.ConditionHarnessReady))
 	require.NotNil(t, got.Status.Harness)
 	require.True(t, got.Status.Harness.Ready)
+}
+
+// Steady-state harness-only reconciles must not issue NotFound Deletes for
+// the runtime children every pass: the StatefulSet Get guards the cleanup.
+func TestHarnessOnlyReconcileSkipsRuntimeDeletes(t *testing.T) {
+	s := harnessOnlyScheme(t)
+	a := harnessOnlyAgent("no-deletes")
+	var deletes int
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(a).WithStatusSubresource(a).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				deletes++
+				return c.Delete(ctx, obj, opts...)
+			},
+		}).Build()
+	r := &ManagedAgentReconciler{Client: c, Scheme: s, EventAPIEnabled: true}
+	nn := types.NamespacedName{Name: a.Name, Namespace: a.Namespace}
+	for range 2 {
+		_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: nn})
+		require.NoError(t, err)
+	}
+	require.Zero(t, deletes, "harness-only steady state must not delete absent runtime children")
 }
 
 // An admitted harness-only agent (revision exists) skips the creation quota

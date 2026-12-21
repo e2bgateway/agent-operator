@@ -80,10 +80,10 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 		if cbErr != nil {
 			return ctrl.Result{RequeueAfter: mergeRequeue(mergeRequeue(res.RequeueAfter, cbRes.RequeueAfter), sweepAfter)}, cbErr
 		}
-		if err != nil || res.RequeueAfter > 0 {
+		if res.RequeueAfter > 0 {
 			// The checkpoint retry stays gated on the append landing: the
 			// checkpoint anchors the stream at the terminal sequence.
-			return ctrl.Result{RequeueAfter: mergeRequeue(mergeRequeue(res.RequeueAfter, cbRes.RequeueAfter), sweepAfter)}, err
+			return ctrl.Result{RequeueAfter: mergeRequeue(mergeRequeue(res.RequeueAfter, cbRes.RequeueAfter), sweepAfter)}, nil
 		}
 		// A checkpoint lost on the way in retries independently of the
 		// callback: merge all requeues so none starves the others.
@@ -565,9 +565,8 @@ func (r *AgentSessionReconciler) retryTerminalAppend(ctx context.Context, s *age
 }
 
 // sweepRetention deletes events older than spec.retention.eventRetentionSeconds
-// and returns the next sweep requeue, clamp(retention/4, 10s, 5min); 0 means no
-// sweep configured (or a nonterminal initial enqueue still uncommitted).
-// Failure returns a 30s retry — callers log, never demote.
+// and returns the next sweep requeue, clamp(retention/4, 10s, 5min); 0 = no
+// sweep (or uncommitted initial enqueue). Failure: 30s retry, callers log.
 func (r *AgentSessionReconciler) sweepRetention(ctx context.Context, s *agentv1alpha1.AgentSession) (time.Duration, error) {
 	if r.Events == nil || s.Spec.Retention == nil || s.Spec.Retention.EventRetentionSeconds == nil || s.Status.SessionID == "" {
 		return 0, nil

@@ -177,6 +177,9 @@ func TestRecoveryCorruptCheckpointFreshStart(t *testing.T) {
 		{"negative turns", 1, json.RawMessage(`{"messages":[],"turns":-1,"sequence":1}`)},
 		{"negative state sequence", 1, json.RawMessage(`{"messages":[],"turns":1,"sequence":-1}`)},
 		{"negative checkpoint sequence", -1, json.RawMessage(`{"messages":[],"turns":1,"sequence":1}`)},
+		{"null state", 1, json.RawMessage(`null`)},
+		{"mismatched sequence", 5, json.RawMessage(`{"messages":[{"role":"user","content":"hi"}],"turns":1,"sequence":1}`)},
+		{"turns without messages", 1, json.RawMessage(`{"messages":[],"turns":2,"sequence":1}`)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -243,8 +246,12 @@ func TestRecoveryAttemptBudgetResetsAfterCheckpoint(t *testing.T) {
 		Type: events.TypeAssistantMessage, Producer: producer, Visibility: events.VisibilityUser,
 	})
 	require.NoError(t, err)
+	state2, err := json.Marshal(conversationState{
+		Messages: []modeladapter.Message{{Role: "user", Content: "hi"}}, Turns: 1, Sequence: 2,
+	})
+	require.NoError(t, err)
 	require.NoError(t, f.store.CreateCheckpoint(context.Background(), testStreamKey, events.Checkpoint{
-		CheckpointID: harnessCheckpointID("uid-s1", 2), Sequence: 2, State: state,
+		CheckpointID: harnessCheckpointID("uid-s1", 2), Sequence: 2, State: state2,
 	}))
 	st := &runState{}
 	require.NoError(t, l.recover(context.Background(), sess, testStreamKey, st))
@@ -294,6 +301,26 @@ func TestRecoveryAttemptsExhausted(t *testing.T) {
 	require.Equal(t, "agent-harness", failed[0].Producer)
 	require.Equal(t, "harness-failed:uid-s1", failed[0].IdempotencyKey)
 	require.Contains(t, payloadString(t, failed[0], "reason"), "exhausted")
+}
+
+// A terminal session needs no recovery: recover must exit before the backoff
+// sleep and without appending harness.recovered.
+func TestRecoverSkipsTerminalSession(t *testing.T) {
+	f := newLoopFixture(t)
+	state, err := json.Marshal(conversationState{
+		Messages: []modeladapter.Message{{Role: "user", Content: "hi"}}, Turns: 1, Sequence: 1,
+	})
+	require.NoError(t, err)
+	require.NoError(t, f.store.CreateCheckpoint(context.Background(), testStreamKey, events.Checkpoint{
+		CheckpointID: harnessCheckpointID("uid-s1", 1), Sequence: 1, State: state,
+	}))
+	f.setDesiredState(t, agentv1alpha1.DesiredStateCompleted)
+	l := f.loop(Config{})
+	start := time.Now()
+	err = l.recover(context.Background(), f.session(t), testStreamKey, &runState{})
+	require.ErrorIs(t, err, errStopped)
+	require.Empty(t, f.eventsOfType(t, events.TypeHarnessRecovered), "terminal session records no recovery")
+	require.Less(t, time.Since(start), time.Second, "no backoff sleep for a terminal session")
 }
 
 func TestRecoveryBackoffDelay(t *testing.T) {

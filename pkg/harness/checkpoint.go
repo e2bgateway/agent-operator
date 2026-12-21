@@ -50,7 +50,8 @@ func harnessCheckpointID(uid string, turn int32) string {
 }
 
 // saveCheckpoint snapshots the full conversation (latest-wins
-// harness_<UID>_<turn>) and emits harness.checkpointed (internal).
+// harness_<UID>_<turn>) and emits harness.checkpointed (internal). The
+// checkpoint write is single-attempt: a failure aborts the turn (restart re-drives).
 func (l *Loop) saveCheckpoint(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState) error {
 	msgs, seq, err := l.replaySeq(ctx, streamKey, st)
 	if err != nil {
@@ -79,6 +80,11 @@ func (l *Loop) saveCheckpoint(ctx context.Context, sess *agentv1alpha1.AgentSess
 // emitting harness.recovered; a missing, non-harness or corrupt checkpoint
 // starts fresh. Exhausted attempts append session.failed and return a terminal error.
 func (l *Loop) recover(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState) error {
+	// A terminal session needs no recovery: exit before the backoff sleep
+	// and the harness.recovered append (the run loop has not checked yet).
+	if act, serr := l.checkState(ctx, sess); serr == nil && act == stateExit {
+		return errStopped
+	}
 	cp, err := l.Store.GetCheckpoint(ctx, streamKey)
 	if err != nil {
 		return fmt.Errorf("get checkpoint: %w", err)
@@ -88,7 +94,10 @@ func (l *Loop) recover(ctx context.Context, sess *agentv1alpha1.AgentSession, st
 	}
 	var cs conversationState
 	err = json.Unmarshal(cp.State, &cs)
-	if err == nil && (cs.Turns < 0 || cs.Sequence < 0 || cp.Sequence < 0) {
+	// Legitimate checkpoints carry cs.Sequence == cp.Sequence (both from
+	// replaySeq); a mismatch (or null State) would silently truncate history.
+	if err == nil && (cs.Turns < 0 || cs.Sequence < 0 || cp.Sequence < 0 ||
+		cs.Sequence != cp.Sequence || (cs.Turns > 0 && len(cs.Messages) == 0)) {
 		err = fmt.Errorf("invalid checkpoint state (turns=%d, stateSequence=%d, checkpointSequence=%d)",
 			cs.Turns, cs.Sequence, cp.Sequence)
 	}
@@ -134,6 +143,15 @@ func (l *Loop) recover(ctx context.Context, sess *agentv1alpha1.AgentSession, st
 	})
 }
 
+// failedAppendBudget bounds the best-effort session.failed append so a store
+// outage cannot block the exhaustion exit indefinitely.
+func (l *Loop) failedAppendBudget() time.Duration {
+	if l.failedAppendTimeout > 0 {
+		return l.failedAppendTimeout
+	}
+	return defaultFailedAppendTimeout
+}
+
 // recoveryDelay scales the retry base delay by prior attempts: linear
 // multiplies, exponential (default) doubles; both cap at maxRetryDelay.
 func (l *Loop) recoveryDelay(attempts int32) time.Duration {
@@ -148,9 +166,11 @@ func (l *Loop) recoveryDelay(attempts int32) time.Duration {
 }
 
 // appendFailed surfaces exhausted recovery as session.failed (user
-// visibility, deduped per session); best-effort — the exit code is the
-// authoritative failure signal.
+// visibility, deduped per session); best-effort with a bounded retry budget
+// — the exit code is the authoritative failure signal.
 func (l *Loop) appendFailed(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, attempts int32) {
+	ctx, cancel := context.WithTimeout(ctx, l.failedAppendBudget())
+	defer cancel()
 	uid := string(sess.UID)
 	if err := l.appendWithRetry(ctx, sess, streamKey, "harness-failed:"+uid, events.Event{
 		Type:       events.TypeSessionFailed,

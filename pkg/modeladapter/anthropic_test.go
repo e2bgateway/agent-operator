@@ -144,6 +144,7 @@ func TestCompleteParametersRendered(t *testing.T) {
 
 func TestCompleteNon200(t *testing.T) {
 	c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("request-id", "req_abc123")
 		w.WriteHeader(http.StatusTooManyRequests)
 		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}`)
 	})
@@ -151,6 +152,8 @@ func TestCompleteNon200(t *testing.T) {
 	_, err := c.Complete(context.Background(), userRequest())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "429")
+	assert.Contains(t, err.Error(), "slow down", "error must carry the response body")
+	assert.Contains(t, err.Error(), "req_abc123", "error must carry the gateway request id")
 }
 
 func TestCompleteInvalidTemperature(t *testing.T) {
@@ -163,6 +166,42 @@ func TestCompleteInvalidTemperature(t *testing.T) {
 	_, err := c.Complete(context.Background(), req)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "temperature")
+}
+
+func TestCompleteTemperatureOutOfRange(t *testing.T) {
+	c := newTestClient(t, func(_ http.ResponseWriter, _ *http.Request) {
+		t.Error("gateway must not be called when temperature is out of range")
+	})
+	for _, temp := range []string{"1.5", "-0.1"} {
+		req := userRequest()
+		req.Params = Parameters{Temperature: temp}
+		_, err := c.Complete(context.Background(), req)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "temperature")
+	}
+}
+
+func TestCompleteTemperatureBoundaries(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"content":[{"type":"text","text":"ok"}],"usage":{}}`)
+	})
+	for _, temp := range []string{"0", "1"} {
+		req := userRequest()
+		req.Params = Parameters{Temperature: temp}
+		_, err := c.Complete(context.Background(), req)
+		require.NoError(t, err, "temperature %s is within [0,1]", temp)
+	}
+}
+
+func TestCompleteNegativeMaxOutputTokens(t *testing.T) {
+	c := newTestClient(t, func(_ http.ResponseWriter, _ *http.Request) {
+		t.Error("gateway must not be called when maxOutputTokens is negative")
+	})
+	req := userRequest()
+	req.Params = Parameters{MaxOutputTokens: -1}
+	_, err := c.Complete(context.Background(), req)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "maxOutputTokens")
 }
 
 func TestCompleteMalformedResponse(t *testing.T) {

@@ -50,6 +50,8 @@ const (
 	toolSummaryMaxRunes = 256
 	replayPageSize      = 1000
 	shutdownTimeout     = 5 * time.Second
+	// Budget for the best-effort session.failed append on recovery exhaustion.
+	defaultFailedAppendTimeout = 30 * time.Second
 )
 
 // Loop drives one session: it consumes user.message events, calls the model
@@ -65,9 +67,10 @@ type Loop struct {
 	SessionName string
 
 	// Test overrides for the state-check cadence and append retry backoff.
-	pollInterval   time.Duration
-	retryBaseDelay time.Duration
-	toolClient     *http.Client
+	pollInterval        time.Duration
+	retryBaseDelay      time.Duration
+	failedAppendTimeout time.Duration
+	toolClient          *http.Client
 }
 
 // errStopped signals that the session was cancelled/replaced/terminal while
@@ -418,10 +421,8 @@ func turnFromKey(key string) (int32, bool) {
 	return int32(n), true
 }
 
-// turn runs one user.message to completion: replay the conversation, call
-// the model, append assistant events and execute tool_use requests until
-// the model replies without tools or a limit is hit. A mid-run pause/interrupt
-// cancels the in-flight model call (tools finish first) and checkpoints.
+// turn runs one user.message to completion (replay, model, assistant events,
+// tool loop); a mid-run pause/interrupt cancels the model call and checkpoints.
 // triggerID is the user.message EventID every reply/tool result correlates to.
 func (l *Loop) turn(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState, triggerID string) error {
 	msgs, err := l.replay(ctx, streamKey, st)
@@ -477,8 +478,8 @@ func (l *Loop) turn(ctx context.Context, sess *agentv1alpha1.AgentSession, strea
 }
 
 // completeModel runs one model call: streaming SSE with progressive internal
-// delta events when enabled (config and session protocol must be sse), else
-// the plain non-streaming request.
+// delta events when enabled, else the plain request. The session
+// streamProtocol overrides the config default; the effective protocol is sse.
 func (l *Loop) completeModel(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState, triggerID string, msgs []modeladapter.Message, tools []modeladapter.Tool) (modeladapter.Response, error) {
 	req := modeladapter.Request{
 		System:   l.Cfg.SystemPrompt,
@@ -570,14 +571,18 @@ func (l *Loop) replay(ctx context.Context, streamKey string, st *runState) ([]mo
 	return msgs, err
 }
 
-// replaySeq rebuilds the conversation and returns the highest event sequence
-// it covers. A recovered prefix (st.conv up to st.convBase) is prepended and
-// only later events are replayed, so retention-deleted history survives via
-// the checkpoint; on a fresh start convBase is 0 and conv nil (read from 0).
+// replaySeq rebuilds the conversation and returns the highest sequence it
+// covers: a recovered prefix (st.conv up to st.convBase) is prepended, later
+// events replayed. Prefix-correlated replies land at the tail (no EventIDs).
 func (l *Loop) replaySeq(ctx context.Context, streamKey string, st *runState) ([]modeladapter.Message, int64, error) {
 	var entries [][]modeladapter.Message
 	threads := make(map[string]int)
 	var lastUser string
+	// Seed the duplicate collapse from the recovered prefix so an identical
+	// user message right after the checkpoint boundary still collapses.
+	if n := len(st.conv); n > 0 && st.conv[n-1].Role == "user" {
+		lastUser = st.conv[n-1].Content
+	}
 	after := st.convBase
 	maxSeq := st.convBase
 	for {

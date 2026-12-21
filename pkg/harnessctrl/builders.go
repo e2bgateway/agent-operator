@@ -194,20 +194,23 @@ func BuildServiceAccount(s *agentv1alpha1.AgentSession) *corev1.ServiceAccount {
 }
 
 // BuildRole grants the harness loop session reads plus spec/status writes
-// (activity touch, desiredState=Completed).
+// (activity touch, desiredState=Completed), name-scoped to its own session;
+// list/watch ignore resourceNames (RBAC semantics) and stay read-only.
 func BuildRole(s *agentv1alpha1.AgentSession) *rbacv1.Role {
 	return &rbacv1.Role{
 		Name: HarnessName(s), Namespace: s.Namespace,
 		Rules: []rbacv1.PolicyRule{
 			{
-				APIGroups: []string{agentv1alpha1.GroupVersion.Group},
-				Resources: []string{"agentsessions"},
-				Verbs:     []string{"get", "list", "watch", "update", "patch"},
+				APIGroups:     []string{agentv1alpha1.GroupVersion.Group},
+				Resources:     []string{"agentsessions"},
+				Verbs:         []string{"get", "list", "watch", "update", "patch"},
+				ResourceNames: []string{s.Name},
 			},
 			{
-				APIGroups: []string{agentv1alpha1.GroupVersion.Group},
-				Resources: []string{"agentsessions/status"},
-				Verbs:     []string{"get", "update", "patch"},
+				APIGroups:     []string{agentv1alpha1.GroupVersion.Group},
+				Resources:     []string{"agentsessions/status"},
+				Verbs:         []string{"get", "update", "patch"},
+				ResourceNames: []string{s.Name},
 			},
 		},
 	}

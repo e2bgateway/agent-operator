@@ -16,6 +16,7 @@ package task
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -145,12 +146,26 @@ func newFreshSyncReconciler() *AgentTaskReconciler {
 // trigger-absent and session-gone legs.
 func requireSyncTerminalFailed(t *testing.T, name, msgPart string) {
 	t.Helper()
+	requireSyncTerminalFailedAny(t, name, msgPart)
+}
+
+// requireSyncTerminalFailedAny accepts any of msgParts: a stale suite
+// reconciler can race the delete→recreate window and fail the task with the
+// deleted-session message instead of the trigger message (same terminal shape).
+func requireSyncTerminalFailedAny(t *testing.T, name string, msgParts ...string) {
+	t.Helper()
 	live := getTaskObj(t, name)
 	require.NotNil(t, live.Status.CompletionTime)
 	cond := meta.FindStatusCondition(live.Status.Conditions, agentv1alpha1.ConditionTaskFailed)
 	require.NotNil(t, cond)
 	require.Equal(t, metav1.ConditionTrue, cond.Status)
-	require.Contains(t, cond.Message, msgPart)
+	matched := false
+	for _, part := range msgParts {
+		if strings.Contains(cond.Message, part) {
+			matched = true
+		}
+	}
+	require.True(t, matched, "message %q must contain one of %v", cond.Message, msgParts)
 	require.Nil(t, meta.FindStatusCondition(live.Status.Conditions, conditionSyncWaiting))
 }
 
@@ -299,7 +314,7 @@ func TestTaskSyncSessionReplacedFails(t *testing.T) {
 		_, _ = reconcileTask(t, r, "tmx-task")
 		return taskPhase(t, "tmx-task") == agentv1alpha1.TaskPhaseFailed
 	})
-	requireSyncTerminalFailed(t, "tmx-task", "trigger")
+	requireSyncTerminalFailedAny(t, "tmx-task", "trigger", "session deleted")
 }
 
 // TestTaskSyncSessionDeletedFails: deleting the session mid-wait fails the
@@ -332,15 +347,18 @@ func TestTaskSyncSessionDeletedFails(t *testing.T) {
 func TestTaskSyncTimeoutFails(t *testing.T) {
 	skipWithoutEnvtest(t)
 	newSyncSessionFixture(t, "tmt", "10.1.7.2")
-	f := newFakeRuntime(t)
-	d := &Dispatcher{Runtime: pkgruntime.NewClient(2 * time.Second), URLFor: func(*corev1.Pod) string { return f.server.URL }}
-	r := newSuiteTaskReconciler(d)
+	// Drive an UNREGISTERED short-timeout reconciler manually: registering it
+	// on the shared manager would leave a 2s-timeout reconciler watching ALL
+	// tasks, terminally failing later sync tests that stall under load.
+	r := newFreshSyncReconciler()
 	r.syncWaitTimeout = 2 * time.Second
 	r.syncPollInterval = 200 * time.Millisecond
-	require.NoError(t, r.SetupWithManager(mgrRef))
 	newSyncTask(t, "tmt")
 
-	eventually(t, 30*time.Second, func() bool { return taskPhase(t, "tmt-task") == agentv1alpha1.TaskPhaseFailed })
+	eventually(t, 30*time.Second, func() bool {
+		_, _ = reconcileTask(t, r, "tmt-task")
+		return taskPhase(t, "tmt-task") == agentv1alpha1.TaskPhaseFailed
+	})
 	live := getTaskObj(t, "tmt-task")
 	require.NotNil(t, live.Status.CompletionTime)
 	cond := meta.FindStatusCondition(live.Status.Conditions, agentv1alpha1.ConditionTaskFailed)

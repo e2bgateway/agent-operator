@@ -15,15 +15,44 @@
 package governance
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 )
+
+// Terminal harness Pods (Succeeded/Failed) no longer consume a harnessPods
+// slot: only active Pods count toward the quota.
+func TestHarnessPodsUsageSkipsTerminalPods(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(s))
+	require.NoError(t, agentv1alpha1.AddToScheme(s))
+	mk := func(name string, phase corev1.PodPhase) *corev1.Pod {
+		return &corev1.Pod{
+			Name: name, Namespace: "default",
+			Labels: map[string]string{"app.kubernetes.io/name": "agent-harness"},
+			Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "harness", Image: "agent-harness:test"}}},
+			Status: corev1.PodStatus{Phase: phase},
+		}
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(
+		mk("hp-running", corev1.PodRunning),
+		mk("hp-pending", corev1.PodPending),
+		mk("hp-succeeded", corev1.PodSucceeded),
+		mk("hp-failed", corev1.PodFailed),
+	).Build()
+	used, err := aggregateUsage(context.Background(), c, "default")
+	require.NoError(t, err)
+	require.Equal(t, int64(2), used.HarnessPods, "only Running/Pending harness Pods consume quota")
+}
 
 func TestQuotaAggregatesUsage(t *testing.T) {
 	skipWithoutEnvtest(t)

@@ -438,12 +438,15 @@ func TestSessionCallbackEventsFilter(t *testing.T) {
 	eventually(t, 30*time.Second, func() bool {
 		return getSession(t, "scb3-sess").Status.Phase == agentv1alpha1.SessionPhaseCompleted
 	})
-	time.Sleep(2 * time.Second)
-	select {
-	case post := <-posts:
-		t.Fatalf("filtered callback must not POST session.completed: %+v", post)
-	default:
-	}
+	consistently(t, 2*time.Second, func() bool {
+		select {
+		case post := <-posts:
+			t.Fatalf("filtered callback must not POST session.completed: %+v", post)
+			return false
+		default:
+			return true
+		}
+	})
 	require.Nil(t, callbackFailedCond(getSession(t, "scb3-sess")))
 }
 

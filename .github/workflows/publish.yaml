@@ -11,7 +11,7 @@
 # :latest because both tags point at the same manifest.
 #
 # NOTE: the first push with GITHUB_TOKEN may create PRIVATE ghcr packages.
-# An org admin must flip the four packages to public (or adjust the org's
+# An org admin must flip the five packages to public (or adjust the org's
 # package visibility defaults) after the first run.
 name: publish
 on:

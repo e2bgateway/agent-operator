@@ -123,6 +123,22 @@ func TestHealthz(t *testing.T) {
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 }
 
+func TestUnknownRouteNotFound(t *testing.T) {
+	srv := httptest.NewServer(NewServer(Script{Text: "ok"}))
+	t.Cleanup(srv.Close)
+
+	resp, err := http.Get(srv.URL + "/nope")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	require.Equal(t, http.StatusNotFound, resp.StatusCode)
+
+	// Wrong method on a known path also falls through to the 404 branch.
+	resp2, err := http.Get(srv.URL + "/v1/messages")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = resp2.Body.Close() })
+	require.Equal(t, http.StatusNotFound, resp2.StatusCode)
+}
+
 func TestInvalidBodyRejected(t *testing.T) {
 	srv := httptest.NewServer(NewServer(Script{Text: "ok"}))
 	t.Cleanup(srv.Close)

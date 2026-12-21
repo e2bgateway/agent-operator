@@ -112,13 +112,20 @@ func aggregateUsage(ctx context.Context, c client.Client, ns string) (agentv1alp
 		client.MatchingLabels{harnessPodLabelKey: harnessPodLabelValue}); err != nil {
 		return used, err
 	}
-	used.HarnessPods = int64(len(pods.Items))
+	for _, p := range pods.Items {
+		// Terminal Pods no longer consume a slot; terminating Pods still do
+		// until the API object disappears.
+		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		used.HarnessPods++
+	}
 	return used, nil
 }
 
 // CheckQuota reports whether adding the given counts stays within the
-// namespace quota (AgentQuota "default"; absent → allowed, hard 0 →
-// unlimited). Uses live aggregation (not status) to avoid staleness races.
+// namespace quota ("default"; absent → allowed, hard 0 → unlimited). Live
+// aggregation is TOCTOU: concurrent admissions may briefly exceed a limit.
 func CheckQuota(ctx context.Context, c client.Client, ns string, addAgents, addTasks, addHarnessPods int64) (bool, string, error) {
 	var q agentv1alpha1.AgentQuota
 	err := c.Get(ctx, types.NamespacedName{Name: "default", Namespace: ns}, &q)

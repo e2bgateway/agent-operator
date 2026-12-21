@@ -353,14 +353,19 @@ func (r *ManagedAgentReconciler) applySSA(ctx context.Context, a *agentv1alpha1.
 }
 
 // deleteRuntimeChildren removes the runtime workload (StatefulSet, both
-// Services, session PVC) of an agent that dropped spec.image. NotFound is
-// ignored so the cleanup is idempotent.
+// Services, session PVC) of an agent that dropped spec.image. The StatefulSet
+// is deleted LAST and its absence short-circuits the cleanup, so steady-state
+// harness-only reconciles issue no NotFound Deletes; NotFound is ignored.
 func (r *ManagedAgentReconciler) deleteRuntimeChildren(ctx context.Context, a *agentv1alpha1.ManagedAgent) error {
+	sts := BuildStatefulSet(a)
+	if err := r.Client.Get(ctx, client.ObjectKeyFromObject(sts), sts); err != nil {
+		return client.IgnoreNotFound(err) // absent STS: nothing was ever rendered or cleanup already finished
+	}
 	for _, obj := range []client.Object{
-		BuildStatefulSet(a),
 		BuildHeadlessService(a),
 		BuildService(a),
 		BuildPVC(a),
+		sts,
 	} {
 		if err := r.Client.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
 			return err

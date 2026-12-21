@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -103,7 +104,7 @@ func (c *Client) Complete(ctx context.Context, req Request) (Response, error) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return Response{}, fmt.Errorf("anthropic messages: status %d", resp.StatusCode)
+		return Response{}, statusError(resp)
 	}
 	var out struct {
 		Content []struct {
@@ -143,9 +144,20 @@ func (c *Client) Complete(ctx context.Context, req Request) (Response, error) {
 	}, nil
 }
 
+// statusError renders a non-200 response with the gateway request id and a
+// bounded body snippet so failures are diagnosable from the error alone.
+func statusError(resp *http.Response) error {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+	return fmt.Errorf("anthropic messages: status %d (request_id %q): %s",
+		resp.StatusCode, resp.Header.Get("request-id"), strings.TrimSpace(string(body)))
+}
+
 // requestBody renders the messages wire body, omitting empty tools/temperature.
 func (c *Client) requestBody(req Request) ([]byte, error) {
 	maxTokens := req.Params.MaxOutputTokens
+	if maxTokens < 0 {
+		return nil, fmt.Errorf("maxOutputTokens must be non-negative, got %d", maxTokens)
+	}
 	if maxTokens == 0 {
 		maxTokens = defaultMaxOutputTokens
 	}
@@ -170,6 +182,9 @@ func (c *Client) requestBody(req Request) ([]byte, error) {
 		temp, err := strconv.ParseFloat(req.Params.Temperature, 64)
 		if err != nil {
 			return nil, fmt.Errorf("invalid temperature %q: %w", req.Params.Temperature, err)
+		}
+		if temp < 0 || temp > 1 {
+			return nil, fmt.Errorf("temperature %q out of range [0,1]", req.Params.Temperature)
 		}
 		body["temperature"] = temp
 	}

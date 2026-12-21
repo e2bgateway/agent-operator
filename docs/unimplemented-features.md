@@ -31,7 +31,8 @@ boundary.
   (`checkpointEveryTurns`) and restart-from-checkpoint recovery are wired;
   streaming (`harness.streaming.enabled/protocol`, default enabled/sse) is
   wired: SSE model deltas produce `assistant.thinking.started` +
-  `assistant.delta` events (internal); still open: context compaction.
+  `assistant.delta` events (internal, one per chunk — event volume scales
+  with response length); still open: context compaction.
   `harness.ref` (a reusable AgentHarness CRD) is a later-phase placeholder.
 - **Anthropic model adapter — delivered**: `pkg/modeladapter` implements the
   Anthropic-compatible messages client (system prompt, parameters, tool_use
@@ -54,16 +55,18 @@ boundary.
   harness reply and seed the turn counter from existing harness idempotency
   keys — no duplicate model calls or tool re-POSTs after a restart, and
   mid-turn arrivals are never misattributed. A tool.call.result marks its
-  message answered even if the turn crashed before the final model call.
+  message answered even if the turn crashed — or was paused/interrupted —
+  before the final model call (no final reply for that message on resume).
   Cross-turn tool context is text-only (replay carries user/assistant
   messages, correlated replies kept in thread order); full tool_use/
   tool_result block fidelity needs an adapter Message extension (follow-up).
   tool.call.result payloads carry the full result/error plus a bounded
   `summary` (256 runes). Mid-turn pause/interrupt is handled: the in-flight
   model call is cancelled via context, a conversation checkpoint is saved
-  and an in-flight tool POST finishes first; resume re-drives only
-  unanswered messages. Still not produced: tool approval events (configured
-  harness tools are approval-free); context compaction is a follow-up.
+  and every queued tool call of the response finishes first; resume
+  re-drives only unanswered messages. Still not produced: tool approval
+  events (configured harness tools are approval-free); context compaction
+  is a follow-up.
 - **Checkpoint-driven wake/recovery — delivered**: the session controller
   produces lifecycle checkpoints (event-stream anchors) on transitions into
   Paused/Cancelled/Completed/Expired and sets `status.lastCheckpointID`
@@ -74,19 +77,22 @@ boundary.
   `checkpoint.sequence` (`harness.recovered`). Limits: the checkpoint slot is
   shared latest-wins, so a lifecycle anchor written after a harness checkpoint
   supersedes it (recovery reads only `harness_` IDs, else fresh start); a
-  corrupt checkpoint (unreadable State, negative turns/sequence) logs and
-  falls back to a fresh start rather than wedging the session. Attempts count
+  corrupt checkpoint (unreadable State, negative turns/sequence,
+  state/checkpoint sequence mismatch) logs and falls back to a fresh start
+  rather than wedging the session; terminal sessions skip recovery entirely.
+  Attempts count
   only `harness.recovered` events after the checkpoint's sequence (the current
   crash loop), so a healthy recovery + new checkpoint resets the budget; each
   restore sleeps a `backoff`-scaled delay (exponential/linear, base 250ms, cap
   5s) and Pod restartPolicy OnFailure adds Kubernetes CrashLoopBackOff on top;
   at `maxAttempts` the harness appends `session.failed` (key
   `harness-failed:<UID>`) and exits non-zero (desiredState unchanged).
-  Follow-ups: operator session-Failed promotion on exhaustion is a task-13
-  deliverable — until then exhaustion is a CrashLoopBackOff with phase
-  Running, `session.failed` the only user-visible signal; config/env Pod-roll
-  (ConfigMap updates, incl. checkpointEveryTurns/recovery, never reach a
-  running harness Pod — only image changes roll it) is a task-12 follow-up.
+  Config/env changes roll the harness Pod via a config-hash annotation
+  (image changes always did); ConfigMap updates alone never reach a running
+  harness process. Follow-up: operator session-Failed promotion on
+  exhaustion is a task-13 deliverable — until then exhaustion is a
+  CrashLoopBackOff with phase Running, `session.failed` the only
+  user-visible signal.
 - **Session retention behavior**: `input.initialMessage` is now enqueued as
   `user.message` at first Running (key `initial:<UID>`),
   `execution.autoStart`/`interruptible`/`resumable` are honored (table
@@ -102,10 +108,12 @@ boundary.
   `artifactRetentionSeconds` stays reserved (independent window, no artifact
   enumeration). `execution.mode=sync` is honored: append-to-session tasks
   stay Running (SyncWaiting condition, requeue poll) until the
-  assistant.message correlated to their user.message lands — the reply text
-  joins the task output (`assistantMessage`/`assistantEventId`/
-  `assistantSequence`); the wait is bounded (60s from the user.message
-  append timestamp) and expiry fails the task terminally (TaskFailed
+  assistant.message correlated to their user.message lands — the FIRST
+  correlated reply wins (a multi-turn tool loop may return intermediate turn
+  text) and its text joins the task output (`assistantMessage`/
+  `assistantEventId`/`assistantSequence`); the wait is bounded (60s from the
+  store-assigned user.message timestamp; store/operator clock skew shifts
+  the effective wait) and expiry fails the task terminally (TaskFailed
   "sync execution timed out ... awaiting assistant reply"). asynchronous
   (the default) keeps the fire-and-forget contract; `streamProtocol=sse`
   (the only enum) selects the harness streaming wire protocol.
