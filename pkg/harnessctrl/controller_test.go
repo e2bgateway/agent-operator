@@ -458,6 +458,25 @@ func TestHarnessConfigChangeRollsPod(t *testing.T) {
 	assert.Equal(t, int32(5), cfg.Harness.MaxTurns)
 }
 
+// An externally deleted Pod (crash, eviction, restart) must be healed: the
+// Owns(Pod) watch re-reconciles and recreates the create-only Pod so a
+// recovery-enabled harness resumes from its checkpoint on a still-Running session.
+func TestHarnessRecreatesDeletedPod(t *testing.T) {
+	skipWithoutEnvtest(t)
+	s := fixture(t, "recreate", &agentv1alpha1.HarnessSpec{})
+	waitRunning(t, s.Name)
+	nn := types.NamespacedName{Name: s.Name + "-harness", Namespace: "default"}
+	var first corev1.Pod
+	eventually(t, 30*time.Second, func() bool {
+		return k8sClient.Get(ctx, nn, &first) == nil
+	})
+	require.NoError(t, k8sClient.Delete(ctx, &first))
+	eventually(t, 30*time.Second, func() bool {
+		var pod corev1.Pod
+		return k8sClient.Get(ctx, nn, &pod) == nil && pod.UID != first.UID
+	})
+}
+
 // deleteChildren must not delete a child adopted by a different owner: a
 // same-named replacement session's Pod survives the old session's cleanup.
 // A test finalizer holds the session in deleting so the UID-checked
