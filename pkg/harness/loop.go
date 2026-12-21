@@ -80,6 +80,11 @@ type runState struct {
 	active      time.Duration
 	activeSince time.Time
 	paused      bool
+	// conv/convBase carry a recovered conversation prefix and the sequence it
+	// covers; replay reads events after convBase and prepends conv. Both are
+	// zero/nil on a fresh start, leaving replay byte-identical.
+	conv     []modeladapter.Message
+	convBase int64
 }
 
 func (st *runState) pause() {
@@ -130,6 +135,12 @@ func (l *Loop) run(ctx context.Context) error {
 	streamKey := l.streamKey(sess)
 	st := &runState{lastSeq: sess.Status.EventSequence, activeSince: time.Now()}
 
+	if l.Cfg.Harness.Recovery.enabled() {
+		if err := l.recover(ctx, sess, streamKey, st); err != nil {
+			return err
+		}
+	}
+
 	if err := l.appendWithRetry(ctx, sess, streamKey, "harness-started:"+string(sess.UID), events.Event{
 		Type:       events.TypeHarnessStarted,
 		Producer:   producer,
@@ -139,7 +150,7 @@ func (l *Loop) run(ctx context.Context) error {
 		return err
 	}
 
-	ch, err := l.Store.Subscribe(ctx, streamKey, sess.Status.EventSequence)
+	ch, err := l.Store.Subscribe(ctx, streamKey, st.lastSeq)
 	if err != nil {
 		return err
 	}
@@ -357,11 +368,19 @@ func (l *Loop) processReads(ctx context.Context, sess *agentv1alpha1.AgentSessio
 	return nil
 }
 
-// turnFromKey extracts the turn number from a harness idempotency key
-// (harness-{assistant,thinking}:<uid>:<turn>,
+// turnFromKey extracts the turn number from a turn-bearing harness idempotency
+// key (harness-{assistant,thinking,checkpointed}:<uid>:<turn>,
 // harness-tool-{started,result}:<uid>:<turn>:<toolUseId>).
 func turnFromKey(key string) (int32, bool) {
-	if !strings.HasPrefix(key, "harness-") {
+	// Only turn-bearing keys seed the counter; harness-recovered carries an
+	// attempt number (not a turn) and harness-started has no turn segment.
+	switch {
+	case strings.HasPrefix(key, "harness-assistant:"),
+		strings.HasPrefix(key, "harness-thinking:"),
+		strings.HasPrefix(key, "harness-tool-started:"),
+		strings.HasPrefix(key, "harness-tool-result:"),
+		strings.HasPrefix(key, "harness-checkpointed:"):
+	default:
 		return 0, false
 	}
 	parts := strings.Split(key, ":")
@@ -381,7 +400,7 @@ func turnFromKey(key string) (int32, bool) {
 // turn and touches session activity. triggerID is the user.message EventID
 // every reply/tool result correlates to.
 func (l *Loop) turn(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState, triggerID string) error {
-	msgs, err := l.replay(ctx, streamKey)
+	msgs, err := l.replay(ctx, streamKey, st)
 	if err != nil {
 		return err
 	}
@@ -406,6 +425,11 @@ func (l *Loop) turn(ctx context.Context, sess *agentv1alpha1.AgentSession, strea
 		l.touchActivity(ctx, sess)
 		if err := l.appendTurnEvents(ctx, sess, streamKey, st, triggerID, resp); err != nil {
 			return err
+		}
+		if n := l.Cfg.Harness.CheckpointEveryTurns; n > 0 && st.turns%n == 0 {
+			if err := l.saveCheckpoint(ctx, sess, streamKey, st); err != nil {
+				return err
+			}
 		}
 		if len(resp.ToolUses) == 0 {
 			return nil
@@ -459,21 +483,32 @@ func (l *Loop) appendTurnEvents(ctx context.Context, sess *agentv1alpha1.AgentSe
 // replies stay attached to their triggering user message even when appended
 // after a newer mid-turn message; consecutive identical user messages
 // collapse (task:<UID> + initial:<UID> can enqueue the same prompt twice).
-func (l *Loop) replay(ctx context.Context, streamKey string) ([]modeladapter.Message, error) {
+func (l *Loop) replay(ctx context.Context, streamKey string, st *runState) ([]modeladapter.Message, error) {
+	msgs, _, err := l.replaySeq(ctx, streamKey, st)
+	return msgs, err
+}
+
+// replaySeq rebuilds the conversation and returns the highest event sequence
+// it covers. A recovered prefix (st.conv up to st.convBase) is prepended and
+// only later events are replayed, so retention-deleted history survives via
+// the checkpoint; on a fresh start convBase is 0 and conv nil (read from 0).
+func (l *Loop) replaySeq(ctx context.Context, streamKey string, st *runState) ([]modeladapter.Message, int64, error) {
 	var entries [][]modeladapter.Message
 	threads := make(map[string]int)
 	var lastUser string
-	after := int64(0)
+	after := st.convBase
+	maxSeq := st.convBase
 	for {
 		evs, err := l.Store.Read(ctx, streamKey, after, replayPageSize)
 		if err != nil {
-			return nil, fmt.Errorf("replay session events: %w", err)
+			return nil, 0, fmt.Errorf("replay session events: %w", err)
 		}
 		if len(evs) == 0 {
 			break
 		}
 		for _, ev := range evs {
 			after = ev.Sequence
+			maxSeq = max(maxSeq, ev.Sequence)
 			text := messageText(ev.Payload)
 			if text == "" {
 				continue
@@ -500,11 +535,11 @@ func (l *Loop) replay(ctx context.Context, streamKey string) ([]modeladapter.Mes
 			break
 		}
 	}
-	var msgs []modeladapter.Message
+	msgs := append([]modeladapter.Message(nil), st.conv...)
 	for _, e := range entries {
 		msgs = append(msgs, e...)
 	}
-	return msgs, nil
+	return msgs, maxSeq, nil
 }
 
 // messageText extracts text from a {"message":...} or {"prompt":...} payload.

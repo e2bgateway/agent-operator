@@ -17,7 +17,7 @@ service:
 | Capability | Meaning | Project carrier |
 | --- | --- | --- |
 | Agent | declarative agent definition: runtime, model, tools, defaults | `ManagedAgent` |
-| Harness | platform-managed agent loop (turns, context, recovery, streaming) | `ManagedAgent.spec.harness` (inline image/limits wired via `pkg/harnessctrl`; context/recovery/streaming reserved); independent AgentHarness CRD future |
+| Harness | platform-managed agent loop (turns, context, recovery, streaming) | `ManagedAgent.spec.harness` (inline image/limits + context.checkpointEveryTurns + recovery wired via `pkg/harnessctrl`; context.compaction/streaming reserved); independent AgentHarness CRD future |
 | Environment | reusable execution boundary: sandbox blueprint, network, credentials, lifecycle | `AgentEnvironment` |
 | Session | long-lived, event-driven conversation/work context with declarative lifecycle | `AgentSession` (dual-track: legacy + event-mode) |
 | Events | durable, replayable transcript; append-only log + checkpoints + live stream | `pkg/events` + operator-managed `agent-event-api` (data plane) |
@@ -49,7 +49,7 @@ Wired: harness inline image/maxTurns/maxDurationSeconds (per-session
 harness Pods, `pkg/harnessctrl`), model.provider/parameters (harness
 config), status.harness, condition HarnessReady.
 
-Reserved: harness.context/recovery/streaming, harness.ref,
+Reserved: harness.context.compaction, harness.streaming, harness.ref,
 systemPromptRef, quotaRef (admission reads the namespace `default` quota),
 status.environment/endpoints, conditions
 EnvironmentReady/ToolsReady/PolicyAccepted.
@@ -87,7 +87,8 @@ architecture §11).
 Reserved: execution.mode (sync/asynchronous) and streamProtocol (PR2),
 retention.artifactRetentionSeconds (no artifact enumeration), phase Pausing
 (counted by quota, never published). Harness conversation-state checkpoints
-(checkpointEveryTurns) remain PR2.
+(checkpointEveryTurns) and restart-from-checkpoint recovery are implemented
+(§3, architecture §11).
 
 Legacy contract (unchanged): sessions without environmentRef/execution keep
 Active/Idle + ContextPath/BoundPod/LastActiveTime PVC continuity.
@@ -183,8 +184,9 @@ The selection semantics are carried by additive fields:
    agent loop against the model API, consuming/producing session events.
    The operator (`pkg/harnessctrl`) renders a per-session harness Pod +
    identity + config from `spec.harness` and the agent controller reports
-   `status.harness` / `HarnessReady`; context/recovery/streaming fields
-   remain reserved. `harness.ref` points at a future AgentHarness CRD.
+   `status.harness` / `HarnessReady`; context.checkpointEveryTurns + recovery
+   are rendered and honored, context.compaction/streaming remain reserved.
+   `harness.ref` points at a future AgentHarness CRD.
    With `spec.image` empty (harness-only) the agent renders ConfigMap +
    revisions but no runtime StatefulSet/Services/PVC; the Ready phase
    gates on HarnessReady instead of runtime replicas.
@@ -318,8 +320,9 @@ Binding rules (each pinned by envtest):
   cadence in the terminal short-circuit (gated on the terminal append
   landing, which anchors the stream) and on Paused steady-state
   re-publishes. Best-effort: failure never demotes the phase;
-  Events==nil/legacy skips it. Harness conversation-state checkpoints
-  (`checkpointEveryTurns`) remain PR2.
+  Events==nil/legacy skips it. The harness shares the latest-wins slot with
+  conversation-state checkpoints (`checkpointEveryTurns`,
+  `harness_<UID>_<turn>`); recovery reads only `harness_` IDs (architecture §11).
 - **Watches**: ManagedAgent/AgentEnvironment changes map to referencing
   event-mode sessions, so reference loss is observed immediately;
   AgentRuntime changes re-reconcile sessions whose runtimeRef names the

@@ -27,8 +27,9 @@ boundary.
   skips the runtime StatefulSet/Services/PVC (ConfigMap + revisions still
   render; Ready gates on HarnessReady). harnessPods quota and policy.harness
   (allowedImages/maxTurns) are enforced; policy maxToolCalls is rendered into
-  the config but not yet enforced by the loop. Still open: context
-  compaction, recovery, streaming.
+  the config but not yet enforced by the loop. Conversation-state checkpoints
+  (`checkpointEveryTurns`) and restart-from-checkpoint recovery are wired;
+  still open: context compaction, streaming.
   `harness.ref` (a reusable AgentHarness CRD) is a later-phase placeholder.
 - **Anthropic model adapter — delivered**: `pkg/modeladapter` implements the
   Anthropic-compatible messages client (system prompt, parameters, tool_use
@@ -38,8 +39,9 @@ boundary.
 - **Harness event production + consumption — partial**: the `pkg/harness`
   loop consumes `user.message` events and produces `assistant.message`
   (user visibility), `assistant.thinking.completed`, `tool.call.started`/
-  `tool.call.result` and `harness.started` (internal, producer
-  `agent-harness`), drives tool endpoints and completes the session on
+  `tool.call.result`, `harness.started`, `harness.checkpointed` and
+  `harness.recovered` (internal, producer `agent-harness`), drives tool
+  endpoints and completes the session on
   maxTurns/maxDuration via `desiredState=Completed`. The task controller
   still produces `assistant.message` on runtimeRef task success (Phase 2.5,
   best-effort post-success). Restart semantics: harness assistant.message/
@@ -48,20 +50,29 @@ boundary.
   harness reply and seed the turn counter from existing harness idempotency
   keys — no duplicate model calls or tool re-POSTs after a restart, and
   mid-turn arrivals are never misattributed. A tool.call.result marks its
-  message answered even if the turn crashed before the final model call;
-  checkpoint-driven recovery proper remains a follow-up. Cross-turn tool
-  context is text-only (replay carries user/assistant messages, correlated
-  replies kept in thread order); full tool_use/tool_result block fidelity
-  needs an adapter Message extension (follow-up). Still not produced:
-  `assistant.thinking.started` (streaming), tool approval events,
-  `harness.checkpointed`/`harness.recovered`; mid-turn pause/interrupt
-  handling and context compaction are follow-ups.
-- **Checkpoint-driven wake/recovery**: the session controller now produces
-  lifecycle checkpoints (event-stream anchors) on transitions into
+  message answered even if the turn crashed before the final model call.
+  Cross-turn tool context is text-only (replay carries user/assistant
+  messages, correlated replies kept in thread order); full tool_use/
+  tool_result block fidelity needs an adapter Message extension (follow-up).
+  Still not produced: `assistant.thinking.started` (streaming), tool approval
+  events; mid-turn pause/interrupt handling and context compaction are
+  follow-ups.
+- **Checkpoint-driven wake/recovery — delivered**: the session controller
+  produces lifecycle checkpoints (event-stream anchors) on transitions into
   Paused/Cancelled/Completed/Expired and sets `status.lastCheckpointID`
-  (best-effort, latest-wins — see §3). Harness conversation-state checkpoints
-  (`checkpointEveryTurns`) and `harness.recovery` (restart-from-checkpoint)
-  remain PR2: nothing yet snapshots agent conversation state.
+  (best-effort, latest-wins — see §3). The harness snapshots conversation
+  state every `checkpointEveryTurns` turns (`harness_<UID>_<turn>`,
+  `harness.checkpointed`) and, on startup with `recovery.enabled` (default
+  true), restores the conversation + turn counter and resumes from
+  `checkpoint.sequence` (`harness.recovered`). Limits: the checkpoint slot is
+  shared latest-wins, so a lifecycle anchor written after a harness checkpoint
+  supersedes it (recovery reads only `harness_` IDs, else fresh start);
+  each restore sleeps a `backoff`-scaled delay (exponential/linear, base
+  250ms, cap 5s) and Pod restartPolicy OnFailure adds Kubernetes
+  CrashLoopBackOff on top; at `maxAttempts` the harness appends
+  `session.failed` (key `harness-failed:<UID>`) and exits non-zero
+  (desiredState unchanged); operator session-Failed promotion is the e2e
+  leg (task 13).
 - **Session retention behavior**: `input.initialMessage` is now enqueued as
   `user.message` at first Running (key `initial:<UID>`),
   `execution.autoStart`/`interruptible`/`resumable` are honored (table
@@ -126,7 +137,7 @@ additive.
 
 | Field | State |
 | --- | --- |
-| `ManagedAgent.spec.harness` (incl. `harness.ref`) | image/maxTurns/maxDurationSeconds wired (per-session harness Pods, `pkg/harnessctrl`); context/recovery/streaming reserved; `ref` a later CRD |
+| `ManagedAgent.spec.harness` (incl. `harness.ref`) | image/maxTurns/maxDurationSeconds wired (per-session harness Pods, `pkg/harnessctrl`); context.checkpointEveryTurns + recovery (enabled/maxAttempts/backoff) rendered and honored; context.compaction/streaming reserved; `ref` a later CRD |
 | `ManagedAgent.spec.systemPromptRef` | reserved — config rendering reads only `spec.systemPrompt` |
 | `ManagedAgent.spec.quotaRef` | recorded for governance; admission always reads the namespace's `default` AgentQuota |
 | `ManagedAgent.status.harness` / `.environment` / `.endpoints` | `status.harness` populated by the agent controller; `.environment` / `.endpoints` never populated |
@@ -136,7 +147,7 @@ additive.
 | `AgentSession.spec.execution.mode` / `.streamProtocol` | inert (PR2): presence of `execution` opts into event-mode, but mode (sync/asynchronous) and streamProtocol do not change behavior. The other sub-fields are honored: autoStart=false publishes Paused (session.paused) until first task activity; interruptible=false fails interrupt tasks terminally ("session is not interruptible"); resumable=false holds Paused until task activity in all configurations (explicit-resume wake disabled; pause or spec-change clears pre-pause activity) — wake-on-task still resumes |
 | `AgentSession.spec.retention` | `eventRetentionSeconds` enforced: per-pass `DeleteOlderThan` sweep on event-mode sessions (cadence clamp(retention/4, 10s, 5min), terminal short-circuits included; failure logs + 30s retry, never demotes the phase, status pointers never rewritten); legacy sessions never swept; `artifactRetentionSeconds` reserved (independent window, no artifact enumeration) |
 | `AgentSession.spec.callback` | implemented with limits: terminal-only POST (Cancelled/Completed/Expired; Failed is recoverable, excluded), events filter, bearer secretRef, 30s retry while CallbackFailed=True — at-least-once, receivers dedupe by sessionId+eventType (§3) |
-| `AgentSession.status.lastCheckpointID` | set by the session controller on Paused/terminal transitions (lifecycle checkpoint, deterministic `ckpt_<UID>_<phase>`, latest-wins); harness conversation-state checkpoints remain PR2 |
+| `AgentSession.status.lastCheckpointID` | set by the session controller on Paused/terminal transitions (lifecycle checkpoint, deterministic `ckpt_<UID>_<phase>`, latest-wins); the harness shares the slot with conversation checkpoints (`harness_<UID>_<turn>`), recovery reads only `harness_` IDs |
 | `AgentSession` phase `Pausing` | counted by quota aggregation but the state machine pauses directly (no intermediate publish) |
 | `AgentTask.spec.priority` | recorded, not used for ordering (Phase 5) |
 | `AgentTask.spec.execution.interrupt` | implemented with limits: appends `session.interrupted` + sets desiredState=Paused; there is no harness mid-run cancellation to perform (Phase 3); interrupting a Paused session is a no-op success; legacy sessions are refused; `execution.interruptible=false` sessions fail the interrupt task terminally |
@@ -249,8 +260,9 @@ Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
   is deterministic (`ckpt_<UID>_<phase>`) so a re-attempt is an idempotent
   latest-wins upsert; State carries `{phase, lastEventId, sessionName}` and
   Sequence the current `eventSequence`. A failed write is best-effort (30s
-  requeue) and never demotes the phase. Harness conversation-state checkpoints
-  (`checkpointEveryTurns`) arrive with PR2.
+  requeue) and never demotes the phase. The harness writes conversation-state
+  checkpoints (`checkpointEveryTurns`, `harness_<UID>_<turn>`) into the same
+  latest-wins slot; recovery reads only `harness_` IDs (§11).
 - **A lost best-effort activity touch delays wake-on-task**: wake-on-task
   compares lastActiveTime against the pause boundary (lastPauseTime), so
   pre-pause activity never wakes a held non-resumable session and post-pause

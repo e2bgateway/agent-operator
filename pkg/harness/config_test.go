@@ -96,6 +96,23 @@ func TestLoadConfigErrors(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestLoadConfigCheckpointRecovery(t *testing.T) {
+	cfg, err := LoadConfig(writeConfig(t, `model: m
+harness:
+  checkpointEveryTurns: 3
+  recovery:
+    enabled: false
+    maxAttempts: 7
+    backoff: linear
+`))
+	require.NoError(t, err)
+	require.Equal(t, int32(3), cfg.Harness.CheckpointEveryTurns)
+	require.NotNil(t, cfg.Harness.Recovery.Enabled)
+	require.False(t, *cfg.Harness.Recovery.Enabled)
+	require.Equal(t, int32(7), cfg.Harness.Recovery.MaxAttempts)
+	require.Equal(t, "linear", cfg.Harness.Recovery.Backoff)
+}
+
 func TestNewAdapter(t *testing.T) {
 	cfg := Config{Model: ModelConfig{Name: "m", Endpoint: "http://e", APIKey: "k"}}
 	a := cfg.NewAdapter()

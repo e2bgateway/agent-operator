@@ -153,6 +153,31 @@ func TestBuildConfigPolicyCaps(t *testing.T) {
 	}
 }
 
+func TestBuildConfigRendersCheckpointRecovery(t *testing.T) {
+	a := testAgent()
+	every := int32(2)
+	enabled := true
+	attempts := int32(7)
+	a.Spec.Harness.Context = &agentv1alpha1.HarnessContext{CheckpointEveryTurns: &every}
+	a.Spec.Harness.Recovery = &agentv1alpha1.HarnessRecovery{Enabled: &enabled, MaxAttempts: &attempts, Backoff: "linear"}
+	cfg, err := BuildConfig(a, nil, RenderOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, int32(2), cfg.Harness.CheckpointEveryTurns)
+	require.NotNil(t, cfg.Harness.Recovery.Enabled)
+	assert.True(t, *cfg.Harness.Recovery.Enabled)
+	assert.Equal(t, int32(7), cfg.Harness.Recovery.MaxAttempts)
+	assert.Equal(t, "linear", cfg.Harness.Recovery.Backoff)
+}
+
+func TestBuildConfigRecoveryUnset(t *testing.T) {
+	cfg, err := BuildConfig(testAgent(), nil, RenderOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, int32(0), cfg.Harness.CheckpointEveryTurns)
+	assert.Nil(t, cfg.Harness.Recovery.Enabled)
+	assert.Equal(t, int32(0), cfg.Harness.Recovery.MaxAttempts)
+	assert.Empty(t, cfg.Harness.Recovery.Backoff)
+}
+
 func TestBuildPodShape(t *testing.T) {
 	a := testAgent()
 	s := testSession()

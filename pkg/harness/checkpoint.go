@@ -1,0 +1,179 @@
+// Copyright e2bgateway
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package harness
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
+	"github.com/e2bgateway/agent-operator/pkg/events"
+	"github.com/e2bgateway/agent-operator/pkg/modeladapter"
+)
+
+// defaultRecoveryAttempts matches HarnessSpec.Recovery.MaxAttempts' default.
+const defaultRecoveryAttempts = 5
+
+// harnessCheckpointPrefix distinguishes conversation checkpoints from the
+// session controller's lifecycle anchors (ckpt_<UID>_<phase>) in the shared
+// latest-wins slot; recovery reads only harness_ prefixed IDs.
+const harnessCheckpointPrefix = "harness_"
+
+// conversationState is the serialized checkpoint payload: the conversation
+// prefix, the turn count and the event sequence it covers.
+type conversationState struct {
+	Messages []modeladapter.Message `json:"messages"`
+	Turns    int32                  `json:"turns"`
+	Sequence int64                  `json:"sequence"`
+}
+
+func harnessCheckpointID(uid string, turn int32) string {
+	return fmt.Sprintf("%s%s_%d", harnessCheckpointPrefix, uid, turn)
+}
+
+// saveCheckpoint snapshots the full conversation (latest-wins
+// harness_<UID>_<turn>) and emits harness.checkpointed (internal).
+func (l *Loop) saveCheckpoint(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState) error {
+	msgs, seq, err := l.replaySeq(ctx, streamKey, st)
+	if err != nil {
+		return err
+	}
+	state, err := json.Marshal(conversationState{Messages: msgs, Turns: st.turns, Sequence: seq})
+	if err != nil {
+		return fmt.Errorf("marshal checkpoint state: %w", err)
+	}
+	uid := string(sess.UID)
+	cpID := harnessCheckpointID(uid, st.turns)
+	if err := l.Store.CreateCheckpoint(ctx, streamKey, events.Checkpoint{
+		CheckpointID: cpID, Sequence: seq, State: state,
+	}); err != nil {
+		return fmt.Errorf("create checkpoint: %w", err)
+	}
+	return l.appendWithRetry(ctx, sess, streamKey, fmt.Sprintf("harness-checkpointed:%s:%d", uid, st.turns), events.Event{
+		Type:       events.TypeHarnessCheckpointed,
+		Producer:   producer,
+		Visibility: events.VisibilityInternal,
+		Payload:    l.payload(map[string]string{"checkpointId": cpID, "turn": strconv.Itoa(int(st.turns))}),
+	})
+}
+
+// recover restores conversation state from the latest harness_ checkpoint,
+// emitting harness.recovered; a missing/non-harness checkpoint starts fresh.
+// Exhausted attempts append session.failed and return a terminal error.
+func (l *Loop) recover(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState) error {
+	cp, err := l.Store.GetCheckpoint(ctx, streamKey)
+	if err != nil {
+		return fmt.Errorf("get checkpoint: %w", err)
+	}
+	if cp == nil || !strings.HasPrefix(cp.CheckpointID, harnessCheckpointPrefix) {
+		return nil
+	}
+	var cs conversationState
+	if err := json.Unmarshal(cp.State, &cs); err != nil {
+		return fmt.Errorf("decode checkpoint state: %w", err)
+	}
+	attempts, err := l.recoveryAttempts(ctx, streamKey)
+	if err != nil {
+		return err
+	}
+	if attempts >= l.Cfg.Harness.Recovery.maxAttempts() {
+		l.appendFailed(ctx, sess, streamKey, attempts)
+		return fmt.Errorf("recovery attempts exhausted (%d/%d)", attempts, l.Cfg.Harness.Recovery.maxAttempts())
+	}
+	// Backoff between recovery attempts (Pod restarts add Kubernetes-level
+	// CrashLoopBackOff on top); a cancelled ctx aborts the recovery.
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(l.recoveryDelay(attempts)):
+	}
+	st.conv = cs.Messages
+	st.convBase = cp.Sequence
+	st.turns = cs.Turns
+	st.lastSeq = max(st.lastSeq, cp.Sequence)
+	uid := string(sess.UID)
+	return l.appendWithRetry(ctx, sess, streamKey, fmt.Sprintf("harness-recovered:%s:%d", uid, attempts+1), events.Event{
+		Type:       events.TypeHarnessRecovered,
+		Producer:   producer,
+		Visibility: events.VisibilityInternal,
+		Payload: l.payload(map[string]string{
+			"checkpointId": cp.CheckpointID,
+			"turn":         strconv.Itoa(int(cs.Turns)),
+			"sequence":     strconv.FormatInt(cp.Sequence, 10),
+		}),
+	})
+}
+
+// recoveryDelay scales the retry base delay by prior attempts: linear
+// multiplies, exponential (default) doubles; both cap at maxRetryDelay.
+func (l *Loop) recoveryDelay(attempts int32) time.Duration {
+	d := l.retryDelay()
+	if l.Cfg.Harness.Recovery.Backoff == "linear" {
+		return min(d*time.Duration(int64(attempts)+1), maxRetryDelay)
+	}
+	for i := int32(0); i < attempts && d < maxRetryDelay; i++ {
+		d *= 2
+	}
+	return min(d, maxRetryDelay)
+}
+
+// appendFailed surfaces exhausted recovery as session.failed (user
+// visibility, deduped per session); best-effort — the exit code is the
+// authoritative failure signal.
+func (l *Loop) appendFailed(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, attempts int32) {
+	uid := string(sess.UID)
+	if err := l.appendWithRetry(ctx, sess, streamKey, "harness-failed:"+uid, events.Event{
+		Type:       events.TypeSessionFailed,
+		Producer:   producer,
+		Visibility: events.VisibilityUser,
+		Payload: l.payload(map[string]string{
+			"reason": fmt.Sprintf("recovery attempts exhausted (%d/%d)", attempts, l.Cfg.Harness.Recovery.maxAttempts()),
+		}),
+	}); err != nil {
+		log.FromContext(ctx).Error(err, "session.failed append on exhaustion failed", "session", l.SessionName)
+	}
+}
+
+// recoveryAttempts counts prior harness.recovered events (one per restart
+// recovery), the cross-restart attempt counter bounding maxAttempts.
+func (l *Loop) recoveryAttempts(ctx context.Context, streamKey string) (int32, error) {
+	var n int32
+	after := int64(0)
+	for {
+		evs, err := l.Store.Read(ctx, streamKey, after, replayPageSize)
+		if err != nil {
+			return 0, fmt.Errorf("read recovery attempts: %w", err)
+		}
+		if len(evs) == 0 {
+			break
+		}
+		for _, ev := range evs {
+			after = ev.Sequence
+			if ev.Type == events.TypeHarnessRecovered && ev.Producer == producer {
+				n++
+			}
+		}
+		if len(evs) < replayPageSize {
+			break
+		}
+	}
+	return n, nil
+}

@@ -88,6 +88,16 @@ func BuildConfig(a *agentv1alpha1.ManagedAgent, tools []*agentv1alpha1.AgentTool
 		if h.MaxDurationSeconds != nil {
 			cfg.Harness.MaxDurationSeconds = *h.MaxDurationSeconds
 		}
+		if c := h.Context; c != nil && c.CheckpointEveryTurns != nil {
+			cfg.Harness.CheckpointEveryTurns = *c.CheckpointEveryTurns
+		}
+		if r := h.Recovery; r != nil {
+			cfg.Harness.Recovery.Enabled = r.Enabled
+			if r.MaxAttempts != nil {
+				cfg.Harness.Recovery.MaxAttempts = *r.MaxAttempts
+			}
+			cfg.Harness.Recovery.Backoff = r.Backoff
+		}
 	}
 	// Policy caps maxTurns at min(spec, policy); an unset spec limit (0 =
 	// unlimited) takes the policy value. maxToolCalls is recorded only.

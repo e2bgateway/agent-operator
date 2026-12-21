@@ -1100,7 +1100,10 @@ latest-wins with the controller's lifecycle anchors, so `CheckpointReady` /
 `lastCheckpointID` describe the controller's last write, not exclusive
 ownership.
 Failure is best-effort and never demotes the phase; Events==nil/legacy skips
-it. Harness conversation-state checkpoints (`checkpointEveryTurns`) remain PR2.
+it. The harness also writes conversation-state checkpoints (`harness_<UID>_<turn>`,
+`checkpointEveryTurns`) into the same latest-wins slot; harness recovery reads
+only `harness_` IDs, so a lifecycle anchor written afterwards supersedes the
+harness checkpoint and recovery falls back to a fresh start (§11).
 
 Retention (`sweepRetention` in `session_lifecycle.go`): with
 `spec.retention.eventRetentionSeconds` set, every event-mode pass — including
@@ -1168,8 +1171,9 @@ is the test gateway).
   runtime config shape (systemPrompt, tools with name/endpoint/inputSchema)
   plus `model` (name/endpoint/provider/parameters — a bare model name string
   is also accepted) and `harness.maxTurns`/`maxDurationSeconds` (0 =
-  unlimited). `AGENT_MODEL_ENDPOINT`/`NAME`/`API_KEY` override the file;
-  the API key is env-only.
+  unlimited), `harness.checkpointEveryTurns` and `harness.recovery`
+  (enabled/maxAttempts/backoff). `AGENT_MODEL_ENDPOINT`/`NAME`/`API_KEY`
+  override the file; the API key is env-only.
 - **Startup**: resolve the session (wait for `status.sessionID`), append
   `harness.started` once (internal, key `harness-started:<UID>`), then catch
   up the stream from sequence 0 — `status.eventSequence` may already point
@@ -1184,9 +1188,29 @@ is the test gateway).
   turn's reply. The turn counter is seeded from existing harness idempotency
   keys, so new turns never collide with pre-restart keys. A `tool.call.result`
   marks its message answered even if the turn crashed before the final model
-  call (checkpoint-driven recovery is a follow-up). Replay keeps correlated
-  replies attached to their triggering message even when a newer user
-  message arrived mid-turn.
+  call. Replay keeps correlated replies attached to their triggering message
+  even when a newer user message arrived mid-turn.
+- **Checkpoints + recovery** (`checkpoint.go`): every
+  `harness.checkpointEveryTurns` model turns the loop snapshots the full
+  conversation (`[]modeladapter.Message` + turn count + covered sequence) via
+  `CreateCheckpoint` under `harness_<UID>_<turn>` and emits
+  `harness.checkpointed` (internal, key `harness-checkpointed:<UID>:<turn>`).
+  On startup with `harness.recovery.enabled` (default true) it reads the
+  latest checkpoint: a `harness_` ID restores the conversation prefix, turn
+  counter and stream cursor (Subscribe resumes from `checkpoint.sequence`),
+  emits `harness.recovered` (internal, key `harness-recovered:<UID>:<attempt>`)
+  and replays only events after the checkpoint — so retention-deleted history
+  survives. The checkpoint slot is shared latest-wins with the session
+  controller's lifecycle anchors (`ckpt_<UID>_<phase>`): recovery reads only
+  `harness_` IDs, so an anchor written after a harness checkpoint supersedes
+  it and recovery falls back to a fresh start. Recovery attempts are counted
+  from prior `harness.recovered` events; before each restore the loop sleeps a
+  `backoff`-scaled delay (exponential doubling or linear, base 250ms, capped
+  5s). At `maxAttempts` (default 5) it appends `session.failed` (user
+  visibility, key `harness-failed:<UID>`, best-effort) and returns a terminal
+  error, exiting non-zero with desiredState unchanged. The Pod's restartPolicy
+  OnFailure supplies the restart + Kubernetes CrashLoopBackOff on top; the
+  operator surfaces the failure (session-Failed promotion / e2e leg, task 13).
 - **Turns**: each `user.message` replays the conversation (user/assistant
   messages, all visibilities; `{"message":...}` or `{"prompt":...}` payloads;
   consecutive identical user messages collapse) and calls the model. Each
@@ -1245,8 +1269,9 @@ ServiceAccount/Role/RoleBinding `<session>-harness` (agentsessions
 get/list/watch/update/patch + status get/update/patch — the Loop uses
 Update, not patch-only) and ConfigMap `<session>-harness-config` (the
 harness Config rendered from the agent: systemPrompt, model
-name/endpoint/provider/parameters, tools, harness limits; the API key is
-env-only via `AGENT_MODEL_API_KEY` from `model.apiKeySecretRef`). All
+name/endpoint/provider/parameters, tools, harness limits,
+`context.checkpointEveryTurns` and `recovery` enabled/maxAttempts/backoff; the
+API key is env-only via `AGENT_MODEL_API_KEY` from `model.apiKeySecretRef`). All
 children carry a session controller ownerRef (cascade GC). Image:
 `spec.harness.image` or the operator `--harness-image` default (helm
 `harness.image`). The agent controller populates `status.harness`
@@ -1269,8 +1294,9 @@ Harness-only agents (no `spec.image`) are admitted since Phase 3: CEL
 requires non-empty image or harness, and the agent controller skips the
 runtime StatefulSet/Services/PVC — ConfigMap + revisions still render and
 the Ready phase gates on HarnessReady. Removing `spec.image` from an
-image+harness agent deletes the orphaned runtime children (§4 step 5). Conversation-state checkpoints
-(`checkpointEveryTurns`), streaming, context compaction and recovery
+image+harness agent deletes the orphaned runtime children (§4 step 5).
+Conversation-state checkpoints (`checkpointEveryTurns`) and restart-from-
+checkpoint recovery are implemented (above); streaming and context compaction
 remain unimplemented.
 
 ## 12. Compatibility guarantees

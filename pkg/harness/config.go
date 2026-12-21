@@ -70,6 +70,27 @@ type Limits struct {
 	// maxToolCalls is rendered from policy.harness; the loop does not
 	// enforce it yet (harness-side enforcement is a later task).
 	MaxToolCalls int32 `json:"maxToolCalls,omitempty"`
+	// CheckpointEveryTurns snapshots conversation state every N model turns
+	// (0 disables); Recovery bounds restart-from-checkpoint behavior.
+	CheckpointEveryTurns int32          `json:"checkpointEveryTurns,omitempty"`
+	Recovery             RecoveryConfig `json:"recovery,omitempty"`
+}
+
+// RecoveryConfig gates restart-from-checkpoint recovery. A nil Enabled means
+// enabled (the HarnessSpec.Recovery default); MaxAttempts 0 takes the default.
+type RecoveryConfig struct {
+	Enabled     *bool  `json:"enabled,omitempty"`
+	MaxAttempts int32  `json:"maxAttempts,omitempty"`
+	Backoff     string `json:"backoff,omitempty"`
+}
+
+func (r RecoveryConfig) enabled() bool { return r.Enabled == nil || *r.Enabled }
+
+func (r RecoveryConfig) maxAttempts() int32 {
+	if r.MaxAttempts > 0 {
+		return r.MaxAttempts
+	}
+	return defaultRecoveryAttempts
 }
 
 // Config is the harness runtime config file (AGENT_CONFIG_PATH): the agent
