@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"path"
 	"strings"
@@ -62,9 +63,13 @@ type payloadRef struct {
 // stored-ref comparison, so a retention-freed ID can never slip an oversized
 // payload inline. Legacy flat-file migration is owned here: an orphan flat
 // file is removed only when no live row/checkpoint owns it, and Put never
-// removes parent files. GetCheckpoint returns the stored form as-is.
-// DeleteOlderThan removes offloaded objects with their deleted events; the
-// remaining methods delegate unchanged.
+// removes parent files. Read/Get/GetCheckpoint/Subscribe resolve genuine
+// offload stubs server-side (best-effort: a dangling ref returns the raw
+// stub with a warning), so remote consumers need no ObjectStore access;
+// inline payloads pass through unchanged. DeleteOlderThan removes offloaded
+// objects with their deleted events; retention collection, orphan cleanup
+// and the checkpoint ownership veto keep reading raw stubs from the inner
+// store.
 type LimitingStore struct {
 	inner           EventStore
 	objects         ObjectStore
@@ -171,8 +176,9 @@ func (s *LimitingStore) DeleteOlderThan(ctx context.Context, sessionID string, c
 	cutoff = cutoff.Truncate(time.Microsecond)
 	var refs []string
 	after := int64(0)
-	keyPrefix := url.PathEscape(sessionID) + "/"
 	for {
+		// Raw inner reads: retention must see the stored stubs, not the
+		// resolved payloads the wrapper's Read returns.
 		page, err := s.inner.Read(ctx, sessionID, after, maxReadLimit)
 		if err != nil {
 			return 0, fmt.Errorf("read events for retention in session %q: %w", sessionID, err)
@@ -187,22 +193,7 @@ func (s *LimitingStore) DeleteOlderThan(ctx context.Context, sessionID string, c
 			if ev.EventID == "chk" {
 				continue
 			}
-			var ref payloadRef
-			if err := json.Unmarshal(ev.Payload, &ref); err != nil {
-				continue
-			}
-			// Legacy flat keys are exact-match only: new generations never
-			// write flat keys, so flat cleanup cannot delete a reused ID's
-			// current (nonce-keyed) payload.
-			if ref.Ref == keyPrefix+url.PathEscape(ev.EventID) {
-				refs = append(refs, ref.Ref)
-				continue
-			}
-			// New keys are sibling files: the ref falls under the event's own
-			// escaped prefix plus the "%2f" separator AND ends in the 16-hex nonce.
-			prefix := keyPrefix + url.PathEscape(ev.EventID) + "%2f"
-			nonce := strings.TrimPrefix(ref.Ref, prefix)
-			if _, err := hex.DecodeString(nonce); err == nil && len(nonce) == 16 && strings.HasPrefix(ref.Ref, prefix) {
+			if ref, ok := eventOffloadRef(sessionID, ev.EventID, ev.Payload); ok {
 				refs = append(refs, ref.Ref)
 			}
 		}
@@ -220,14 +211,31 @@ func (s *LimitingStore) DeleteOlderThan(ctx context.Context, sessionID string, c
 	return deleted, nil
 }
 
-// Read implements EventStore.
+// Read implements EventStore. Genuine offload stubs are resolved server-side
+// per event; inline payloads and lookalikes pass through unchanged.
 func (s *LimitingStore) Read(ctx context.Context, sessionID string, afterSequence int64, limit int) ([]Event, error) {
-	return s.inner.Read(ctx, sessionID, afterSequence, limit)
+	page, err := s.inner.Read(ctx, sessionID, afterSequence, limit)
+	if err != nil {
+		return nil, err
+	}
+	for i := range page {
+		if ref, ok := eventOffloadRef(sessionID, page[i].EventID, page[i].Payload); ok {
+			page[i].Payload = s.resolveRef(ctx, sessionID, ref, page[i].Payload)
+		}
+	}
+	return page, nil
 }
 
-// Get implements EventStore.
+// Get implements EventStore. An offloaded payload is resolved server-side.
 func (s *LimitingStore) Get(ctx context.Context, sessionID, eventID string) (Event, error) {
-	return s.inner.Get(ctx, sessionID, eventID)
+	ev, err := s.inner.Get(ctx, sessionID, eventID)
+	if err != nil {
+		return Event{}, err
+	}
+	if ref, ok := eventOffloadRef(sessionID, eventID, ev.Payload); ok {
+		ev.Payload = s.resolveRef(ctx, sessionID, ref, ev.Payload)
+	}
+	return ev, nil
 }
 
 // CreateCheckpoint implements EventStore. State goes through the same
@@ -310,16 +318,101 @@ func (s *LimitingStore) CreateCheckpoint(ctx context.Context, sessionID string, 
 	return s.inner.CreateCheckpoint(ctx, sessionID, checkpoint)
 }
 
-// GetCheckpoint implements EventStore. The stored form is returned as-is: an
-// offloaded State stays the {"$ref","size"} stub; callers dereference it via
-// the ObjectStore.
+// GetCheckpoint implements EventStore. An offloaded State is resolved
+// server-side so remote consumers (HTTPStore/SDK) receive the full state
+// without ObjectStore access; a dangling ref falls back to the raw stub.
 func (s *LimitingStore) GetCheckpoint(ctx context.Context, sessionID string) (*Checkpoint, error) {
-	return s.inner.GetCheckpoint(ctx, sessionID)
+	cp, err := s.inner.GetCheckpoint(ctx, sessionID)
+	if err != nil || cp == nil {
+		return cp, err
+	}
+	if ref, ok := s.checkpointOffloadRef(sessionID, cp.CheckpointID, cp.State); ok {
+		cp.State = s.resolveRef(ctx, sessionID, ref, cp.State)
+	}
+	return cp, nil
 }
 
-// Subscribe implements EventStore.
+// Subscribe implements EventStore. Offloaded payloads are resolved per event
+// before delivery; the channel keeps the inner semantics (buffered 64,
+// skip-on-full, close on ctx.Done).
 func (s *LimitingStore) Subscribe(ctx context.Context, sessionID string, afterSequence int64) (<-chan Event, error) {
-	return s.inner.Subscribe(ctx, sessionID, afterSequence)
+	src, err := s.inner.Subscribe(ctx, sessionID, afterSequence)
+	if err != nil {
+		return nil, err
+	}
+	out := make(chan Event, subscriberBuffer)
+	go func() {
+		defer close(out)
+		for ev := range src {
+			if ref, ok := eventOffloadRef(sessionID, ev.EventID, ev.Payload); ok {
+				ev.Payload = s.resolveRef(ctx, sessionID, ref, ev.Payload)
+			}
+			// Non-blocking send: a full buffer skips this delivery
+			// (contract semantics); consumers backfill via Read.
+			select {
+			case out <- ev:
+			default:
+			}
+		}
+	}()
+	return out, nil
+}
+
+// eventOffloadRef reports whether payload is the offload stub of event
+// (sessionID, eventID): the exact legacy flat key or a sibling nonce key.
+// Shared by retention collection and read-side resolution.
+func eventOffloadRef(sessionID, eventID string, payload []byte) (payloadRef, bool) {
+	var ref payloadRef
+	if err := json.Unmarshal(payload, &ref); err != nil {
+		return payloadRef{}, false
+	}
+	keyPrefix := url.PathEscape(sessionID) + "/"
+	// Legacy flat keys are exact-match only: new generations never write flat
+	// keys, so a flat ref can never be a reused ID's current nonce payload.
+	if ref.Ref == keyPrefix+url.PathEscape(eventID) {
+		return ref, true
+	}
+	// New keys are sibling files: the ref falls under the event's own escaped
+	// prefix plus the "%2f" separator AND ends in the 16-hex nonce.
+	prefix := keyPrefix + url.PathEscape(eventID) + "%2f"
+	nonce := strings.TrimPrefix(ref.Ref, prefix)
+	if strings.HasPrefix(ref.Ref, prefix) && len(nonce) == 16 {
+		if _, err := hex.DecodeString(nonce); err == nil {
+			return ref, true
+		}
+	}
+	return payloadRef{}, false
+}
+
+// checkpointOffloadRef reports whether state is the session checkpoint's
+// offload stub: the exact chk-namespace key, or a genuine legacy flat stub
+// (flat-key ref + size over the inline limit, as in the ownership veto).
+func (s *LimitingStore) checkpointOffloadRef(sessionID, checkpointID string, state []byte) (payloadRef, bool) {
+	var ref payloadRef
+	if err := json.Unmarshal(state, &ref); err != nil {
+		return payloadRef{}, false
+	}
+	if ref.Ref == url.PathEscape(sessionID)+"/chk/"+url.PathEscape(checkpointID) {
+		return ref, true
+	}
+	flatKey := url.PathEscape(sessionID) + "/chk"
+	if path.Clean(ref.Ref) == path.Clean(flatKey) && ref.Size > s.maxPayloadBytes {
+		return ref, true
+	}
+	return payloadRef{}, false
+}
+
+// resolveRef fetches the stub's backing object. Best-effort (orphan-cleanup
+// stance): a dangling ref (retention race) or any fetch failure returns the
+// raw stub with a warning, never a failed read; harness recovery treats an
+// unparseable stub as corrupt and starts fresh, so the fallback is safe.
+func (s *LimitingStore) resolveRef(ctx context.Context, sessionID string, ref payloadRef, raw json.RawMessage) json.RawMessage {
+	data, err := s.objects.Get(ctx, ref.Ref)
+	if err != nil {
+		log.Printf("events: resolve offloaded payload %q in session %q failed (returning raw stub): %v", ref.Ref, sessionID, err)
+		return raw
+	}
+	return data
 }
 
 // process redacts the payload and offloads it when oversized. It returns the

@@ -48,10 +48,11 @@ func assertOffloadRef(t *testing.T, ref testPayloadRef, session, id string) {
 	assert.Len(t, strings.TrimPrefix(ref.Ref, prefix), 16, "nonce must be hex(8 bytes)")
 }
 
-// storedOffloadRef fetches an event's stored stub and decodes its ref.
+// storedOffloadRef fetches an event's stored stub from the INNER store
+// (wrapper reads resolve offloaded payloads) and decodes its ref.
 func storedOffloadRef(t *testing.T, s *LimitingStore, session, id string) testPayloadRef {
 	t.Helper()
-	ev, err := s.Get(context.Background(), session, id)
+	ev, err := s.inner.Get(context.Background(), session, id)
 	require.NoError(t, err)
 	var ref testPayloadRef
 	require.NoError(t, json.Unmarshal(ev.Payload, &ref))
@@ -139,7 +140,8 @@ func TestLimitingStoreOffload(t *testing.T) {
 			id, err := s.Append(ctx, "s1", Event{Type: tc.Type, Payload: tc.Payload})
 			require.NoError(t, err)
 
-			got, err := s.Read(ctx, "s1", 0, 0)
+			// Stored-form assertions read the inner store: wrapper reads resolve.
+			got, err := s.inner.Read(ctx, "s1", 0, 0)
 			require.NoError(t, err)
 			require.Len(t, got, 1)
 			assert.Equal(t, id, got[0].EventID)
@@ -355,7 +357,7 @@ func TestLimitingStoreIdempotency(t *testing.T) {
 				require.ErrorIs(t, err, os.ErrNotExist)
 			}
 
-			got, err := s.Read(ctx, tc.Session, 0, 0)
+			got, err := s.inner.Read(ctx, tc.Session, 0, 0)
 			require.NoError(t, err)
 			require.Len(t, got, 1)
 
@@ -569,7 +571,7 @@ func TestLimitingStoreErrorPropagation(t *testing.T) {
 
 // TestLimitingStoreCheckpointOffload: checkpoint State goes through the same
 // redact-then-offload path as event payloads, under the distinct "/chk/" key
-// namespace; GetCheckpoint returns the stored form as-is.
+// namespace; the inner store keeps the stub (GetCheckpoint resolves it).
 func TestLimitingStoreCheckpointOffload(t *testing.T) {
 	bigState := json.RawMessage(`{"token":"supersecretvalue","data":"` + strings.Repeat("x", 100) + `"}`)
 
@@ -657,7 +659,8 @@ func TestLimitingStoreCheckpointOffload(t *testing.T) {
 			}
 			require.NoError(t, s.CreateCheckpoint(ctx, tc.Session, Checkpoint{CheckpointID: tc.CheckpointID, Sequence: tc.Sequence, State: tc.State}))
 
-			cp, err := s.GetCheckpoint(ctx, tc.Session)
+			// Stored-form assertions read the inner store: GetCheckpoint resolves.
+			cp, err := s.inner.GetCheckpoint(ctx, tc.Session)
 			require.NoError(t, err)
 			require.NotNil(t, cp)
 			if tc.WantCheckpointID != "" {
@@ -721,9 +724,9 @@ func TestLimitingStoreOffloadKeyEscapesSegments(t *testing.T) {
 	require.Equal(t, "b", id1)
 	require.Equal(t, "a/b", id2)
 
-	ev1, err := s.Get(ctx, "ns/a", "b")
+	ev1, err := s.inner.Get(ctx, "ns/a", "b")
 	require.NoError(t, err)
-	ev2, err := s.Get(ctx, "ns", "a/b")
+	ev2, err := s.inner.Get(ctx, "ns", "a/b")
 	require.NoError(t, err)
 	var ref1, ref2 testPayloadRef
 	require.NoError(t, json.Unmarshal(ev1.Payload, &ref1))
@@ -745,7 +748,7 @@ func TestLimitingStoreOffloadKeyEscapesSegments(t *testing.T) {
 	// Composed namespace/sessionID keys escape the "/" too.
 	id3, err := s.Append(ctx, "default/sess-1", Event{Type: TypeToolCallResult, Payload: p1})
 	require.NoError(t, err)
-	ev3, err := s.Get(ctx, "default/sess-1", id3)
+	ev3, err := s.inner.Get(ctx, "default/sess-1", id3)
 	require.NoError(t, err)
 	var ref3 testPayloadRef
 	require.NoError(t, json.Unmarshal(ev3.Payload, &ref3))
@@ -771,7 +774,7 @@ func TestLimitingStoreOffloadKeyValidationCompatible(t *testing.T) {
 
 	id, err := s.Append(ctx, "a/../b", Event{Type: TypeToolCallResult, Payload: largePayload()})
 	require.NoError(t, err)
-	ev, err := s.Get(ctx, "a/../b", id)
+	ev, err := s.inner.Get(ctx, "a/../b", id)
 	require.NoError(t, err)
 	var ref testPayloadRef
 	require.NoError(t, json.Unmarshal(ev.Payload, &ref))
@@ -809,13 +812,13 @@ func TestLimitingStoreCheckpointKeyDoesNotAliasEventID(t *testing.T) {
 	// Oversized checkpoint whose ID would have collided under "chk_"+id.
 	require.NoError(t, s.CreateCheckpoint(ctx, "ns1/s1", Checkpoint{CheckpointID: "X", Sequence: 1, State: big("checkpoint")}))
 
-	ev, err := s.Get(ctx, "ns1/s1", "chk_X")
+	ev, err := s.inner.Get(ctx, "ns1/s1", "chk_X")
 	require.NoError(t, err)
 	var evRef testPayloadRef
 	require.NoError(t, json.Unmarshal(ev.Payload, &evRef))
 	assertOffloadRef(t, evRef, "ns1/s1", "chk_X")
 
-	cp, err := s.GetCheckpoint(ctx, "ns1/s1")
+	cp, err := s.inner.GetCheckpoint(ctx, "ns1/s1")
 	require.NoError(t, err)
 	require.NotNil(t, cp)
 	var cpRef testPayloadRef
@@ -836,7 +839,7 @@ func TestLimitingStoreCheckpointKeyDoesNotAliasEventID(t *testing.T) {
 	require.NoError(t, s.CreateCheckpoint(ctx, "ns1/s2", Checkpoint{CheckpointID: "Y", Sequence: 1, State: big("checkpoint")}))
 	_, err = s.Append(ctx, "ns1/s2", Event{EventID: "chk_Y", Type: TypeToolCallResult, Payload: big("event")})
 	require.NoError(t, err)
-	cp2, err := s.GetCheckpoint(ctx, "ns1/s2")
+	cp2, err := s.inner.GetCheckpoint(ctx, "ns1/s2")
 	require.NoError(t, err)
 	require.NotNil(t, cp2)
 	var cp2Ref testPayloadRef
@@ -846,32 +849,176 @@ func TestLimitingStoreCheckpointKeyDoesNotAliasEventID(t *testing.T) {
 	assert.Contains(t, string(cp2Raw), `"marker":"checkpoint"`, "later event append must not overwrite the checkpoint object")
 }
 
-// Kept scenario test (subscription lifecycle): Subscribe/Get/checkpoint
-// methods delegate unchanged and the subscription closes on cancellation.
-func TestLimitingStoreDelegatesOtherMethods(t *testing.T) {
+// Kept scenario test (subscription lifecycle, repurposed from the old
+// as-is delegation contract): read methods resolve offloaded payloads
+// server-side and the subscription closes on cancellation.
+func TestLimitingStoreResolvedReadsAndSubscribeClose(t *testing.T) {
 	objects := NewFilesystemObjectStore(t.TempDir())
-	s := NewLimitingStore(NewMemoryStore(), objects, DefaultMaxPayloadBytes)
+	s := NewLimitingStore(NewMemoryStore(), objects, 64)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
 	ch, err := s.Subscribe(ctx, "s1", 0)
 	require.NoError(t, err)
 
-	id, err := s.Append(ctx, "s1", Event{Type: TypeUserMessage, Payload: json.RawMessage(`{"text":"hi"}`)})
+	id, err := s.Append(ctx, "s1", Event{Type: TypeToolCallResult, Payload: largePayload()})
 	require.NoError(t, err)
 	ev := recvEvent(t, ch)
 	assert.Equal(t, id, ev.EventID)
+	assert.Contains(t, string(ev.Payload), strings.Repeat("x", 100), "Subscribe must deliver the resolved payload")
+	assert.NotContains(t, string(ev.Payload), "$ref")
 
 	got, err := s.Get(ctx, "s1", id)
 	require.NoError(t, err)
 	assert.Equal(t, id, got.EventID)
+	assert.Contains(t, string(got.Payload), strings.Repeat("x", 100), "Get must resolve the offloaded payload")
 
-	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{Sequence: 1, State: json.RawMessage(`{"cursor":1}`)}))
+	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{Sequence: 1, State: largePayload()}))
 	cp, err := s.GetCheckpoint(ctx, "s1")
 	require.NoError(t, err)
 	require.NotNil(t, cp)
 	assert.Equal(t, int64(1), cp.Sequence)
+	assert.Contains(t, string(cp.State), strings.Repeat("x", 100), "GetCheckpoint must resolve the offloaded state")
 
+	cancel()
+	requireClosed(t, ch)
+}
+
+// TestLimitingStoreReadResolvesMixedPage: Read/Get resolve genuine offload
+// stubs (nonce sibling keys and legacy flat keys) per event while inline
+// payloads and cross-event inline $ref lookalikes pass through byte-identical;
+// the stored form stays the stub.
+func TestLimitingStoreReadResolvesMixedPage(t *testing.T) {
+	objects := NewFilesystemObjectStore(t.TempDir())
+	s := NewLimitingStore(NewMemoryStore(), objects, 128)
+	ctx := context.Background()
+
+	inline := json.RawMessage(`{"text":"hello"}`)
+	id1, err := s.Append(ctx, "s1", Event{Type: TypeUserMessage, Payload: inline})
+	require.NoError(t, err)
+	id2, err := s.Append(ctx, "s1", Event{EventID: "evt_big", Type: TypeToolCallResult, Payload: largePayload()})
+	require.NoError(t, err)
+	require.Equal(t, "evt_big", id2)
+	bigRef := storedOffloadRef(t, s, "s1", id2)
+
+	// Inline lookalike pointing at ANOTHER event's object: not this event's
+	// stub, so it must pass through unchanged (same classifier as retention).
+	lookalike := json.RawMessage(`{"$ref":"` + bigRef.Ref + `","size":99999}`)
+	require.LessOrEqual(t, len(lookalike), 128, "lookalike must stay inline")
+	id3, err := s.Append(ctx, "s1", Event{Type: TypeUserMessage, Payload: lookalike})
+	require.NoError(t, err)
+
+	// Legacy flat generation: flat object + flat stub row, written directly.
+	flatKey := "s1/evt_legacy"
+	flatPayload := []byte(strings.Repeat("y", 100))
+	require.NoError(t, objects.Put(ctx, flatKey, flatPayload))
+	stub := json.RawMessage(`{"$ref":"` + flatKey + `","size":100}`)
+	_, err = s.inner.Append(ctx, "s1", Event{EventID: "evt_legacy", Type: TypeToolCallResult, Payload: stub})
+	require.NoError(t, err)
+
+	page, err := s.Read(ctx, "s1", 0, 0)
+	require.NoError(t, err)
+	require.Len(t, page, 4)
+	assert.Equal(t, string(inline), string(page[0].Payload), "inline payload must pass through byte-identical")
+	assert.Contains(t, string(page[1].Payload), strings.Repeat("x", 100), "offloaded payload must resolve")
+	assert.Contains(t, string(page[1].Payload), "[REDACTED]")
+	assert.NotContains(t, string(page[1].Payload), "$ref")
+	assert.Equal(t, string(lookalike), string(page[2].Payload), "a cross-event inline lookalike is not a stub")
+	assert.Equal(t, string(flatPayload), string(page[3].Payload), "legacy flat stub must resolve")
+
+	got, err := s.Get(ctx, "s1", id2)
+	require.NoError(t, err)
+	assert.Contains(t, string(got.Payload), strings.Repeat("x", 100), "Get must resolve")
+	got, err = s.Get(ctx, "s1", id3)
+	require.NoError(t, err)
+	assert.Equal(t, string(lookalike), string(got.Payload), "Get must not resolve a lookalike")
+	got, err = s.Get(ctx, "s1", id1)
+	require.NoError(t, err)
+	assert.Equal(t, string(inline), string(got.Payload))
+
+	// Resolution is read-side only: the stored form keeps the stub.
+	stored, err := s.inner.Get(ctx, "s1", id2)
+	require.NoError(t, err)
+	var ref testPayloadRef
+	require.NoError(t, json.Unmarshal(stored.Payload, &ref))
+	assert.Equal(t, bigRef.Ref, ref.Ref)
+}
+
+// TestLimitingStoreGetCheckpointResolvesState: offloaded State resolves to the
+// redacted object content, a genuine legacy flat stub resolves too, and inline
+// State passes through unchanged.
+func TestLimitingStoreGetCheckpointResolvesState(t *testing.T) {
+	objects := NewFilesystemObjectStore(t.TempDir())
+	s := NewLimitingStore(NewMemoryStore(), objects, 64)
+	ctx := context.Background()
+
+	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "ckpt_big", Sequence: 2, State: largePayload()}))
+	cp, err := s.GetCheckpoint(ctx, "s1")
+	require.NoError(t, err)
+	require.NotNil(t, cp)
+	assert.Contains(t, string(cp.State), strings.Repeat("x", 100))
+	assert.Contains(t, string(cp.State), "[REDACTED]")
+	assert.NotContains(t, string(cp.State), "$ref")
+	assert.NotContains(t, string(cp.State), "supersecretvalue")
+
+	// Legacy flat stub (pre-upgrade checkpoint): genuine size + backing file.
+	flatKey := "s2/chk"
+	payload := []byte(strings.Repeat("y", 100))
+	require.NoError(t, objects.Put(ctx, flatKey, payload))
+	stub := json.RawMessage(`{"$ref":"` + flatKey + `","size":100}`)
+	require.NoError(t, s.inner.CreateCheckpoint(ctx, "s2", Checkpoint{CheckpointID: "legacy", Sequence: 1, State: stub}))
+	cp, err = s.GetCheckpoint(ctx, "s2")
+	require.NoError(t, err)
+	require.NotNil(t, cp)
+	assert.Equal(t, string(payload), string(cp.State), "a genuine legacy flat stub must resolve")
+
+	// Inline state passes through unchanged.
+	require.NoError(t, s.CreateCheckpoint(ctx, "s3", Checkpoint{CheckpointID: "ckpt_small", Sequence: 1, State: json.RawMessage(`{"cursor":1}`)}))
+	cp, err = s.GetCheckpoint(ctx, "s3")
+	require.NoError(t, err)
+	require.NotNil(t, cp)
+	assert.JSONEq(t, `{"cursor":1}`, string(cp.State))
+}
+
+// TestLimitingStoreResolveDanglingRefFallsBackToStub: when the backing object
+// is gone (retention race), reads return the RAW stub best-effort instead of
+// failing — through Get, Read, GetCheckpoint and Subscribe replay alike.
+func TestLimitingStoreResolveDanglingRefFallsBackToStub(t *testing.T) {
+	objects := NewFilesystemObjectStore(t.TempDir())
+	s := NewLimitingStore(NewMemoryStore(), objects, 64)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	id, err := s.Append(ctx, "s1", Event{Type: TypeToolCallResult, Payload: largePayload()})
+	require.NoError(t, err)
+	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "ckpt_big", Sequence: 1, State: largePayload()}))
+	evRef := storedOffloadRef(t, s, "s1", id)
+	require.NoError(t, objects.Delete(ctx, evRef.Ref))
+	require.NoError(t, objects.Delete(ctx, "s1/chk/ckpt_big"))
+
+	stored, err := s.inner.Get(ctx, "s1", id)
+	require.NoError(t, err)
+	got, err := s.Get(ctx, "s1", id)
+	require.NoError(t, err, "a dangling ref must not fail the read")
+	assert.Equal(t, string(stored.Payload), string(got.Payload), "Get must fall back to the raw stub")
+
+	page, err := s.Read(ctx, "s1", 0, 0)
+	require.NoError(t, err)
+	require.Len(t, page, 1)
+	assert.Equal(t, string(stored.Payload), string(page[0].Payload), "Read must fall back to the raw stub")
+
+	cp, err := s.GetCheckpoint(ctx, "s1")
+	require.NoError(t, err, "a dangling checkpoint ref must not fail the read")
+	require.NotNil(t, cp)
+	var cpRef testPayloadRef
+	require.NoError(t, json.Unmarshal(cp.State, &cpRef))
+	assert.Equal(t, "s1/chk/ckpt_big", cpRef.Ref, "GetCheckpoint must fall back to the raw stub")
+
+	// Subscribe replay delivers the raw stub as well.
+	ch, err := s.Subscribe(ctx, "s1", 0)
+	require.NoError(t, err)
+	ev := recvEvent(t, ch)
+	assert.Equal(t, string(stored.Payload), string(ev.Payload), "Subscribe must fall back to the raw stub")
 	cancel()
 	requireClosed(t, ch)
 }
@@ -1118,7 +1265,7 @@ func TestLimitingStoreRetentionEventIDReuse(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, int64(1), deleted)
 
-			got, err := s.Read(ctx, "s1", 0, 0)
+			got, err := s.inner.Read(ctx, "s1", 0, 0)
 			require.NoError(t, err)
 			require.Len(t, got, 1, "the fresh generation must be stored")
 			var ref testPayloadRef
@@ -1175,7 +1322,7 @@ func TestLimitingStoreChkLookalikeSparesCheckpoint(t *testing.T) {
 
 			cpState := json.RawMessage(`{"data":"` + strings.Repeat("x", 100) + `"}`)
 			require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: cpID, Sequence: 1, State: cpState}))
-			cp, err := s.GetCheckpoint(ctx, "s1")
+			cp, err := s.inner.GetCheckpoint(ctx, "s1")
 			require.NoError(t, err)
 			var cpRef testPayloadRef
 			require.NoError(t, json.Unmarshal(cp.State, &cpRef))
@@ -1325,7 +1472,7 @@ func TestLimitingStoreLegacyFlatKeyReuse(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, int64(1), deleted)
 
-			got, err := s.Read(ctx, "s1", 0, 0)
+			got, err := s.inner.Read(ctx, "s1", 0, 0)
 			require.NoError(t, err)
 			require.Len(t, got, 1, "the reused ID's fresh generation must be stored over the legacy flat file")
 			var ref testPayloadRef
@@ -1392,7 +1539,7 @@ func TestLimitingStoreRetentionFreedIDStillOffloads(t *testing.T) {
 			require.NoError(t, err, "the freed ID must be reusable")
 			require.Equal(t, "evt_race", id)
 
-			stored, err := s.Get(ctx, "s1", id)
+			stored, err := s.inner.Get(ctx, "s1", id)
 			require.NoError(t, err)
 			var ref testPayloadRef
 			require.NoError(t, json.Unmarshal(stored.Payload, &ref), "oversized payload must be offloaded, not inline")
@@ -1555,7 +1702,7 @@ func TestLimitingStoreCheckpointMigratesOrphanChkFile(t *testing.T) {
 	require.NoError(t, err, "retention skips chk refs: the orphan file still blocks the path")
 
 	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "cp1", Sequence: 1, State: largePayload()}))
-	cp, err := s.GetCheckpoint(ctx, "s1")
+	cp, err := s.inner.GetCheckpoint(ctx, "s1")
 	require.NoError(t, err)
 	require.NotNil(t, cp)
 	var ref testPayloadRef
@@ -1711,7 +1858,7 @@ func TestLimitingStoreCheckpointOffloadSparesLegacyDotCheckpoint(t *testing.T) {
 	raw, err := objects.Get(ctx, flatKey)
 	require.NoError(t, err, "the legacy checkpoint payload must survive")
 	assert.Equal(t, payload, raw)
-	cp, err := s.GetCheckpoint(ctx, "s1")
+	cp, err := s.inner.GetCheckpoint(ctx, "s1")
 	require.NoError(t, err)
 	require.NotNil(t, cp)
 	assert.Equal(t, ".", cp.CheckpointID, "the legacy checkpoint must remain the stored one")
@@ -1818,14 +1965,14 @@ func TestLimitingStoreCheckpointVetoRequiresGenuineStub(t *testing.T) {
 				raw, err := objects.Get(ctx, flatKey)
 				require.NoError(t, err, "the legacy payload must survive the veto")
 				assert.Equal(t, payload, raw)
-				cp, err := s.GetCheckpoint(ctx, "s1")
+				cp, err := s.inner.GetCheckpoint(ctx, "s1")
 				require.NoError(t, err)
 				require.NotNil(t, cp)
 				assert.Equal(t, "legacy", cp.CheckpointID, "the legacy checkpoint must remain the stored one")
 				return
 			}
 			require.NoError(t, err, "a lookalike without a genuine backing stub must not veto")
-			cp, err := s.GetCheckpoint(ctx, "s1")
+			cp, err := s.inner.GetCheckpoint(ctx, "s1")
 			require.NoError(t, err)
 			require.NotNil(t, cp)
 			assert.Equal(t, "cp_new", cp.CheckpointID)

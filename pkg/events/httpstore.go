@@ -373,6 +373,11 @@ func (s *HTTPStore) streamOnce(ctx context.Context, sessionID string, after int6
 	return last, gotFrame
 }
 
+// maxSSEFrameBytes bounds one SSE line: a server-side-resolved offloaded
+// payload can fill the 8 MiB POST body budget and the event envelope adds
+// overhead on top — 64 KiB headroom keeps near-cap frames scannable.
+const maxSSEFrameBytes = maxRequestBodyBytes + 64*1024
+
 // scanSSEFrames reads SSE frames from r and invokes fn(id, data) for each
 // complete frame. Per the SSE wire format: comment lines (":...") never
 // surface as frames — they are reported to onComment (when non-nil) as pure
@@ -382,7 +387,7 @@ func (s *HTTPStore) streamOnce(ctx context.Context, sessionID string, after int6
 // returns false.
 func scanSSEFrames(r io.Reader, fn func(id, data string) bool, onComment func() bool) {
 	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), maxRequestBodyBytes)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxSSEFrameBytes)
 	var id string
 	var data strings.Builder
 	hasData := false

@@ -884,6 +884,20 @@ checkpoint is a genuine legacy stub — a flat-key `$ref`, size over the
 inline limit AND a backing object at the stored ref; an inline lookalike
 owns nothing and never vetoes. Checkpoints are latest-wins: superseded
 offloaded objects are left to store-level cleanup.
+
+Reads resolve server-side: `Read`/`Get`/`GetCheckpoint`/`Subscribe`
+dereference genuine offload stubs via `objects.Get` (same classifier as
+retention — the event's own flat/sibling key, or the checkpoint's `chk/` key
+or a genuine legacy flat stub), so remote HTTPStore/SDK consumers receive
+full payloads without ObjectStore access; inline payloads and `$ref`
+lookalikes pass through unchanged. Resolution is best-effort: a dangling ref
+(retention race) or object-fetch failure returns the raw stub with a warning,
+never a failed read (harness recovery treats an unparseable stub as corrupt
+and starts fresh). Retention collection, orphan cleanup and the checkpoint
+ownership veto keep reading raw stubs from the inner store. The SSE client
+scanner allows 8 MiB + 64 KiB per line: a resolved payload near the POST body
+cap plus the event envelope must fit.
+
 `DeleteOlderThan` collects the `$ref` keys of doomed events via paged Read
 before delegating the delete (stubs validated against the offload invariant:
 the ref must fall under the event's own escaped key prefix plus the `%2f`

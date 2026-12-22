@@ -640,7 +640,9 @@ func TestAPIPathValidation(t *testing.T) {
 
 // Kept scenario test (redaction/offload integration flow): checkpoint state
 // goes through the same redaction/offload path as event payloads when the
-// handler sits on a LimitingStore; GET returns the stored form (stub) as-is.
+// handler sits on a LimitingStore; GET and the POST 201 advisory body return
+// the RESOLVED state (server-side resolution — remote consumers have no
+// ObjectStore access), while the stored form stays the stub.
 func TestAPICheckpointRedactionAndOffload(t *testing.T) {
 	objects := NewFilesystemObjectStore(t.TempDir())
 	store := NewLimitingStore(NewMemoryStore(), objects, 64)
@@ -661,27 +663,75 @@ func TestAPICheckpointRedactionAndOffload(t *testing.T) {
 	decodeJSON(t, resp, &cp)
 	assert.JSONEq(t, `{"token":"[REDACTED]","step":"done"}`, string(cp.State))
 
-	// Oversized state: offloaded; the stored form is a {"$ref","size"} stub.
+	// Oversized state: offloaded; the POST 201 advisory body resolves the stub
+	// (createCheckpoint calls GetCheckpoint).
 	bigState := `{"token":"supersecretvalue","data":"` + strings.Repeat("x", 100) + `"}`
+	wantResolved := `{"token":"[REDACTED]","data":"` + strings.Repeat("x", 100) + `"}`
 	resp = postJSON(t, cpURL, `{"checkpointId":"ckpt_big","sequence":2,"state":`+bigState+`}`)
 	require.Equal(t, http.StatusCreated, resp.StatusCode)
 	decodeJSON(t, resp, &cp)
-	var ref testPayloadRef
-	require.NoError(t, json.Unmarshal(cp.State, &ref))
-	assert.Equal(t, url.PathEscape("ns1/s1")+"/chk/ckpt_big", ref.Ref)
+	assert.JSONEq(t, wantResolved, string(cp.State))
 
 	resp, err = http.Get(cpURL)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	decodeJSON(t, resp, &cp)
-	assert.JSONEq(t, string(cp.State), `{"$ref":"`+ref.Ref+`","size":`+fmt.Sprint(ref.Size)+`}`)
+	assert.JSONEq(t, wantResolved, string(cp.State))
 
-	raw, err := objects.Get(context.Background(), ref.Ref)
+	// The stored form stays the {"$ref","size"} stub; the object holds the
+	// redacted state.
+	refKey := url.PathEscape("ns1/s1") + "/chk/ckpt_big"
+	raw, err := objects.Get(context.Background(), refKey)
 	require.NoError(t, err)
-	assert.Len(t, raw, ref.Size)
 	assert.NotContains(t, string(raw), "supersecretvalue")
 	assert.Contains(t, string(raw), "[REDACTED]")
 	assert.Contains(t, string(raw), strings.Repeat("x", 100))
+	stored, err := store.inner.GetCheckpoint(context.Background(), "ns1/s1")
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	var ref testPayloadRef
+	require.NoError(t, json.Unmarshal(stored.State, &ref))
+	assert.Equal(t, refKey, ref.Ref)
+	assert.Len(t, raw, ref.Size)
+}
+
+// TestAPIOffloadedEventReadsResolved: an oversized event payload is offloaded
+// on append, but GET events and GET single event return the resolved payload
+// server-side — remote HTTPStore/SDK consumers never see the stub.
+func TestAPIOffloadedEventReadsResolved(t *testing.T) {
+	objects := NewFilesystemObjectStore(t.TempDir())
+	store := NewLimitingStore(NewMemoryStore(), objects, 64)
+	srv := httptest.NewServer(NewHandler(store))
+	t.Cleanup(srv.Close)
+
+	body := `{"type":"tool.call.result","payload":{"token":"supersecretvalue","data":"` + strings.Repeat("x", 100) + `"}}`
+	resp := postJSON(t, srv.URL+"/v1/sessions/s1/events?namespace=ns1", body)
+	require.Equal(t, http.StatusCreated, resp.StatusCode)
+	var out struct {
+		EventID string `json:"eventId"`
+	}
+	decodeJSON(t, resp, &out)
+	require.NotEmpty(t, out.EventID)
+
+	wantResolved := `{"token":"[REDACTED]","data":"` + strings.Repeat("x", 100) + `"}`
+	evs := readEvents(t, srv.URL, "s1", "namespace=ns1")
+	require.Len(t, evs, 1)
+	assert.JSONEq(t, wantResolved, string(evs[0].Payload))
+	assert.True(t, evs[0].Redaction.Applied)
+
+	resp, err := http.Get(srv.URL + "/v1/sessions/s1/events/" + out.EventID + "?namespace=ns1")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var ev Event
+	decodeJSON(t, resp, &ev)
+	assert.JSONEq(t, wantResolved, string(ev.Payload))
+
+	// The stored form stays the stub.
+	stored, err := store.inner.Get(context.Background(), "ns1/s1", out.EventID)
+	require.NoError(t, err)
+	var ref testPayloadRef
+	require.NoError(t, json.Unmarshal(stored.Payload, &ref))
+	assert.NotEmpty(t, ref.Ref)
 }
 
 // Kept scenario test (timing behavior): the SSE stream emits ": ping" comment
