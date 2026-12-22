@@ -22,6 +22,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"slices"
@@ -46,6 +47,7 @@ import (
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 	"github.com/e2bgateway/agent-operator/pkg/eventapi"
 	"github.com/e2bgateway/agent-operator/pkg/governance"
+	"github.com/e2bgateway/agent-operator/pkg/harness"
 )
 
 // DefaultImage is the operator-wide harness image used when
@@ -61,9 +63,23 @@ const defaultPeerLabelKey = eventapi.DefaultPeerLabelKey
 const configHashAnnotation = "agent.managed.io/config-hash"
 
 // policyHashAnnotation fingerprints AgentPolicy-derived inputs only; a change
-// drops the Pod even over quota because the harness loads config once at
-// startup, so a policy edit cannot land in-place.
+// that invalidates the loaded config drops the Pod even over quota (the
+// harness loads config once at startup). Neutral edits refresh it in place.
 const policyHashAnnotation = "agent.managed.io/policy-hash"
+
+// policyStateAnnotation records the policy-relevant projection of the config
+// the Pod loaded at startup, so a later policy edit can be classified as
+// neutral (refresh the hash) vs invalidating (drop) without the old policy.
+const policyStateAnnotation = "agent.managed.io/policy-state"
+
+// loadedPolicyState projects a loaded config onto its policy-relevant inputs:
+// included tool K8s names (policy lists match them) and effective caps
+// (zero = unlimited).
+type loadedPolicyState struct {
+	Tools        []string `json:"tools,omitempty"`
+	MaxTurns     int32    `json:"maxTurns,omitempty"`
+	MaxToolCalls int32    `json:"maxToolCalls,omitempty"`
+}
 
 // ManagedByLabel marks children this controller rendered. deleteChildren only
 // removes marked children, so same-named children provisioned by other actors
@@ -268,7 +284,11 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 		}
 		pod := BuildPod(s, a, tools, opts, image, r.EventAPIURL, defaultPeerLabelKey, eventapi.HarnessPeerName)
-		pod.Annotations = map[string]string{configHashAnnotation: hash, policyHashAnnotation: polHash}
+		pod.Annotations = map[string]string{
+			configHashAnnotation:  hash,
+			policyHashAnnotation:  polHash,
+			policyStateAnnotation: marshalPolicyState(cfg, tools, opts),
+		}
 		if err := controllerutil.SetControllerReference(s, pod, r.Scheme); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -297,19 +317,27 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 			return ctrl.Result{}, qerr
 		} else if !allowed {
 			if live.Annotations[policyHashAnnotation] != polHash {
-				// Policy-invalid execution must stop even over cap: deletion
-				// is quota-safe (frees a slot); recreate waits for budget on
-				// the creation gate. "" (pre-annotation) drops once.
-				if err := r.deletePod(ctx, types.NamespacedName{Name: s.Name, Namespace: s.Namespace}, s.UID); err != nil {
+				if !loadedPolicySatisfied(&live, opts) {
+					// Policy-invalid execution must stop even over cap: deletion
+					// is quota-safe (frees a slot); recreate waits for budget on
+					// the creation gate. "" (pre-annotation) drops once.
+					if err := r.deletePod(ctx, types.NamespacedName{Name: s.Name, Namespace: s.Namespace}, s.UID); err != nil {
+						return ctrl.Result{}, err
+					}
+					if err := r.syncHarnessFailed(ctx, s, nil); err != nil {
+						return ctrl.Result{}, err
+					}
+					if err := r.clearQuotaCondition(ctx, s); err != nil {
+						return ctrl.Result{}, err
+					}
+					return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+				}
+				// Neutral policy edit the annotation never recorded: the loaded
+				// config still obeys the current policy, so refresh in place
+				// instead of dropping a valid Pod over a historical mismatch.
+				if err := r.refreshPolicyHash(ctx, &live, polHash); err != nil {
 					return ctrl.Result{}, err
 				}
-				if err := r.syncHarnessFailed(ctx, s, nil); err != nil {
-					return ctrl.Result{}, err
-				}
-				if err := r.clearQuotaCondition(ctx, s); err != nil {
-					return ctrl.Result{}, err
-				}
-				return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 			}
 			if err := r.setQuotaCondition(ctx, s, reason); err != nil {
 				return ctrl.Result{}, err
@@ -320,6 +348,14 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 		// recovers a still-Running session (shutdown never completes it). The
 		// shared deletePod guard spares a same-named foreign-owned Pod.
 		if err := r.deletePod(ctx, types.NamespacedName{Name: s.Name, Namespace: s.Namespace}, s.UID); err != nil {
+			return ctrl.Result{}, err
+		}
+	} else if live.Annotations[policyHashAnnotation] != "" && live.Annotations[policyHashAnnotation] != polHash {
+		// Policy edit with the rendered config unchanged: the loaded config
+		// equals the current rendering (config-hash match), so it satisfies
+		// the policy; record the new fingerprint without a roll. "" keeps the
+		// pre-annotation drop-once convention.
+		if err := r.refreshPolicyHash(ctx, &live, polHash); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -401,6 +437,55 @@ func policyHash(opts RenderOptions) string {
 		_, _ = io.WriteString(h, "\n")
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// marshalPolicyState projects the rendered config onto its policy-relevant
+// inputs: included tool names plus the effective caps the harness loaded.
+func marshalPolicyState(cfg harness.Config, tools []*agentv1alpha1.AgentTool, opts RenderOptions) string {
+	st := loadedPolicyState{MaxTurns: cfg.Harness.MaxTurns, MaxToolCalls: cfg.Harness.MaxToolCalls}
+	for _, t := range tools {
+		if toolIncluded(t, opts) {
+			st.Tools = append(st.Tools, t.Name)
+		}
+	}
+	data, _ := json.Marshal(st)
+	return string(data)
+}
+
+// loadedPolicySatisfied reports whether the Pod's recorded startup config
+// still obeys the current policy: no loaded tool is now excluded and the
+// loaded caps stay within the policy limits. Unverifiable state ("" policy
+// hash, missing/corrupt projection) counts as unsatisfied so the drop holds.
+func loadedPolicySatisfied(pod *corev1.Pod, opts RenderOptions) bool {
+	if pod.Annotations[policyHashAnnotation] == "" {
+		return false
+	}
+	var st loadedPolicyState
+	if err := json.Unmarshal([]byte(pod.Annotations[policyStateAnnotation]), &st); err != nil {
+		return false
+	}
+	for _, name := range st.Tools {
+		if len(opts.AllowedTools) > 0 && !slices.Contains(opts.AllowedTools, name) {
+			return false
+		}
+		if slices.Contains(opts.DeniedTools, name) {
+			return false
+		}
+	}
+	if opts.MaxTurns != nil && (st.MaxTurns == 0 || st.MaxTurns > *opts.MaxTurns) {
+		return false
+	}
+	if opts.MaxToolCalls != nil && (st.MaxToolCalls == 0 || st.MaxToolCalls > *opts.MaxToolCalls) {
+		return false
+	}
+	return true
+}
+
+// refreshPolicyHash re-stamps the current policy fingerprint on a live Pod
+// whose loaded config still satisfies the policy (a neutral policy edit).
+func (r *Reconciler) refreshPolicyHash(ctx context.Context, pod *corev1.Pod, polHash string) error {
+	pod.Annotations[policyHashAnnotation] = polHash
+	return r.Client.Update(ctx, pod)
 }
 
 // setQuotaCondition surfaces a harnessPods quota denial on the session. The

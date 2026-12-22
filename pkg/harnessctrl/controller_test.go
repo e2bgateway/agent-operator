@@ -694,6 +694,57 @@ func TestPolicyHashCanonical(t *testing.T) {
 		policyHash(RenderOptions{DeniedTools: []string{"a"}}))
 }
 
+// loadedPolicySatisfied classifies a policy edit against the recorded startup
+// state: neutral edits (unused deny, raised caps) satisfy; excluding a loaded
+// tool or tightening a cap below the loaded value does not; unverifiable
+// state ("" hash, missing/corrupt projection) never satisfies.
+func TestLoadedPolicySatisfied(t *testing.T) {
+	p3, p5, p10 := int32(3), int32(5), int32(10)
+	tools := []*agentv1alpha1.AgentTool{
+		{Name: "echo", Spec: agentv1alpha1.AgentToolSpec{Type: "http"}},
+	}
+	cfg := harness.Config{Harness: harness.Limits{MaxTurns: 3, MaxToolCalls: 5}}
+	state := marshalPolicyState(cfg, tools, RenderOptions{})
+	pod := &corev1.Pod{Annotations: map[string]string{
+		policyHashAnnotation:  policyHash(RenderOptions{}),
+		policyStateAnnotation: state,
+	}}
+	assert.JSONEq(t, `{"tools":["echo"],"maxTurns":3,"maxToolCalls":5}`, state)
+
+	// Neutral: unused deny, widened allow list, raised or unchanged caps.
+	assert.True(t, loadedPolicySatisfied(pod, RenderOptions{DeniedTools: []string{"unused"}}))
+	assert.True(t, loadedPolicySatisfied(pod, RenderOptions{AllowedTools: []string{"echo", "other"}}))
+	assert.True(t, loadedPolicySatisfied(pod, RenderOptions{MaxTurns: &p10, MaxToolCalls: &p10}))
+	assert.True(t, loadedPolicySatisfied(pod, RenderOptions{MaxTurns: &p3, MaxToolCalls: &p5}))
+
+	// Invalidating: a loaded tool denied or excluded, caps tightened below
+	// the loaded values.
+	assert.False(t, loadedPolicySatisfied(pod, RenderOptions{DeniedTools: []string{"echo"}}))
+	assert.False(t, loadedPolicySatisfied(pod, RenderOptions{AllowedTools: []string{"other"}}))
+	assert.False(t, loadedPolicySatisfied(pod, RenderOptions{MaxToolCalls: &p3}))
+	assert.False(t, loadedPolicySatisfied(pod, RenderOptions{MaxTurns: &p3, MaxToolCalls: &p3}))
+
+	// Unlimited loaded caps (0) violate any set policy limit.
+	unlimited := &corev1.Pod{Annotations: map[string]string{
+		policyHashAnnotation:  policyHash(RenderOptions{}),
+		policyStateAnnotation: marshalPolicyState(harness.Config{}, nil, RenderOptions{}),
+	}}
+	assert.True(t, loadedPolicySatisfied(unlimited, RenderOptions{}))
+	assert.False(t, loadedPolicySatisfied(unlimited, RenderOptions{MaxTurns: &p3}))
+	assert.False(t, loadedPolicySatisfied(unlimited, RenderOptions{MaxToolCalls: &p3}))
+
+	// Unverifiable: "" policy hash (pre-annotation), missing or corrupt state.
+	noHash := pod.DeepCopy()
+	noHash.Annotations[policyHashAnnotation] = ""
+	assert.False(t, loadedPolicySatisfied(noHash, RenderOptions{}))
+	noState := pod.DeepCopy()
+	delete(noState.Annotations, policyStateAnnotation)
+	assert.False(t, loadedPolicySatisfied(noState, RenderOptions{}))
+	corrupt := pod.DeepCopy()
+	corrupt.Annotations[policyStateAnnotation] = "not-json"
+	assert.False(t, loadedPolicySatisfied(corrupt, RenderOptions{}))
+}
+
 // A policy edit (deniedTools) must stop policy-invalid execution even over
 // quota: the harness loads config once at startup, so keeping the old Pod
 // would leave now-denied tools callable. The Pod drops; recreate waits for
@@ -853,6 +904,206 @@ func TestHarnessPolicyHashMigrationDropsPodOverQuota(t *testing.T) {
 		return k8sClient.Update(ctx, &a) == nil
 	})
 	eventually(t, 30*time.Second, func() bool {
+		var pod corev1.Pod
+		return apierrors.IsNotFound(k8sClient.Get(ctx, nn, &pod))
+	})
+}
+
+// A neutral policy edit (denying an unused tool) leaves the rendered config
+// unchanged: the live Pod records the new policy fingerprint without a roll,
+// and a later policy-neutral config edit over cap keeps the Pod instead of
+// deleting it on a historical policy-hash mismatch.
+func TestHarnessNeutralPolicyEditKeepsPodOverQuota(t *testing.T) {
+	skipWithoutEnvtest(t)
+	pol := &agentv1alpha1.AgentPolicy{
+		Name: "neutral-policy", Namespace: "default",
+		Spec: agentv1alpha1.AgentPolicySpec{Selector: metav1.LabelSelector{}},
+	}
+	require.NoError(t, k8sClient.Create(ctx, pol))
+	cleanup(t, pol)
+	s := fixture(t, "neutral", &agentv1alpha1.HarnessSpec{})
+	attachPolicy(t, "neutral-agent", pol.Name)
+	waitRunning(t, s.Name)
+	nn := types.NamespacedName{Name: s.Name + "-harness", Namespace: "default"}
+	var first corev1.Pod
+	eventually(t, 30*time.Second, func() bool {
+		return k8sClient.Get(ctx, nn, &first) == nil
+	})
+
+	// Deny a tool the agent does not use: the rendered config is unchanged.
+	eventually(t, 10*time.Second, func() bool {
+		var live agentv1alpha1.AgentPolicy
+		if k8sClient.Get(ctx, types.NamespacedName{Name: pol.Name, Namespace: "default"}, &live) != nil {
+			return false
+		}
+		live.Spec.DeniedTools = []string{"unused-tool"}
+		return k8sClient.Update(ctx, &live) == nil
+	})
+	// The annotation refreshes in place; the Pod never rolls.
+	eventually(t, 30*time.Second, func() bool {
+		var pod corev1.Pod
+		return k8sClient.Get(ctx, nn, &pod) == nil && pod.UID == first.UID &&
+			pod.Annotations[policyHashAnnotation] == policyHash(RenderOptions{DeniedTools: []string{"unused-tool"}})
+	})
+
+	// Over cap, a policy-neutral config edit keeps the working Pod: the roll
+	// is quota-denied and the (now current) policy hash must not force a drop.
+	q := &agentv1alpha1.AgentQuota{
+		Name: "default", Namespace: "default",
+		Spec: agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{HarnessPods: 1}},
+	}
+	require.NoError(t, k8sClient.Create(ctx, q))
+	cleanup(t, q)
+	filler := &corev1.Pod{
+		Name: "neutral-filler", Namespace: "default",
+		Labels: map[string]string{"app.kubernetes.io/name": "agent-harness"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "harness", Image: "agent-harness:test"}},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, filler))
+	cleanup(t, filler)
+	eventually(t, 10*time.Second, func() bool {
+		var a agentv1alpha1.ManagedAgent
+		if k8sClient.Get(ctx, types.NamespacedName{Name: "neutral-agent", Namespace: "default"}, &a) != nil {
+			return false
+		}
+		a.Spec.SystemPrompt = "edited prompt"
+		return k8sClient.Update(ctx, &a) == nil
+	})
+	eventually(t, 30*time.Second, func() bool {
+		cond := meta.FindStatusCondition(getSession(t, s.Name).Status.Conditions, agentv1alpha1.ConditionQuotaExceeded)
+		return cond != nil && cond.Status == metav1.ConditionTrue && strings.Contains(cond.Message, "harnessPods")
+	})
+	consistently(t, 2*time.Second, func() bool {
+		var pod corev1.Pod
+		return k8sClient.Get(ctx, nn, &pod) == nil && pod.UID == first.UID
+	})
+}
+
+// A policy cap raised above the loaded config is neutral: over cap the Pod
+// stays (the loaded stricter cap still obeys the policy), the policy-hash
+// annotation refreshes, and the pending config roll lands once budget frees.
+func TestHarnessPolicyCapRaiseKeepsPodOverQuota(t *testing.T) {
+	skipWithoutEnvtest(t)
+	p5, p10 := int32(5), int32(10)
+	pol := &agentv1alpha1.AgentPolicy{
+		Name: "raise-policy", Namespace: "default",
+		Spec: agentv1alpha1.AgentPolicySpec{
+			Selector: metav1.LabelSelector{},
+			Harness:  &agentv1alpha1.HarnessPolicy{MaxToolCalls: &p5},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, pol))
+	cleanup(t, pol)
+	s := fixture(t, "raise", &agentv1alpha1.HarnessSpec{})
+	attachPolicy(t, "raise-agent", pol.Name)
+	waitRunning(t, s.Name)
+	nn := types.NamespacedName{Name: s.Name + "-harness", Namespace: "default"}
+	var first corev1.Pod
+	eventually(t, 30*time.Second, func() bool {
+		return k8sClient.Get(ctx, nn, &first) == nil
+	})
+
+	q := &agentv1alpha1.AgentQuota{
+		Name: "default", Namespace: "default",
+		Spec: agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{HarnessPods: 1}},
+	}
+	require.NoError(t, k8sClient.Create(ctx, q))
+	cleanup(t, q)
+	filler := &corev1.Pod{
+		Name: "raise-filler", Namespace: "default",
+		Labels: map[string]string{"app.kubernetes.io/name": "agent-harness"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "harness", Image: "agent-harness:test"}},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, filler))
+	cleanup(t, filler)
+
+	// Raise the cap: config-hash and policy-hash both change, but the loaded
+	// config (cap 5) still satisfies the new policy (cap 10).
+	eventually(t, 10*time.Second, func() bool {
+		var live agentv1alpha1.AgentPolicy
+		if k8sClient.Get(ctx, types.NamespacedName{Name: pol.Name, Namespace: "default"}, &live) != nil {
+			return false
+		}
+		live.Spec.Harness.MaxToolCalls = &p10
+		return k8sClient.Update(ctx, &live) == nil
+	})
+	eventually(t, 30*time.Second, func() bool {
+		var pod corev1.Pod
+		cond := meta.FindStatusCondition(getSession(t, s.Name).Status.Conditions, agentv1alpha1.ConditionQuotaExceeded)
+		return k8sClient.Get(ctx, nn, &pod) == nil && pod.UID == first.UID &&
+			pod.Annotations[policyHashAnnotation] == policyHash(RenderOptions{MaxToolCalls: &p10}) &&
+			cond != nil && cond.Status == metav1.ConditionTrue
+	})
+	consistently(t, 2*time.Second, func() bool {
+		var pod corev1.Pod
+		return k8sClient.Get(ctx, nn, &pod) == nil && pod.UID == first.UID
+	})
+
+	// Free the slot: the pending config roll proceeds.
+	require.NoError(t, k8sClient.Delete(ctx, filler))
+	eventually(t, 30*time.Second, func() bool {
+		var pod corev1.Pod
+		return k8sClient.Get(ctx, nn, &pod) == nil && pod.UID != first.UID
+	})
+}
+
+// A policy cap tightened below the loaded config invalidates the Pod even
+// over cap: the recorded startup state proves the violation, so the T2
+// security drop must still fire.
+func TestHarnessPolicyCapTightenDropsPodOverQuota(t *testing.T) {
+	skipWithoutEnvtest(t)
+	p2, p5 := int32(2), int32(5)
+	pol := &agentv1alpha1.AgentPolicy{
+		Name: "tighten-policy", Namespace: "default",
+		Spec: agentv1alpha1.AgentPolicySpec{
+			Selector: metav1.LabelSelector{},
+			Harness:  &agentv1alpha1.HarnessPolicy{MaxToolCalls: &p5},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, pol))
+	cleanup(t, pol)
+	s := fixture(t, "tighten", &agentv1alpha1.HarnessSpec{})
+	attachPolicy(t, "tighten-agent", pol.Name)
+	waitRunning(t, s.Name)
+	nn := types.NamespacedName{Name: s.Name + "-harness", Namespace: "default"}
+	eventually(t, 30*time.Second, func() bool {
+		var pod corev1.Pod
+		return k8sClient.Get(ctx, nn, &pod) == nil
+	})
+
+	q := &agentv1alpha1.AgentQuota{
+		Name: "default", Namespace: "default",
+		Spec: agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{HarnessPods: 1}},
+	}
+	require.NoError(t, k8sClient.Create(ctx, q))
+	cleanup(t, q)
+	filler := &corev1.Pod{
+		Name: "tighten-filler", Namespace: "default",
+		Labels: map[string]string{"app.kubernetes.io/name": "agent-harness"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "harness", Image: "agent-harness:test"}},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, filler))
+	cleanup(t, filler)
+
+	eventually(t, 10*time.Second, func() bool {
+		var live agentv1alpha1.AgentPolicy
+		if k8sClient.Get(ctx, types.NamespacedName{Name: pol.Name, Namespace: "default"}, &live) != nil {
+			return false
+		}
+		live.Spec.Harness.MaxToolCalls = &p2
+		return k8sClient.Update(ctx, &live) == nil
+	})
+	eventually(t, 30*time.Second, func() bool {
+		var pod corev1.Pod
+		return apierrors.IsNotFound(k8sClient.Get(ctx, nn, &pod))
+	})
+	consistently(t, 2*time.Second, func() bool {
 		var pod corev1.Pod
 		return apierrors.IsNotFound(k8sClient.Get(ctx, nn, &pod))
 	})
