@@ -129,6 +129,89 @@ func TestDuplicateWakeLiveChannelAlias(t *testing.T) {
 	}
 }
 
+// Independent append-to-session tasks with identical text are distinct work:
+// each drives its own turn and owns its reply correlation (no cross-task alias).
+func TestIndependentTasksSameTextBothDrive(t *testing.T) {
+	f := newLoopFixture(t, mockllm.Script{Text: "r1"}, mockllm.Script{Text: "r2"})
+	t1 := f.appendKeyedUser(t, "task:uid-t1", "t1", "do the thing")
+	t2 := f.appendKeyedUser(t, "task:uid-t2", "t2", "do the thing")
+	f.run(t, f.loop(Config{}))
+
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 2 })
+	require.Len(t, f.llm.Requests(), 2)
+	msgs := f.eventsOfType(t, events.TypeAssistantMessage)
+	require.Equal(t, t1, msgs[0].CorrelationID)
+	require.Equal(t, t2, msgs[1].CorrelationID)
+	require.Equal(t, "r2", payloadString(t, msgs[1], "message"), "the second task gets its OWN reply")
+	require.Empty(t, f.eventsOfType(t, events.TypeUserMessageAliased))
+}
+
+// The create-session initial/task pair still collapses to one turn; a third
+// independent task with the same text drives its own turn after the pair's.
+func TestSameTextPairAndIndependentTask(t *testing.T) {
+	f := newLoopFixture(t, mockllm.Script{Text: "r1"}, mockllm.Script{Text: "r2"})
+	initial := f.appendKeyedUser(t, "initial:uid-s1", "", "hello world")
+	t1 := f.appendKeyedUser(t, "task:uid-t1", "t1", "hello world")
+	t2 := f.appendKeyedUser(t, "task:uid-t2", "t2", "hello world")
+	f.run(t, f.loop(Config{}))
+
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 2 })
+	require.Len(t, f.llm.Requests(), 2)
+	msgs := f.eventsOfType(t, events.TypeAssistantMessage)
+	require.Equal(t, t1, msgs[0].CorrelationID, "drive-last within the pair")
+	require.Equal(t, t2, msgs[1].CorrelationID)
+	aliases := f.eventsOfType(t, events.TypeUserMessageAliased)
+	require.Len(t, aliases, 1)
+	requireAlias(t, aliases[0], initial, t1)
+}
+
+// A same-text task appended after the initial wake was answered is new work,
+// not a duplicate: the live guard must drive it (its sync waiter gets its own
+// reply, not the initial trigger's earlier one).
+func TestIndependentTaskLiveChannelDrives(t *testing.T) {
+	f := newLoopFixture(t, mockllm.Script{Text: "r1"}, mockllm.Script{Text: "r2"})
+	done := f.run(t, f.loop(Config{}))
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeHarnessStarted)) == 1 })
+	f.appendKeyedUser(t, "initial:uid-s1", "", "hello world")
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 1 })
+
+	task := f.appendKeyedUser(t, "task:uid-t2", "t2", "hello world")
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 2 })
+	msgs := f.eventsOfType(t, events.TypeAssistantMessage)
+	require.Equal(t, task, msgs[1].CorrelationID)
+	require.Equal(t, "r2", payloadString(t, msgs[1], "message"))
+	require.Empty(t, f.eventsOfType(t, events.TypeUserMessageAliased))
+	select {
+	case err := <-done:
+		t.Fatalf("loop exited on independent task: %v", err)
+	default:
+	}
+}
+
+// Backfill after a live turn: an independent same-text task appended mid-turn
+// is driven by the post-turn sweep, not aliased to the answered initial wake.
+func TestIndependentTaskBackfillDrives(t *testing.T) {
+	f := newLoopFixture(t, mockllm.Script{Text: "r1"}, mockllm.Script{Text: "r2"})
+	gate := newGatedLLM(f.llm)
+	srv := httptest.NewServer(gate)
+	t.Cleanup(srv.Close)
+	t.Cleanup(gate.unblock) // LIFO: release the handler before srv.Close waits
+	l := f.loop(Config{})
+	l.Adapter = &modeladapter.Client{Endpoint: srv.URL, Model: "test-model"}
+	f.run(t, l)
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeHarnessStarted)) == 1 })
+	f.appendKeyedUser(t, "initial:uid-s1", "", "hello world")
+
+	waitFor(t, func() bool { return gate.arrived.Load() == 1 })
+	task := f.appendKeyedUser(t, "task:uid-t2", "t2", "hello world")
+	gate.unblock()
+
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 2 })
+	msgs := f.eventsOfType(t, events.TypeAssistantMessage)
+	require.Equal(t, task, msgs[1].CorrelationID)
+	require.Empty(t, f.eventsOfType(t, events.TypeUserMessageAliased))
+}
+
 // Non-identical consecutive wakes still drive their own turns; identical
 // text separated by a different message is NOT consecutive and drives too.
 func TestNonIdenticalWakesStillDrive(t *testing.T) {

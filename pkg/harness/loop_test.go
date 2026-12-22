@@ -51,10 +51,12 @@ func loopScheme(t *testing.T) *runtime.Scheme {
 	return s
 }
 
-// loopSession is a Running event-mode session with an assigned sessionID.
+// loopSession is a Running event-mode session with an assigned sessionID,
+// created by task "t1" (the create-session label the dedup pairs key on).
 func loopSession() *agentv1alpha1.AgentSession {
 	return &agentv1alpha1.AgentSession{
 		Name: "s1", Namespace: "default", UID: types.UID("uid-s1"),
+		Labels: map[string]string{taskSessionLabel: "t1"},
 		Spec: agentv1alpha1.AgentSessionSpec{
 			DesiredState: agentv1alpha1.DesiredStateRunning,
 			Execution:    &agentv1alpha1.SessionExecution{},

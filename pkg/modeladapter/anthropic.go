@@ -98,7 +98,7 @@ func (c *Client) httpClient() (*http.Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("model endpoint: %w", err)
 	}
-	if !secureForCredentials(u) {
+	if !SecureForCredentials(u) {
 		return nil, fmt.Errorf("model endpoint %q: sending the API key requires https (or loopback)", c.Endpoint)
 	}
 	if hc.CheckRedirect == nil {
@@ -109,7 +109,7 @@ func (c *Client) httpClient() (*http.Client, error) {
 			if len(via) >= 10 {
 				return fmt.Errorf("stopped after 10 redirects")
 			}
-			if !secureForCredentials(req.URL) {
+			if !SecureForCredentials(req.URL) {
 				return fmt.Errorf("refusing redirect to %q: the API key must not travel over plaintext", req.URL)
 			}
 			return nil
@@ -119,9 +119,10 @@ func (c *Client) httpClient() (*http.Client, error) {
 	return hc, nil
 }
 
-// secureForCredentials reports whether u may carry an API key: https anywhere,
-// or plain HTTP only to a loopback host (never traverses the network).
-func secureForCredentials(u *url.URL) bool {
+// SecureForCredentials reports whether u may carry a credential (model API
+// key, tool bearer token): https anywhere, or plain HTTP only to a loopback
+// host (never traverses the network).
+func SecureForCredentials(u *url.URL) bool {
 	if u.Scheme == "https" {
 		return true
 	}

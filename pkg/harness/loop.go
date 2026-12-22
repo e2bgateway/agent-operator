@@ -23,6 +23,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -113,11 +114,11 @@ type runState struct {
 	resultIDs   map[string]map[string]bool
 	toolResults map[string]string
 	plans       map[string]turnPlan
-	// Wake-dedup state: the last driven trigger and its text, plus scanned
-	// alias mappings (duplicate eventId → driven eventId).
-	lastTrigger string
-	lastText    string
-	aliases     map[string]string
+	// Wake-dedup state: the last driven trigger event (its identity gates the
+	// create-session pair check) plus scanned alias mappings (duplicate
+	// eventId → driven eventId).
+	lastWake events.Event
+	aliases  map[string]string
 }
 
 // markLanded records a correlated assistant reply or tool result.
@@ -316,11 +317,12 @@ func (l *Loop) run(ctx context.Context) error {
 			if ev.Type != events.TypeUserMessage {
 				continue
 			}
-			if text := messageText(ev.Payload); text != "" && text == st.lastText &&
-				st.lastTrigger != "" && st.answered(st.lastTrigger) {
-				// Duplicate wake: alias it to the answered trigger instead of
-				// driving a second turn (sync waiters follow the alias).
-				if err := l.appendAlias(ctx, sess, streamKey, st, ev.EventID, st.lastTrigger); err != nil {
+			if text := messageText(ev.Payload); text != "" && text == messageText(st.lastWake.Payload) &&
+				st.lastWake.EventID != "" && st.answered(st.lastWake.EventID) &&
+				pairedWakes(sess, ev, st.lastWake) {
+				// Paired create-session wake: alias it to the answered trigger
+				// instead of driving a second turn (sync waiters follow the alias).
+				if err := l.appendAlias(ctx, sess, streamKey, st, ev.EventID, st.lastWake.EventID); err != nil {
 					if errors.Is(err, errBudgetExhausted) {
 						return l.completeSession(ctx, sess)
 					}
@@ -343,7 +345,7 @@ func (l *Loop) run(ctx context.Context) error {
 				}
 				return err
 			}
-			st.lastTrigger, st.lastText = ev.EventID, messageText(ev.Payload)
+			st.lastWake = ev
 			// Backfill deliveries skipped while the turn was running BEFORE
 			// the limit exit: duplicates alias even at maxTurns so sync
 			// waiters still resolve; new turns stay limit-gated inside.
@@ -418,7 +420,8 @@ func (l *Loop) checkState(ctx context.Context, sess *agentv1alpha1.AgentSession)
 
 // processReads drives UNANSWERED user.messages: answered = a correlated
 // reply/result/alias landed AND every planned toolUse has a stored result
-// (§11). Identical-text runs dispatch one turn; scanning runs even at limits.
+// (§11). The create-session wake pair dispatches one turn; scanning runs even
+// at limits.
 func (l *Loop) processReads(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState, after int64) error {
 	var pending []events.Event
 	for {
@@ -464,14 +467,11 @@ func (l *Loop) processReads(ctx context.Context, sess *agentv1alpha1.AgentSessio
 	for i := 0; i < len(pending); i++ {
 		ev := pending[i]
 		text := messageText(ev.Payload)
-		// Consecutive identical-text run (the replaySeq collapse rule): one
-		// turn per run, the other members alias to the driven trigger.
-		j := i
-		for text != "" && j+1 < len(pending) && messageText(pending[j+1].Payload) == text {
-			j++
-		}
-		if j > i {
-			if err := l.dispatchRun(ctx, sess, streamKey, st, pending[i:j+1]); err != nil {
+		// The create-session initial/task pair (identical text AND paired wake
+		// identities) dispatches one turn; distinct tasks drive independently.
+		if text != "" && i+1 < len(pending) && messageText(pending[i+1].Payload) == text &&
+			pairedWakes(sess, ev, pending[i+1]) {
+			if err := l.dispatchRun(ctx, sess, streamKey, st, pending[i:i+2]); err != nil {
 				if errors.Is(err, errTurnPaused) {
 					return err
 				}
@@ -480,16 +480,18 @@ func (l *Loop) processReads(ctx context.Context, sess *agentv1alpha1.AgentSessio
 				}
 				return err
 			}
-			i = j
+			i++
 			continue
 		}
 		if st.answered(ev.EventID) {
-			st.lastTrigger, st.lastText = ev.EventID, text
+			st.lastWake = ev
 			continue // the turn's reply and every planned tool result landed
 		}
-		if text != "" && text == st.lastText && st.lastTrigger != "" && st.answered(st.lastTrigger) {
-			// Duplicate of the last driven trigger (backfill after a live turn).
-			if err := l.appendAlias(ctx, sess, streamKey, st, ev.EventID, st.lastTrigger); err != nil {
+		if text != "" && text == messageText(st.lastWake.Payload) &&
+			st.lastWake.EventID != "" && st.answered(st.lastWake.EventID) &&
+			pairedWakes(sess, ev, st.lastWake) {
+			// Paired duplicate of the last driven trigger (backfill after a live turn).
+			if err := l.appendAlias(ctx, sess, streamKey, st, ev.EventID, st.lastWake.EventID); err != nil {
 				if errors.Is(err, errBudgetExhausted) {
 					return nil // the caller's expired check completes gracefully
 				}
@@ -509,14 +511,31 @@ func (l *Loop) processReads(ctx context.Context, sess *agentv1alpha1.AgentSessio
 			}
 			return err
 		}
-		st.lastTrigger, st.lastText = ev.EventID, text
+		st.lastWake = ev
 	}
 	return nil
 }
 
-// dispatchRun drives one identical-text run: the driver is the last member
-// with a real answer, else a resumable stored-plan holder, else an in-run
-// alias target, else the LAST. Other unanswered members alias to it.
+// taskSessionLabel links a create-session session back to its task; mirrors
+// the label pkg/task sets on <task>-sess.
+const taskSessionLabel = "agent.managed.io/task"
+
+// pairedWakes reports whether a and b are the create-session duplicate pair:
+// this session's initial:<UID> enqueue and its creating task's task:<UID> wake
+// (correlationId = the session's task label). Distinct tasks never pair.
+func pairedWakes(sess *agentv1alpha1.AgentSession, a, b events.Event) bool {
+	initial, task := a, b
+	if initial.IdempotencyKey != "initial:"+string(sess.UID) {
+		initial, task = task, initial
+	}
+	return initial.IdempotencyKey == "initial:"+string(sess.UID) &&
+		strings.HasPrefix(task.IdempotencyKey, "task:") &&
+		task.CorrelationID != "" && task.CorrelationID == sess.Labels[taskSessionLabel]
+}
+
+// dispatchRun drives one create-session wake pair: the driver is the last
+// member with a real answer, else a resumable stored-plan holder, else an
+// in-run alias target, else the LAST. The other member aliases to it.
 func (l *Loop) dispatchRun(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState, run []events.Event) error {
 	driver := run[len(run)-1]
 	realAnswered := false
@@ -554,7 +573,7 @@ func (l *Loop) dispatchRun(ctx context.Context, sess *agentv1alpha1.AgentSession
 			return err
 		}
 	}
-	st.lastTrigger, st.lastText = driver.EventID, messageText(run[0].Payload)
+	st.lastWake = driver
 	if st.answered(driver.EventID) {
 		return nil
 	}
@@ -1062,7 +1081,9 @@ func (l *Loop) postTool(ctx context.Context, sess *agentv1alpha1.AgentSession, t
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Idempotency-Key", tu.ID)
-	setToolAuth(req, entry)
+	if err := setToolAuth(req, entry); err != nil {
+		return nil, err
+	}
 	resp, err := l.toolHTTP().Do(req)
 	if err != nil {
 		return nil, err
@@ -1079,15 +1100,20 @@ func (l *Loop) postTool(ctx context.Context, sess *agentv1alpha1.AgentSession, t
 }
 
 // setToolAuth attaches the bearer token from the tool's secret-projected env
-// at call time. Env is static per container: rotating the secret value needs
-// a Pod restart (the config-hash rolls on ref changes only).
-func setToolAuth(req *http.Request, entry *ToolEntry) {
+// at call time (rotating the value needs a Pod restart). The token never rides
+// plaintext: non-https non-loopback endpoints are refused before sending.
+func setToolAuth(req *http.Request, entry *ToolEntry) error {
 	if entry.AuthEnv == "" {
-		return
+		return nil
+	}
+	u, err := url.Parse(entry.Endpoint)
+	if err != nil || !modeladapter.SecureForCredentials(u) {
+		return fmt.Errorf("tool %s endpoint must use https (or loopback) when authEnv is set", entry.Name)
 	}
 	if tok := os.Getenv(entry.AuthEnv); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
+	return nil
 }
 
 // postMCPTool dispatches one JSON-RPC tools/call request. Protocol errors
@@ -1106,7 +1132,9 @@ func (l *Loop) postMCPTool(ctx context.Context, entry *ToolEntry, name string, a
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Idempotency-Key", toolUseID)
-	setToolAuth(req, entry)
+	if err := setToolAuth(req, entry); err != nil {
+		return nil, err
+	}
 	resp, err := l.toolHTTP().Do(req)
 	if err != nil {
 		return nil, err
@@ -1156,7 +1184,21 @@ func (l *Loop) postMCPTool(ctx context.Context, entry *ToolEntry, name string, a
 
 func (l *Loop) toolHTTP() *http.Client {
 	if l.toolClient == nil {
-		l.toolClient = &http.Client{Timeout: toolCallTimeout}
+		l.toolClient = &http.Client{
+			Timeout: toolCallTimeout,
+			// Refuse credentialed plaintext redirect hops (https→http); keep
+			// Go's default ten-redirect limit (the override removes it). via[0]
+			// carries the original auth header (Go strips it on cross-host hops).
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 10 {
+					return fmt.Errorf("stopped after 10 redirects")
+				}
+				if len(via) > 0 && via[0].Header.Get("Authorization") != "" && !modeladapter.SecureForCredentials(req.URL) {
+					return fmt.Errorf("refusing redirect to %q: the tool bearer token must not travel over plaintext", req.URL)
+				}
+				return nil
+			},
+		}
 	}
 	return l.toolClient
 }

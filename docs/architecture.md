@@ -1210,9 +1210,9 @@ enumeration).
   (whole input verbatim otherwise). The session controller also enqueues
   `input.initialMessage` as `user.message` (key `initial:<UID>`) at first
   Running, so both the `task:<UID>` and `initial:<UID>` messages exist;
-  the harness dispatches consecutive identical-text wakes as ONE turn and
-  aliases the duplicates (§11 Wake dedup), so a sync create-session task
-  resolves its reply even at `maxTurns=1`.
+  the harness dispatches this paired `initial:<UID>`/`task:<UID>` wake as ONE
+  turn and aliases the duplicate (§11 Wake dedup), so a sync create-session
+  task resolves its reply even at `maxTurns=1`.
 - `interrupt` appends `session.interrupted` (key `interrupt:<UID>`) and sets
   desiredState=Paused (conflict-retried); the harness observes either signal
   mid-turn and cancels the in-flight model call (§11). Gate: Running or Paused
@@ -1348,19 +1348,23 @@ is the test gateway).
   eventId) when text is non-empty. When the response requests tools, a
   `tool.call.planned` event carrying the full outcome lands first (restart
   semantics above). Appends retry with backoff; the idempotency keys dedupe.
-- **Wake dedup**: consecutive identical-text user messages (a create-session
-  task's `task:<UID>` and the controller's `initial:<UID>` enqueue the same
-  prompt) dispatch ONE turn. A duplicate of an already-answered trigger is
-  never driven: the harness appends `user.message.aliased` (internal, key
+- **Wake dedup**: only the create-session duplicate pair aliases — the
+  session's `initial:<UID>` enqueue and its creating task's `task:<UID>` wake
+  with identical text, identified by the idempotency keys plus the task
+  wake's correlationId matching the session's `agent.managed.io/task` label.
+  Distinct tasks with identical text are independent work: each drives its
+  own turn and owns its reply. The pair dispatches ONE turn; a duplicate of
+  an already-answered trigger is never driven: the harness appends
+  `user.message.aliased` (internal, key
   `harness-aliased:<UID>:<dupEventID>`, correlationId = the duplicate's
   eventId, payload `{aliasOf: drivenEventID}`); the alias marks the duplicate
   answered on restart and its key dedupes re-appends. Catch-up with both
   unanswered drives the LAST message (the task correlation wins) and aliases
-  the earlier ones — unless an earlier member holds a resumable stored tool
+  the earlier one — unless it holds a resumable stored tool
   plan: that trigger drives so its remaining tools resume (restart semantics
   above) and the fresh duplicate aliases to it. The backfill sweep also runs
-  at the turn-limit exit, so a `maxTurns=1` initial wake still aliases a task
-  append that landed mid-turn.
+  at the turn-limit exit, so a `maxTurns=1` initial wake still aliases its
+  paired task append that landed mid-turn.
   Sync waiters follow aliases (chains included, cycle-guarded) to the driven
   trigger's first correlated reply — the legacy dispatch path never waits
   here. A duplicate appended only after the harness exited at its limit is
@@ -1393,7 +1397,11 @@ is the test gateway).
   next user message; the model's own reply text stays in context ahead of
   the feedback. The result payload carries the full result/error plus a
   bounded `summary` (256 runes, `...`-truncated). Configured tools are
-  approval-free; approval events are not produced. Unknown tools and HTTP
+  approval-free; approval events are not produced. The `authEnv` bearer
+  follows the model-key transport rule: https only (loopback HTTP exempt for
+  local mocks); a plaintext endpoint is refused before sending (a tool
+  failure, never an unauthenticated fallback) and credentialed https→http
+  redirect hops are refused. Unknown tools and HTTP
   failures feed an error result back instead of aborting. The loop runs
   until the model replies without tools or a limit is hit. Within a turn
   the tool context is in-memory; across turns replay carries user/assistant
@@ -1460,8 +1468,8 @@ name/endpoint/provider/parameters, tools, harness limits,
 API key is env-only via `AGENT_MODEL_API_KEY` from `model.apiKeySecretRef`, and
 each tool `authSecretRef` projects an `AGENT_TOOL_AUTH_<NAME>` secretKeyRef env
 (the config carries the env name as `authEnv`; the loop sends it as
-`Authorization: Bearer` on REST and MCP calls — kubelet resolves the secret, no
-operator secret-read RBAC)). All
+`Authorization: Bearer` on REST and MCP calls over https only, loopback HTTP
+exempt — kubelet resolves the secret, no operator secret-read RBAC)). All
 children carry a session controller ownerRef (cascade GC) and an
 `agent.managed.io/managed-by=harnessctrl` label; child cleanup is UID-checked
 and only removes marked children, so a same-named replacement's adopted
