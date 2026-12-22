@@ -59,10 +59,10 @@ func (f *loopFixture) runToCheckpoint(t *testing.T, cfg Config, turn int32) {
 
 func TestCheckpointEveryNTurns(t *testing.T) {
 	f := newLoopFixture(t, mockllm.Script{Text: "one"}, mockllm.Script{Text: "two"})
-	f.appendUser(t, "first")
+	firstID := f.appendUser(t, "first")
 	f.run(t, f.loop(Config{Harness: Limits{CheckpointEveryTurns: 1}}))
 	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 1 })
-	f.appendUser(t, "second")
+	secondID := f.appendUser(t, "second")
 	// The checkpoint write precedes its harness.checkpointed append: wait for
 	// the notification too, or the count assertion races the append.
 	waitFor(t, func() bool {
@@ -82,6 +82,8 @@ func TestCheckpointEveryNTurns(t *testing.T) {
 		{Role: "user", Content: "second"},
 		{Role: "assistant", Content: "two"},
 	}, cs.Messages)
+	require.Equal(t, []TriggerRef{{Index: 0, EventID: firstID}, {Index: 2, EventID: secondID}}, cs.Triggers,
+		"trigger metadata maps user messages to their triggering EventIDs")
 
 	ck := f.eventsOfType(t, events.TypeHarnessCheckpointed)
 	require.Len(t, ck, 2)
@@ -204,6 +206,12 @@ func TestRecoveryCorruptCheckpointFreshStart(t *testing.T) {
 		{"null state", 1, json.RawMessage(`null`)},
 		{"mismatched sequence", 5, json.RawMessage(`{"messages":[{"role":"user","content":"hi"}],"turns":1,"sequence":1}`)},
 		{"turns without messages", 1, json.RawMessage(`{"messages":[],"turns":2,"sequence":1}`)},
+		{"trigger index out of range", 1, json.RawMessage(`{"messages":[{"role":"user","content":"hi"}],"turns":1,"sequence":1,"triggers":[{"index":1,"eventId":"e1"}]}`)},
+		{"negative trigger index", 1, json.RawMessage(`{"messages":[{"role":"user","content":"hi"}],"turns":1,"sequence":1,"triggers":[{"index":-1,"eventId":"e1"}]}`)},
+		{"trigger on assistant message", 1, json.RawMessage(`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"r"}],"turns":1,"sequence":1,"triggers":[{"index":1,"eventId":"e1"}]}`)},
+		{"empty trigger eventId", 1, json.RawMessage(`{"messages":[{"role":"user","content":"hi"}],"turns":1,"sequence":1,"triggers":[{"index":0,"eventId":""}]}`)},
+		{"duplicate trigger index", 1, json.RawMessage(`{"messages":[{"role":"user","content":"hi"}],"turns":1,"sequence":1,"triggers":[{"index":0,"eventId":"e1"},{"index":0,"eventId":"e2"}]}`)},
+		{"duplicate trigger eventId", 1, json.RawMessage(`{"messages":[{"role":"user","content":"hi"},{"role":"user","content":"yo"}],"turns":1,"sequence":1,"triggers":[{"index":0,"eventId":"e1"},{"index":1,"eventId":"e1"}]}`)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

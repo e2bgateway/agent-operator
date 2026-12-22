@@ -37,27 +37,52 @@ const defaultRecoveryAttempts = 5
 // (ckpt_<UID>_<phase>) in the legacy latest-wins slot.
 const harnessCheckpointPrefix = "harness_"
 
+// TriggerRef maps a user-role message index in the collapsed checkpoint
+// Messages to the user.message EventID that triggered it.
+type TriggerRef struct {
+	Index   int    `json:"index"`
+	EventID string `json:"eventId"`
+}
+
 // conversationState is the serialized checkpoint payload: the conversation
-// prefix, the turn count and the event sequence it covers.
+// prefix, the turn count and the event sequence it covers. Triggers is
+// optional; absent metadata marks a legacy checkpoint.
 type conversationState struct {
 	Messages []modeladapter.Message `json:"messages"`
 	Turns    int32                  `json:"turns"`
 	Sequence int64                  `json:"sequence"`
+	Triggers []TriggerRef           `json:"triggers,omitempty"`
 }
 
 func harnessCheckpointID(uid string, turn int32) string {
 	return fmt.Sprintf("%s%s_%d", harnessCheckpointPrefix, uid, turn)
 }
 
+// validTriggers checks trigger metadata: in-range indices on user-role
+// messages with non-empty, unique EventIDs. Absent metadata is legacy-valid.
+func validTriggers(cs conversationState) bool {
+	seenIdx := make(map[int]bool, len(cs.Triggers))
+	seenID := make(map[string]bool, len(cs.Triggers))
+	for _, tr := range cs.Triggers {
+		if tr.Index < 0 || tr.Index >= len(cs.Messages) || cs.Messages[tr.Index].Role != "user" ||
+			tr.EventID == "" || seenIdx[tr.Index] || seenID[tr.EventID] {
+			return false
+		}
+		seenIdx[tr.Index] = true
+		seenID[tr.EventID] = true
+	}
+	return true
+}
+
 // saveCheckpoint snapshots the full conversation (latest-wins
 // harness_<UID>_<turn>) and emits harness.checkpointed (internal). The
 // checkpoint write is single-attempt: a failure aborts the turn (restart re-drives).
 func (l *Loop) saveCheckpoint(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState) error {
-	msgs, seq, err := l.replaySeq(ctx, streamKey, st, 0)
+	msgs, seq, triggers, err := l.replaySeq(ctx, streamKey, st, 0)
 	if err != nil {
 		return err
 	}
-	state, err := json.Marshal(conversationState{Messages: msgs, Turns: st.turns, Sequence: seq})
+	state, err := json.Marshal(conversationState{Messages: msgs, Turns: st.turns, Sequence: seq, Triggers: triggers})
 	if err != nil {
 		return fmt.Errorf("marshal checkpoint state: %w", err)
 	}
@@ -101,7 +126,7 @@ func (l *Loop) recover(ctx context.Context, sess *agentv1alpha1.AgentSession, st
 	// Legitimate checkpoints carry cs.Sequence == cp.Sequence (both from
 	// replaySeq); a mismatch (or null State) would silently truncate history.
 	if err == nil && (cs.Turns < 0 || cs.Sequence < 0 || cp.Sequence < 0 ||
-		cs.Sequence != cp.Sequence || (cs.Turns > 0 && len(cs.Messages) == 0)) {
+		cs.Sequence != cp.Sequence || (cs.Turns > 0 && len(cs.Messages) == 0) || !validTriggers(cs)) {
 		err = fmt.Errorf("invalid checkpoint state (turns=%d, stateSequence=%d, checkpointSequence=%d)",
 			cs.Turns, cs.Sequence, cp.Sequence)
 	}
@@ -130,6 +155,13 @@ func (l *Loop) recover(ctx context.Context, sess *agentv1alpha1.AgentSession, st
 	st.conv = cs.Messages
 	st.convBase = cp.Sequence
 	st.turns = cs.Turns
+	st.convThreads = nil
+	if len(cs.Triggers) > 0 {
+		st.convThreads = make(map[string]int, len(cs.Triggers))
+		for _, tr := range cs.Triggers {
+			st.convThreads[tr.EventID] = tr.Index
+		}
+	}
 	st.lastSeq = max(st.lastSeq, cp.Sequence)
 	uid := string(sess.UID)
 	// The key carries the checkpoint sequence: after a new checkpoint resets

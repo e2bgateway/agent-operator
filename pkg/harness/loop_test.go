@@ -880,6 +880,133 @@ func TestReplayCollapsesDuplicateAcrossCheckpointPrefix(t *testing.T) {
 		"the prefix's last user message collapses the identical replayed one")
 }
 
+func (f *loopFixture) appendAssistant(t *testing.T, correlationID, text string) string {
+	t.Helper()
+	payload, err := json.Marshal(map[string]string{"message": text})
+	require.NoError(t, err)
+	id, err := f.store.Append(context.Background(), testStreamKey, events.Event{
+		Type: events.TypeAssistantMessage, Producer: producer, CorrelationID: correlationID,
+		Visibility: events.VisibilityUser, Payload: payload,
+	})
+	require.NoError(t, err)
+	return id
+}
+
+// A reply correlated to a PREFIX (pre-checkpoint) user message must attach at
+// the prefix position after recovery, not at the conversation tail.
+func TestReplayAttachesReplyToPrefixTrigger(t *testing.T) {
+	f := newLoopFixture(t)
+	for range 5 {
+		_, err := f.store.Append(context.Background(), testStreamKey, events.Event{
+			Type: events.TypeHarnessStarted, Producer: producer, Visibility: events.VisibilityInternal,
+		})
+		require.NoError(t, err)
+	}
+	f.appendUser(t, "B")                   // sequence 6, after convBase
+	f.appendAssistant(t, "ev-a", "late A") // sequence 7, correlated to the prefix trigger
+	l := f.loop(Config{})
+	st := &runState{
+		conv: []modeladapter.Message{
+			{Role: "user", Content: "A"},
+			{Role: "assistant", Content: "reply A"},
+		},
+		convBase:    5,
+		convThreads: map[string]int{"ev-a": 0},
+	}
+	msgs, err := l.replay(context.Background(), testStreamKey, st, 0)
+	require.NoError(t, err)
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "A"},
+		{Role: "assistant", Content: "reply A"},
+		{Role: "assistant", Content: "late A"},
+		{Role: "user", Content: "B"},
+	}, msgs, "the late reply attaches to the prefix trigger, ahead of the newer user message")
+}
+
+// Legacy checkpoints carry no trigger metadata: prefix-correlated replies
+// keep the historical tail placement (byte-identical degradation).
+func TestReplayPrefixWithoutTriggersKeepsTail(t *testing.T) {
+	f := newLoopFixture(t)
+	for range 5 {
+		_, err := f.store.Append(context.Background(), testStreamKey, events.Event{
+			Type: events.TypeHarnessStarted, Producer: producer, Visibility: events.VisibilityInternal,
+		})
+		require.NoError(t, err)
+	}
+	f.appendUser(t, "B")
+	f.appendAssistant(t, "ev-a", "late A")
+	l := f.loop(Config{})
+	st := &runState{
+		conv: []modeladapter.Message{
+			{Role: "user", Content: "A"},
+			{Role: "assistant", Content: "reply A"},
+		},
+		convBase: 5,
+	}
+	msgs, err := l.replay(context.Background(), testStreamKey, st, 0)
+	require.NoError(t, err)
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "A"},
+		{Role: "assistant", Content: "reply A"},
+		{Role: "user", Content: "B"},
+		{Role: "assistant", Content: "late A"},
+	}, msgs, "without trigger metadata the reply keeps the legacy tail placement")
+}
+
+// With no post-boundary correlated replies, regrouping the prefix must leave
+// the model context byte-identical (including standalone assistant entries).
+func TestReplayPrefixOrderUnchangedWithoutCorrelatedReplies(t *testing.T) {
+	f := newLoopFixture(t)
+	for range 5 {
+		_, err := f.store.Append(context.Background(), testStreamKey, events.Event{
+			Type: events.TypeHarnessStarted, Producer: producer, Visibility: events.VisibilityInternal,
+		})
+		require.NoError(t, err)
+	}
+	f.appendUser(t, "C") // sequence 6, no correlated replies after the boundary
+	l := f.loop(Config{})
+	st := &runState{
+		conv: []modeladapter.Message{
+			{Role: "user", Content: "A"},
+			{Role: "assistant", Content: "reply A"},
+			{Role: "assistant", Content: "orphan"},
+			{Role: "user", Content: "B"},
+		},
+		convBase:    5,
+		convThreads: map[string]int{"ev-a": 0, "ev-b": 3},
+	}
+	msgs, err := l.replay(context.Background(), testStreamKey, st, 0)
+	require.NoError(t, err)
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "A"},
+		{Role: "assistant", Content: "reply A"},
+		{Role: "assistant", Content: "orphan"},
+		{Role: "user", Content: "B"},
+		{Role: "user", Content: "C"},
+	}, msgs, "prefix order is unchanged when no reply correlates across the boundary")
+}
+
+// Trigger indices returned for checkpointing map to the COLLAPSED message
+// list: a deduped duplicate user message must not shift later indices.
+func TestReplaySeqTriggersFollowCollapse(t *testing.T) {
+	f := newLoopFixture(t)
+	id1 := f.appendUser(t, "hi")
+	f.appendUser(t, "hi") // consecutive duplicate collapses
+	f.appendAssistant(t, id1, "r")
+	id3 := f.appendUser(t, "next")
+	l := f.loop(Config{})
+	msgs, seq, triggers, err := l.replaySeq(context.Background(), testStreamKey, &runState{}, 0)
+	require.NoError(t, err)
+	require.Equal(t, int64(4), seq)
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "hi"},
+		{Role: "assistant", Content: "r"},
+		{Role: "user", Content: "next"},
+	}, msgs)
+	require.Equal(t, []TriggerRef{{Index: 0, EventID: id1}, {Index: 2, EventID: id3}}, triggers,
+		"trigger indices map to the collapsed message list")
+}
+
 // TestReplayBoundedToTrigger: a turn's replay stops at its triggering message —
 // a later unanswered user message is excluded from the current turn's context
 // (it still gets its own turn), while the recovered prefix is preserved.
@@ -1297,4 +1424,91 @@ func TestRestartMidTurnCorrelation(t *testing.T) {
 	require.NotEqual(t, aID, msgs[0].CorrelationID)
 	require.Equal(t, "harness-assistant:uid-s1:2", msgs[0].IdempotencyKey)
 	require.Equal(t, int32(1), toolCalls.Load(), "answered tool must not be re-POSTed")
+}
+
+// failTurnCheckpoint fails one checkpoint write, simulating a crash after the
+// turn's reply landed but before its checkpoint was stored.
+type failTurnCheckpoint struct {
+	events.EventStore
+	failID string
+}
+
+func (s *failTurnCheckpoint) CreateCheckpoint(ctx context.Context, sessionID string, cp events.Checkpoint) error {
+	if cp.CheckpointID == s.failID {
+		return errors.New("store down")
+	}
+	return s.EventStore.CreateCheckpoint(ctx, sessionID, cp)
+}
+
+// TestRestartAttachesLateReplyAcrossCheckpoint crashes turn A after its
+// follow-up reply landed but before the turn-2 checkpoint, with user B
+// appended mid-turn and a turn-1 checkpoint on disk: after restart the late
+// reply (correlated to A) must sit at A's prefix position in B's model
+// context, not at the tail.
+func TestRestartAttachesLateReplyAcrossCheckpoint(t *testing.T) {
+	f := newLoopFixture(t,
+		mockllm.Script{Text: "working", ToolUses: []modeladapter.ToolUse{
+			{ID: "tu1", Name: "echo", Input: json.RawMessage(`{}`)},
+		}},
+		mockllm.Script{Text: "final A"},
+		mockllm.Script{Text: "reply B"},
+	)
+	toolSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(toolSrv.Close)
+
+	// Hold the follow-up model call so user B lands BEFORE the late reply.
+	release := make(chan struct{})
+	unblock := releaseOnce(release)
+	var calls atomic.Int32
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/messages" && calls.Add(1) == 2 {
+			<-release
+		}
+		f.llm.ServeHTTP(w, r)
+	}))
+	t.Cleanup(llmSrv.Close)
+	t.Cleanup(unblock) // LIFO: release before Close so Close never waits on a gated call
+	f.llmURL = llmSrv.URL
+
+	cfg := Config{
+		Harness: Limits{CheckpointEveryTurns: 1},
+		Tools:   []ToolEntry{{Name: "echo", Endpoint: toolSrv.URL}},
+	}
+	aID := f.appendUser(t, "message A")
+	l1 := f.loop(cfg)
+	l1.Store = &failTurnCheckpoint{EventStore: f.store, failID: harnessCheckpointID("uid-s1", 2)}
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	t.Cleanup(cancel1)
+	done1 := make(chan error, 1)
+	go func() { done1 <- l1.Run(ctx1) }()
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeToolCallResult)) == 1 })
+	bID := f.appendUser(t, "message B")
+	unblock()
+	select {
+	case err := <-done1:
+		require.Error(t, err, "the failed turn-2 checkpoint aborts the run")
+	case <-time.After(5 * time.Second):
+		t.Fatal("first run did not exit")
+	}
+	msgs := f.eventsOfType(t, events.TypeAssistantMessage)
+	require.Len(t, msgs, 2) // working + final A
+	require.Equal(t, aID, msgs[1].CorrelationID)
+
+	f.run(t, f.loop(cfg))
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 3 })
+	msgs = f.eventsOfType(t, events.TypeAssistantMessage)
+	require.Equal(t, "reply B", payloadString(t, msgs[2], "message"))
+	require.Equal(t, bID, msgs[2].CorrelationID)
+	require.Equal(t, "harness-assistant:uid-s1:3", msgs[2].IdempotencyKey)
+	reqs := f.llm.Requests()
+	require.Len(t, reqs, 3)
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "message A"},
+		{Role: "assistant", Content: "working"},
+		{Role: "assistant", Content: "final A"},
+		{Role: "user", Content: "message B"},
+	}, reqs[2].Messages, "the late reply correlated to A attaches at the prefix position, not the tail")
 }

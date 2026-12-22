@@ -98,10 +98,13 @@ type runState struct {
 	activeSince time.Time
 	paused      bool
 	// conv/convBase carry a recovered conversation prefix and the sequence it
-	// covers; replay reads events after convBase and prepends conv. Both are
+	// covers; replay reads events after convBase and prepends conv. All are
 	// zero/nil on a fresh start, leaving replay byte-identical.
 	conv     []modeladapter.Message
 	convBase int64
+	// convThreads maps a prefix user message's triggering EventID to its
+	// index in conv, so post-boundary replies attach at the prefix position.
+	convThreads map[string]int
 }
 
 func (st *runState) pause() {
@@ -610,16 +613,15 @@ func (l *Loop) appendTurnEvents(ctx context.Context, sess *agentv1alpha1.AgentSe
 // collapse (task:<UID> + initial:<UID> can enqueue the same prompt twice).
 // upTo > 0 bounds the replay at the triggering message's sequence.
 func (l *Loop) replay(ctx context.Context, streamKey string, st *runState, upTo int64) ([]modeladapter.Message, error) {
-	msgs, _, err := l.replaySeq(ctx, streamKey, st, upTo)
+	msgs, _, _, err := l.replaySeq(ctx, streamKey, st, upTo)
 	return msgs, err
 }
 
 // replaySeq rebuilds the conversation (recovered prefix prepended, later events
-// replayed; prefix-correlated replies land at the tail) and returns the highest
-// sequence covered. upTo > 0 bounds context to the trigger message; 0 is unbounded.
-func (l *Loop) replaySeq(ctx context.Context, streamKey string, st *runState, upTo int64) ([]modeladapter.Message, int64, error) {
-	var entries [][]modeladapter.Message
-	threads := make(map[string]int)
+// replayed) and returns the highest sequence covered plus the trigger mapping
+// of the collapsed list. upTo > 0 bounds context to the trigger message; 0 is unbounded.
+func (l *Loop) replaySeq(ctx context.Context, streamKey string, st *runState, upTo int64) ([]modeladapter.Message, int64, []TriggerRef, error) {
+	entries, threads := prefixEntries(st.conv, st.convThreads)
 	excluded := make(map[string]bool)
 	var lastUser string
 	// Seed the duplicate collapse from the recovered prefix so an identical
@@ -632,7 +634,7 @@ func (l *Loop) replaySeq(ctx context.Context, streamKey string, st *runState, up
 	for {
 		evs, err := l.Store.Read(ctx, streamKey, after, replayPageSize)
 		if err != nil {
-			return nil, 0, fmt.Errorf("replay session events: %w", err)
+			return nil, 0, nil, fmt.Errorf("replay session events: %w", err)
 		}
 		if len(evs) == 0 {
 			break
@@ -675,11 +677,45 @@ func (l *Loop) replaySeq(ctx context.Context, streamKey string, st *runState, up
 			break
 		}
 	}
-	msgs := append([]modeladapter.Message(nil), st.conv...)
-	for _, e := range entries {
+	entryID := make(map[int]string, len(threads))
+	for id, idx := range threads {
+		entryID[idx] = id
+	}
+	var msgs []modeladapter.Message
+	var triggers []TriggerRef
+	for i, e := range entries {
+		if id, ok := entryID[i]; ok && e[0].Role == "user" {
+			triggers = append(triggers, TriggerRef{Index: len(msgs), EventID: id})
+		}
 		msgs = append(msgs, e...)
 	}
-	return msgs, maxSeq, nil
+	return msgs, maxSeq, triggers, nil
+}
+
+// prefixEntries regroups the flat recovered prefix into replay entries (a
+// user message leads an entry; assistants join a user-led entry or stand
+// alone) and remaps trigger indices from message positions to entry positions.
+func prefixEntries(conv []modeladapter.Message, convThreads map[string]int) ([][]modeladapter.Message, map[string]int) {
+	var entries [][]modeladapter.Message
+	entryOf := make(map[int]int)
+	flat := 0
+	for _, m := range conv {
+		if m.Role == "user" || len(entries) == 0 || entries[len(entries)-1][0].Role != "user" {
+			entryOf[flat] = len(entries)
+			entries = append(entries, []modeladapter.Message{m})
+		} else {
+			last := len(entries) - 1
+			entries[last] = append(entries[last], m)
+		}
+		flat++
+	}
+	threads := make(map[string]int, len(convThreads))
+	for id, idx := range convThreads {
+		if ei, ok := entryOf[idx]; ok {
+			threads[id] = ei
+		}
+	}
+	return entries, threads
 }
 
 // messageText extracts text from a {"message":...} or {"prompt":...} payload.
