@@ -274,17 +274,11 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 			}
 			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 		}
-		// The CM is written only here, with no Pod live: it must always match
-		// the config the running Pod loaded, so a quota-deferred roll never
-		// advances the file past the Pod's recorded policy-state. A roll's
-		// recreate re-enters this path and advances CM + Pod + state together.
-		cm := &corev1.ConfigMap{Name: ConfigMapName(s), Namespace: s.Namespace}
-		if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, cm, func() error {
-			cm.Labels = map[string]string{SessionLabel: s.Name}
-			markManaged(cm)
-			cm.Data = map[string]string{"config.yaml": string(data)}
-			return controllerutil.SetControllerReference(s, cm, r.Scheme)
-		}); err != nil {
+		// The CM is written with no Pod live: it must always match the config
+		// the running Pod loaded, so a quota-deferred roll never advances the
+		// file past the Pod's recorded policy-state. A roll's recreate re-enters
+		// this path and advances CM + Pod + state together.
+		if err := r.reconcileConfigMap(ctx, s, data); err != nil {
 			return ctrl.Result{}, err
 		}
 		pod := BuildPod(s, a, tools, opts, image, r.EventAPIURL, defaultPeerLabelKey, eventapi.HarnessPeerName)
@@ -357,16 +351,38 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 		if err := r.deletePod(ctx, types.NamespacedName{Name: s.Name, Namespace: s.Namespace}, s.UID); err != nil {
 			return ctrl.Result{}, err
 		}
-	} else if live.Annotations[policyHashAnnotation] != "" && live.Annotations[policyHashAnnotation] != polHash {
-		// Policy edit with the rendered config unchanged: the CM defers with
-		// the roll, so a config-hash match means the loaded config equals the
-		// current rendering, which obeys the policy by construction. Record
-		// the new fingerprint without a roll; "" keeps the drop-once convention.
-		if err := r.refreshPolicyHash(ctx, &live, polHash); err != nil {
+	} else {
+		// Config matches: the rendered data equals the config the Pod loaded,
+		// so reconciling the CM (recreating an externally deleted one) cannot
+		// advance past the Pod's recorded policy-state.
+		if live.Annotations[policyHashAnnotation] != "" && live.Annotations[policyHashAnnotation] != polHash {
+			// Policy edit with the rendered config unchanged: the loaded config
+			// equals the current rendering, which obeys the policy by
+			// construction. Record the new fingerprint without a roll; "" keeps
+			// the drop-once convention.
+			if err := r.refreshPolicyHash(ctx, &live, polHash); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		if err := r.reconcileConfigMap(ctx, s, data); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
 	return ctrl.Result{}, r.clearQuotaCondition(ctx, s)
+}
+
+// reconcileConfigMap creates or repairs the managed config ConfigMap. Call
+// only when data equals the config the live Pod loaded (creation path or
+// config-hash-match keep), never on a quota-deferred roll.
+func (r *Reconciler) reconcileConfigMap(ctx context.Context, s *agentv1alpha1.AgentSession, data []byte) error {
+	cm := &corev1.ConfigMap{Name: ConfigMapName(s), Namespace: s.Namespace}
+	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, cm, func() error {
+		cm.Labels = map[string]string{SessionLabel: s.Name}
+		markManaged(cm)
+		cm.Data = map[string]string{"config.yaml": string(data)}
+		return controllerutil.SetControllerReference(s, cm, r.Scheme)
+	})
+	return err
 }
 
 // syncHarnessFailed mirrors the harness Pod's crash-loop state onto the
