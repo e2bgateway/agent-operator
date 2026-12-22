@@ -842,7 +842,11 @@ against the same semantics.
   Rolling back across this schema change is a declared boundary: a pre-keyed
   harness reads only the legacy slot, which a later lifecycle anchor overwrites,
   so it starts fresh and cannot reconstruct retention-pruned history — drain
-  in-flight harness sessions first (unimplemented-features §Phase 3). Append
+  in-flight harness sessions first. The backfill's `ON CONFLICT DO NOTHING` also
+  leaves a base-era legacy update to an existing checkpoint ID un-copied over the
+  head-era keyed row on an upgrade retry, and a pre-continuation consumer treats
+  a budget-short Read page as end-of-history; both are upgrade/rollback ordering
+  boundaries (unimplemented-features §Phase 3). Append
   runs in a transaction with a per-session advisory lock serializing
   sequence assignment: seq = GREATEST(MAX(sequence), high-water)+1, and the
   high-water advances only on committed inserts — retention deletes never

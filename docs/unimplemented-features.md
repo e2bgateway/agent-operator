@@ -67,7 +67,27 @@ Still open within the harness surface (reserved fields or future work):
   require changing its latest-wins semantics (irreconcilable with anchors and
   the byte-identical legacy contract), so this is a declared boundary: drain or
   checkpoint in-flight harness sessions before rolling the event store/harness
-  back across the keyed-schema change.
+  back across the keyed-schema change. The same drain covers an upgrade retry:
+  the startup backfill copies the legacy latest into keyed history with
+  `ON CONFLICT DO NOTHING` (idempotent, so it cannot shadow a newer keyed write
+  with a re-inserted older row), so a base-era update to an existing checkpoint
+  ID in the legacy slot is not re-copied over the head-era keyed row — prefix
+  recovery would read the older keyed snapshot.
+- **Same-name session reuse deduplicates identical wakes**: create-session reuse
+  matches the task name and agent (not the task UID), and the harness pairs a
+  task wake with the session's initial wake by that name. A later same-name
+  task instance admitted to the still-running session with an identical prompt
+  can therefore alias to the earlier reply (idempotent-resubmission semantics)
+  rather than drive a fresh turn. A distinct task instance that needs fresh work
+  must use a distinct task/session name. UID-scoped pairing (recording the
+  creating task UID on the session) is the follow-up if per-instance freshness
+  is required.
+- **Short-page continuation across event-API upgrade**: a head event-API Read
+  can return a short page when the resolved-byte budget is reached, and head
+  consumers continue until an empty page. A pre-continuation consumer treats a
+  short page as end-of-history and can miss a wake or reply already in the
+  stream. Upgrade consumers with (or before) the event API, or drain in-flight
+  waits across the upgrade.
 
 ### Phase 4 — security enforcement
 
