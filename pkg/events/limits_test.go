@@ -209,6 +209,9 @@ type recordingObjectStore struct {
 	puts    []string
 	deletes []string
 	gets    atomic.Int64
+	// blockGet, when non-nil, stalls Get until closed (deterministic
+	// delivery gating for the Subscribe skip-on-full test).
+	blockGet chan struct{}
 }
 
 func (r *recordingObjectStore) Put(ctx context.Context, key string, data []byte) error {
@@ -217,6 +220,13 @@ func (r *recordingObjectStore) Put(ctx context.Context, key string, data []byte)
 }
 
 func (r *recordingObjectStore) Get(ctx context.Context, key string) ([]byte, error) {
+	if r.blockGet != nil {
+		select {
+		case <-r.blockGet:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	r.gets.Add(1)
 	return r.FilesystemObjectStore.Get(ctx, key)
 }
@@ -1070,12 +1080,35 @@ func TestLimitingStoreSubscribeResolvesAtDelivery(t *testing.T) {
 	requireClosed(t, ch)
 }
 
-// TestLimitingStoreSubscribeSkipOnFullBackfill: with a stalled consumer the
-// skip-on-full buffer drops deliveries WITHOUT resolving them, and the skipped
-// tail stays recoverable through cursor-based Read backfill (resolved).
+// subscribeProbeStore exposes the inner Subscribe channel so a test can wait
+// until the forwarder has received every event that entered it.
+type subscribeProbeStore struct {
+	EventStore
+	src <-chan Event
+}
+
+func (p *subscribeProbeStore) Subscribe(ctx context.Context, sessionID string, afterSequence int64) (<-chan Event, error) {
+	ch, err := p.EventStore.Subscribe(ctx, sessionID, afterSequence)
+	if err == nil {
+		p.src = ch
+	}
+	return ch, err
+}
+
+// TestLimitingStoreSubscribeSkipOnFullBackfill: delivery resolution is gated
+// AND the forwarder provably finishes before release, so overflow skips are
+// deterministic; skipped deliveries never resolve. Survivors are strictly
+// increasing (a skip can land mid-stream — contract); a comprehensive Read
+// from the stream start recovers every event, resolved.
 func TestLimitingStoreSubscribeSkipOnFullBackfill(t *testing.T) {
-	objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
-	s := NewLimitingStore(NewMemoryStore(), objects, 64)
+	// Gate delivery resolution so the stubs buffer PROVABLY fills and stays
+	// full while the forwarder processes every append: without the gate,
+	// concurrent delivery can keep up and no skip occurs, making "last < n"
+	// timing-dependent.
+	gate := make(chan struct{})
+	objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir()), blockGet: gate}
+	inner := &subscribeProbeStore{EventStore: NewMemoryStore()}
+	s := NewLimitingStore(inner, objects, 64)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
@@ -1088,33 +1121,71 @@ func TestLimitingStoreSubscribeSkipOnFullBackfill(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	// Full buffer, stalled consumer: skipped deliveries must not materialize
-	// payloads; only the delivery in flight may be resolved.
+	// Delivery is blocked at the first Get: the buffer fills and stays full,
+	// overflow attempts skip, and no payload resolution completes.
 	assert.LessOrEqual(t, objects.gets.Load(), int64(1), "skipped deliveries must not resolve payloads")
 
-	// Drain the surviving prefix until the buffer goes quiet.
+	// Wait until the forwarder received every event that entered the inner
+	// channel. It is sequential: receiving the last event means all earlier
+	// overflow attempts already ran against the full buffer (if the inner
+	// fan-out skipped instead, drops already happened). Only then are skips
+	// provable — releasing right after the append loop would race a lagging
+	// forwarder that admits the overflow once delivery starts draining.
+	deadline := time.Now().Add(10 * time.Second)
+	for len(inner.src) > 0 {
+		require.True(t, time.Now().Before(deadline), "forwarder did not drain the inner channel")
+		time.Sleep(time.Millisecond)
+	}
+
+	// Release delivery and drain the survivors. Skips can land mid-stream
+	// (inner fan-out or stubs layer), so survivors are strictly increasing,
+	// NOT contiguous, and the very last event may survive a mid-stream skip:
+	// the forwarder's final attempt can execute just after release, into a
+	// slot delivery freed. The skip proof is the delivered COUNT, not last.
+	close(gate)
 	var last int64
+	var delivered int
 drain:
 	for {
 		select {
 		case ev := <-ch:
-			require.Equal(t, last+1, ev.Sequence, "the surviving prefix is contiguous")
+			require.Greater(t, ev.Sequence, last, "deliveries are strictly increasing")
 			last = ev.Sequence
+			delivered++
 			assert.Contains(t, string(ev.Payload), strings.Repeat("x", 100), "delivered events are resolved")
+			assert.NotContains(t, string(ev.Payload), "$ref")
 		case <-time.After(200 * time.Millisecond):
 			break drain
 		}
 	}
-	require.Positive(t, last)
-	require.Less(t, last, int64(n), "skip-on-full must drop the overflow tail")
+	// While gated, the buffer fills and stays full (delivery holds at most
+	// one event in flight), so overflow attempts provably skip: at least the
+	// buffer survives, and fewer than n events deliver.
+	require.GreaterOrEqual(t, last, int64(subscriberBuffer), "the buffered prefix survives")
+	require.Less(t, delivered, n, "skip-on-full must drop overflow deliveries")
 
-	// Cursor-based backfill recovers every skipped delivery, resolved.
-	page, err := s.Read(ctx, "s1", last, 0)
-	require.NoError(t, err)
-	require.Len(t, page, n-int(last))
-	for i, ev := range page {
-		assert.Equal(t, last+int64(i)+1, ev.Sequence)
-		assert.Contains(t, string(ev.Payload), strings.Repeat("x", 100), "backfill must resolve the payload")
+	// The authoritative backfill is a comprehensive Read from the stream
+	// start (as the harness scans): Read-from-last would miss mid-stream
+	// skips. Page until a truly empty page; every event recovers resolved.
+	seen := make(map[int64]bool, n)
+	var after int64
+	for {
+		page, err := s.Read(ctx, "s1", after, 0)
+		require.NoError(t, err)
+		if len(page) == 0 {
+			break
+		}
+		for _, ev := range page {
+			require.Greater(t, ev.Sequence, after)
+			after = ev.Sequence
+			seen[ev.Sequence] = true
+			assert.Contains(t, string(ev.Payload), strings.Repeat("x", 100), "backfill must resolve the payload")
+			assert.NotContains(t, string(ev.Payload), "$ref")
+		}
+	}
+	require.Len(t, seen, n, "full Read backfill recovers every event")
+	for seq := int64(1); seq <= int64(n); seq++ {
+		require.True(t, seen[seq], "sequence %d must be recovered", seq)
 	}
 
 	cancel()
