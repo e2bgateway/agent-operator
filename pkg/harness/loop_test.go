@@ -538,6 +538,55 @@ func TestMCPToolDispatch(t *testing.T) {
 	require.Contains(t, reqs[1].Messages[len(reqs[1].Messages)-1].Content, `"echo":"ping"`)
 }
 
+// TestToolAuthBearer: a tool with AuthEnv sends Authorization: Bearer read
+// from the projected secret env at call time, on REST and MCP paths alike;
+// an empty env value sends no header.
+func TestToolAuthBearer(t *testing.T) {
+	cases := []struct {
+		name, kind, env, want string
+	}{
+		{"rest bearer", "http", "tok-123", "Bearer tok-123"},
+		{"mcp bearer", "mcp", "tok-123", "Bearer tok-123"},
+		{"rest empty env", "http", "", ""},
+		{"mcp empty env", "mcp", "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var auth []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				auth = append(auth, r.Header.Get("Authorization"))
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				if tc.kind == "mcp" {
+					_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok"}],"isError":false}}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			}))
+			t.Cleanup(srv.Close)
+			t.Setenv("AGENT_TOOL_AUTH_ECHO", tc.env)
+
+			f := newLoopFixture(t,
+				mockllm.Script{Text: "calling", ToolUses: []modeladapter.ToolUse{
+					{ID: "tu1", Name: "echo", Input: json.RawMessage(`{"text":"ping"}`)},
+				}},
+				mockllm.Script{Text: "done"},
+			)
+			f.appendUser(t, "use echo")
+			f.run(t, f.loop(Config{Tools: []ToolEntry{{
+				Name: "echo", Type: tc.kind, Endpoint: srv.URL, AuthEnv: "AGENT_TOOL_AUTH_ECHO",
+			}}}))
+
+			waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 2 })
+			mu.Lock()
+			defer mu.Unlock()
+			require.Equal(t, []string{tc.want}, auth)
+		})
+	}
+}
+
 // TestMCPToolPreservesLargeNumbers: tool arguments keep JSON number precision
 // through MCP dispatch (a map[string]any round-trip would lose integers above
 // 2^53 to float64), and the harness sessionId stays authoritative.

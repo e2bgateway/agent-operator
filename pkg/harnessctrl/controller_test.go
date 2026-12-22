@@ -519,6 +519,79 @@ func TestHarnessConfigChangeRollsPod(t *testing.T) {
 	assert.Equal(t, int32(5), cfg.Harness.MaxTurns)
 }
 
+// configHash folds in sorted tool-auth refs: tool order never matters, a
+// ref name/key change rolls, and a denied tool's ref is not projected so its
+// edits must not roll either.
+func TestConfigHashToolAuthRefs(t *testing.T) {
+	tools := []*agentv1alpha1.AgentTool{
+		{Name: "b", Spec: agentv1alpha1.AgentToolSpec{AuthSecretRef: &corev1.SecretKeySelector{Name: "s2", Key: "k"}}},
+		{Name: "a", Spec: agentv1alpha1.AgentToolSpec{AuthSecretRef: &corev1.SecretKeySelector{Name: "s1", Key: "k"}}},
+	}
+	base := configHash([]byte("cfg"), "url", nil, toolAuthRefs(tools, RenderOptions{}))
+	reordered := slices.Clone(tools)
+	slices.Reverse(reordered)
+	assert.Equal(t, base, configHash([]byte("cfg"), "url", nil, toolAuthRefs(reordered, RenderOptions{})))
+
+	changed := slices.Clone(tools)
+	changed[1].Spec.AuthSecretRef = &corev1.SecretKeySelector{Name: "s1", Key: "k2"}
+	assert.NotEqual(t, base, configHash([]byte("cfg"), "url", nil, toolAuthRefs(changed, RenderOptions{})))
+
+	denied := RenderOptions{DeniedTools: []string{"a"}}
+	h1 := configHash([]byte("cfg"), "url", nil, toolAuthRefs(tools, denied))
+	assert.NotEqual(t, base, h1)
+	assert.Equal(t, h1, configHash([]byte("cfg"), "url", nil, toolAuthRefs(changed, denied)))
+}
+
+// A tool authSecretRef change rolls the Pod even though the rendered config
+// (env NAME only) is byte-identical; the ConfigMap never carries the token.
+func TestHarnessToolAuthRefChangeRollsPod(t *testing.T) {
+	skipWithoutEnvtest(t)
+	p3 := int32(3)
+	s := fixture(t, "tauth", &agentv1alpha1.HarnessSpec{MaxTurns: &p3})
+	waitRunning(t, s.Name)
+	eventually(t, 10*time.Second, func() bool {
+		var tool agentv1alpha1.AgentTool
+		if k8sClient.Get(ctx, types.NamespacedName{Name: "tauth-tool", Namespace: "default"}, &tool) != nil {
+			return false
+		}
+		tool.Spec.AuthSecretRef = &corev1.SecretKeySelector{Name: "tauth-key", Key: "api-key"}
+		return k8sClient.Update(ctx, &tool) == nil
+	})
+	nn := types.NamespacedName{Name: s.Name + "-harness", Namespace: "default"}
+	var first corev1.Pod
+	eventually(t, 30*time.Second, func() bool {
+		if k8sClient.Get(ctx, nn, &first) != nil {
+			return false
+		}
+		for _, e := range first.Spec.Containers[0].Env {
+			if e.Name == "AGENT_TOOL_AUTH_TAUTH_TOOL" && e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil {
+				return true
+			}
+		}
+		return false
+	})
+	var cm corev1.ConfigMap
+	require.NoError(t, k8sClient.Get(ctx, types.NamespacedName{Name: s.Name + "-harness-config", Namespace: "default"}, &cm))
+	assert.Contains(t, cm.Data["config.yaml"], "authEnv: AGENT_TOOL_AUTH_TAUTH_TOOL")
+	assert.NotContains(t, cm.Data["config.yaml"], "sk-test")
+	assert.NotContains(t, cm.Data["config.yaml"], "tauth-key")
+
+	// Ref key edit: config bytes stay identical, only the hash input changes.
+	eventually(t, 10*time.Second, func() bool {
+		var tool agentv1alpha1.AgentTool
+		if k8sClient.Get(ctx, types.NamespacedName{Name: "tauth-tool", Namespace: "default"}, &tool) != nil {
+			return false
+		}
+		tool.Spec.AuthSecretRef.Key = "api-key-2"
+		return k8sClient.Update(ctx, &tool) == nil
+	})
+	eventually(t, 30*time.Second, func() bool {
+		var pod corev1.Pod
+		return k8sClient.Get(ctx, nn, &pod) == nil && pod.UID != first.UID &&
+			pod.Annotations[configHashAnnotation] != first.Annotations[configHashAnnotation]
+	})
+}
+
 // A config roll must not drop the working Pod when the quota no longer admits
 // a replacement: the existing producer stays Running (same UID) and
 // QuotaExceeded surfaces until a slot frees.

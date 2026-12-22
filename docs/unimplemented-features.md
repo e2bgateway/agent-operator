@@ -243,12 +243,6 @@ Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
   oversized sync reply reports an empty assistantMessage). A payload
   resolution path for remote readers is a follow-up; keep payloads under the
   inline limit until then.
-- **Harness HTTP tool auth is not projected**: `AgentTool.spec.http.authSecretRef`
-  is honored by the legacy runtime config but the harness ToolEntry carries no
-  auth field and `postTool` sends only Content-Type, so a backend requiring the
-  configured token rejects every harness call. Carrying the ref through the
-  harness contract and resolving it (with scoped secret-read RBAC) is a
-  follow-up under Phase 4 credential projection.
 - **Harness tool re-drive crash windows**: the no-re-POST guarantee covers
   turns whose correlated reply/result already landed. A crash after the
   assistant text is stored but before its tools run skips those tools on
@@ -262,12 +256,15 @@ Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
   limit, so a sync create-session task can time out waiting for its own
   correlated reply; dispatch dedup preserving the task correlation is a
   follow-up.
-- **Harness config-hash covers the secret ref, not its value**: the Pod-roll
-  annotation hashes the rendered config, event-api URL and the model API-key
-  secret REF (name/key). Rotating the secret's value in place does not roll
-  the harness Pod — the running process keeps the old key until the Pod
-  restarts for another reason. Hashing content would need secret-read RBAC
-  (out of scope); ref changes (name/key) do roll.
+- **Harness config-hash covers secret refs, not their values**: the Pod-roll
+  annotation hashes the rendered config, event-api URL, the model API-key
+  secret REF (name/key) and the per-tool auth secret refs. Rotating a secret's
+  value in place does not roll the harness Pod — env is static at container
+  start, so the running process keeps the old model key / tool tokens until
+  the Pod restarts for another reason. Hashing content would need secret-read
+  RBAC (out of scope); ref changes (name/key) do roll. A missing Secret or key
+  blocks Pod start (CreateContainerConfigError), surfacing the
+  misconfiguration.
 - **A lost best-effort activity touch delays wake-on-task**: wake-on-task
   compares lastActiveTime against the pause boundary (lastPauseTime), so
   pre-pause activity never wakes a held non-resumable session and post-pause

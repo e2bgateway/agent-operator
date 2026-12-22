@@ -113,6 +113,23 @@ harness:
 	require.Equal(t, "linear", cfg.Harness.Recovery.Backoff)
 }
 
+// authEnv round-trips through the config file: the env-var NAME only, the
+// token itself stays in the process environment.
+func TestLoadConfigToolAuthEnv(t *testing.T) {
+	cfg, err := LoadConfig(writeConfig(t, `model: m
+tools:
+  - name: echo
+    endpoint: http://echo:9000
+    authEnv: AGENT_TOOL_AUTH_ECHO
+  - name: plain
+    endpoint: http://plain:9000
+`))
+	require.NoError(t, err)
+	require.Len(t, cfg.Tools, 2)
+	require.Equal(t, "AGENT_TOOL_AUTH_ECHO", cfg.Tools[0].AuthEnv)
+	require.Empty(t, cfg.Tools[1].AuthEnv)
+}
+
 func TestNewAdapter(t *testing.T) {
 	cfg := Config{Model: ModelConfig{Name: "m", Endpoint: "http://e", APIKey: "k"}}
 	a := cfg.NewAdapter()

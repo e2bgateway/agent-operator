@@ -1191,7 +1191,8 @@ Anthropic-compatible model endpoint (`modeladapter.Client`; `pkg/mockllm`
 is the test gateway).
 
 - **Config** (`LoadConfig`, YAML at `AGENT_CONFIG_PATH`): the pkg/agent
-  runtime config shape (systemPrompt, tools with name/endpoint/inputSchema)
+  runtime config shape (systemPrompt, tools with name/endpoint/inputSchema
+  and `authEnv`, the env-var name of the secret-projected bearer token)
   plus `model` (name/endpoint/provider/parameters — a bare model name string
   is also accepted) and `harness.maxTurns`/`maxDurationSeconds` (0 =
   unlimited), `harness.checkpointEveryTurns` and `harness.recovery`
@@ -1365,18 +1366,22 @@ resourceNames and stay read-only) and ConfigMap `<session>-harness-config` (the
 harness Config rendered from the agent: systemPrompt, model
 name/endpoint/provider/parameters, tools, harness limits,
 `context.checkpointEveryTurns` and `recovery` enabled/maxAttempts/backoff; the
-API key is env-only via `AGENT_MODEL_API_KEY` from `model.apiKeySecretRef`). All
+API key is env-only via `AGENT_MODEL_API_KEY` from `model.apiKeySecretRef`, and
+each tool `authSecretRef` projects an `AGENT_TOOL_AUTH_<NAME>` secretKeyRef env
+(the config carries the env name as `authEnv`; the loop sends it as
+`Authorization: Bearer` on REST and MCP calls — kubelet resolves the secret, no
+operator secret-read RBAC)). All
 children carry a session controller ownerRef (cascade GC) and an
 `agent.managed.io/managed-by=harnessctrl` label; child cleanup is UID-checked
 and only removes marked children, so a same-named replacement's adopted
 children — and same-named children provisioned by other actors (the manual
 e2e harness) — survive. The Pod is create-only: an image change OR a config/env change
-(config-hash annotation over the rendered config, event-api URL and model key
-secret ref) rolls it via delete + recreate — ConfigMap updates alone never
-reach a running harness process. Pods created before the annotation existed
-carry an empty hash and roll once on the first reconcile after the upgrade
-(one-time). The hash covers the secret REF (name/key),
-not its value: rotating the API-key secret in place does not roll the Pod
+(config-hash annotation over the rendered config, event-api URL, model key
+secret ref and sorted tool-auth refs) rolls it via delete + recreate —
+ConfigMap updates alone never reach a running harness process. Pods created
+before the annotation existed carry an empty hash and roll once on the first
+reconcile after the upgrade (one-time). The hash covers the secret REFs
+(name/key), not their values: rotating a secret in place does not roll the Pod
 (hashing content would need secret-read RBAC). Image:
 `spec.harness.image` or the operator `--harness-image` default (helm
 `harness.image`). The agent controller populates `status.harness`

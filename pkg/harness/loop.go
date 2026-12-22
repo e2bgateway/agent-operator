@@ -23,6 +23,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -801,6 +802,7 @@ func (l *Loop) postTool(ctx context.Context, sess *agentv1alpha1.AgentSession, t
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	setToolAuth(req, entry)
 	resp, err := l.toolHTTP().Do(req)
 	if err != nil {
 		return nil, err
@@ -814,6 +816,18 @@ func (l *Loop) postTool(ctx context.Context, sess *agentv1alpha1.AgentSession, t
 		return nil, fmt.Errorf("tool status %d: %s", resp.StatusCode, strings.TrimSpace(string(out)))
 	}
 	return out, nil
+}
+
+// setToolAuth attaches the bearer token from the tool's secret-projected env
+// at call time. Env is static per container: rotating the secret value needs
+// a Pod restart (the config-hash rolls on ref changes only).
+func setToolAuth(req *http.Request, entry *ToolEntry) {
+	if entry.AuthEnv == "" {
+		return
+	}
+	if tok := os.Getenv(entry.AuthEnv); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
 }
 
 // postMCPTool dispatches one JSON-RPC tools/call request. Protocol errors
@@ -831,6 +845,7 @@ func (l *Loop) postMCPTool(ctx context.Context, entry *ToolEntry, name string, a
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	setToolAuth(req, entry)
 	resp, err := l.toolHTTP().Do(req)
 	if err != nil {
 		return nil, err

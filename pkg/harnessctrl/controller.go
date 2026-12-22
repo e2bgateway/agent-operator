@@ -240,7 +240,7 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	hash := configHash(data, r.EventAPIURL, a.Spec.Model.APIKeySecretRef)
+	hash := configHash(data, r.EventAPIURL, a.Spec.Model.APIKeySecretRef, toolAuthRefs(tools, opts))
 	polHash := policyHash(opts)
 	cm := &corev1.ConfigMap{Name: ConfigMapName(s), Namespace: s.Namespace}
 	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, cm, func() error {
@@ -267,7 +267,7 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 			}
 			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 		}
-		pod := BuildPod(s, a, image, r.EventAPIURL, defaultPeerLabelKey, eventapi.HarnessPeerName)
+		pod := BuildPod(s, a, tools, opts, image, r.EventAPIURL, defaultPeerLabelKey, eventapi.HarnessPeerName)
 		pod.Annotations = map[string]string{configHashAnnotation: hash, policyHashAnnotation: polHash}
 		if err := controllerutil.SetControllerReference(s, pod, r.Scheme); err != nil {
 			return ctrl.Result{}, err
@@ -369,14 +369,17 @@ func crashLoopMessage(pod *corev1.Pod) (string, bool) {
 }
 
 // configHash fingerprints the rendered config plus the env inputs the
-// ConfigMap cannot carry (event-api URL, model key secret ref), so any of
-// them changing rolls the harness Pod.
-func configHash(config []byte, eventAPIURL string, keyRef *corev1.SecretKeySelector) string {
+// ConfigMap cannot carry (event-api URL, model key and sorted tool-auth
+// secret refs), so any of them changing rolls the harness Pod.
+func configHash(config []byte, eventAPIURL string, keyRef *corev1.SecretKeySelector, authRefs []string) string {
 	h := sha256.New()
 	_, _ = h.Write(config)
 	_, _ = io.WriteString(h, eventAPIURL)
 	if keyRef != nil {
 		_, _ = io.WriteString(h, keyRef.Name+"/"+keyRef.Key)
+	}
+	for _, ref := range authRefs {
+		_, _ = io.WriteString(h, "\n"+ref)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
