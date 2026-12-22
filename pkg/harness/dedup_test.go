@@ -83,6 +83,7 @@ func TestDuplicateWakeDuringTurnAliasesAtLimit(t *testing.T) {
 	gate := newGatedLLM(f.llm)
 	srv := httptest.NewServer(gate)
 	t.Cleanup(srv.Close)
+	t.Cleanup(gate.unblock) // LIFO: release before Close so Close never waits on a gated call
 	initial := f.appendKeyedUser(t, "initial:uid-s1", "", "hello world")
 	l := f.loop(Config{Harness: Limits{MaxTurns: 1}})
 	l.Adapter = &modeladapter.Client{Endpoint: srv.URL, Model: "test-model"}

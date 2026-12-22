@@ -533,7 +533,9 @@ func TestConfigHashToolAuthRefs(t *testing.T) {
 	assert.Equal(t, base, configHash([]byte("cfg"), "url", nil, toolAuthRefs(reordered, RenderOptions{})))
 
 	changed := slices.Clone(tools)
-	changed[1].Spec.AuthSecretRef = &corev1.SecretKeySelector{Name: "s1", Key: "k2"}
+	edited := *tools[1] // copy the object: slices.Clone only copies pointers
+	edited.Spec.AuthSecretRef = &corev1.SecretKeySelector{Name: "s1", Key: "k2"}
+	changed[1] = &edited
 	assert.NotEqual(t, base, configHash([]byte("cfg"), "url", nil, toolAuthRefs(changed, RenderOptions{})))
 
 	denied := RenderOptions{DeniedTools: []string{"a"}}

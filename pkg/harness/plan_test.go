@@ -145,6 +145,45 @@ func TestRestartIntactPlanResumesThroughLimitingStore(t *testing.T) {
 	require.Equal(t, []string{"tu1"}, keys(), "the tool executes once with its original arguments")
 }
 
+// TestRestartLegacyHashlessPlanResumes: plans written before inputHash existed
+// carry no checksum; recovery must still resume them without a fresh model
+// call for the planned turn.
+func TestRestartLegacyHashlessPlanResumes(t *testing.T) {
+	url, keys := headerToolServer(t)
+	f := newLoopFixture(t, mockllm.Script{Text: "done"})
+	aID := f.appendUser(t, "message A")
+	seed := func(key, typ string, payload any, vis string) {
+		t.Helper()
+		data, err := json.Marshal(payload)
+		require.NoError(t, err)
+		_, err = f.store.AppendIfAbsent(context.Background(), testStreamKey, key, events.Event{
+			Type: typ, Producer: producer, CorrelationID: aID, Visibility: vis, Payload: data,
+		})
+		require.NoError(t, err)
+	}
+	seed("harness-tool-planned:uid-s1:1", events.TypeToolCallPlanned, toolPlanPayload{
+		Text: "calling", Model: "test-model",
+		ToolUses: []plannedTool{{ID: "tu1", Name: "echo", Input: json.RawMessage(`{"text":"a"}`)}},
+	}, events.VisibilityInternal)
+	seed("harness-assistant:uid-s1:1", events.TypeAssistantMessage,
+		map[string]string{"message": "calling", "model": "test-model"}, events.VisibilityUser)
+
+	cfg := Config{Tools: []ToolEntry{{Name: "echo", Endpoint: url}}, Harness: Limits{MaxTurns: 2}}
+	done := f.run(t, f.loop(cfg))
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("loop did not exit at maxTurns")
+	}
+	require.Len(t, f.llm.Requests(), 1, "the hashless legacy plan resumes without a fresh model call for the planned turn")
+	require.Equal(t, []string{"tu1"}, keys(), "the planned tool executes with its stored arguments")
+	msgs := f.eventsOfType(t, events.TypeAssistantMessage)
+	require.Len(t, msgs, 2)
+	require.Equal(t, aID, msgs[1].CorrelationID)
+	require.Equal(t, "done", payloadString(t, msgs[1], "message"))
+}
+
 // TestRecoveryResultRepresentation: the stored result feedback must match the
 // live callTool formatting for JSON-string, plain-text and JSON-object bodies.
 // tu1's result lands, tu2's append crashes; the restart skips tu1 (stored
