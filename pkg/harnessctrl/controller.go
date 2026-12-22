@@ -258,15 +258,6 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 	}
 	hash := configHash(data, r.EventAPIURL, a.Spec.Model.APIKeySecretRef, toolAuthRefs(tools, opts))
 	polHash := policyHash(opts)
-	cm := &corev1.ConfigMap{Name: ConfigMapName(s), Namespace: s.Namespace}
-	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, cm, func() error {
-		cm.Labels = map[string]string{SessionLabel: s.Name}
-		markManaged(cm)
-		cm.Data = map[string]string{"config.yaml": string(data)}
-		return controllerutil.SetControllerReference(s, cm, r.Scheme)
-	}); err != nil {
-		return ctrl.Result{}, err
-	}
 
 	var live corev1.Pod
 	if err := r.Client.Get(ctx, nn, &live); err != nil {
@@ -282,6 +273,19 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 				return ctrl.Result{}, err
 			}
 			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+		}
+		// The CM is written only here, with no Pod live: it must always match
+		// the config the running Pod loaded, so a quota-deferred roll never
+		// advances the file past the Pod's recorded policy-state. A roll's
+		// recreate re-enters this path and advances CM + Pod + state together.
+		cm := &corev1.ConfigMap{Name: ConfigMapName(s), Namespace: s.Namespace}
+		if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, cm, func() error {
+			cm.Labels = map[string]string{SessionLabel: s.Name}
+			markManaged(cm)
+			cm.Data = map[string]string{"config.yaml": string(data)}
+			return controllerutil.SetControllerReference(s, cm, r.Scheme)
+		}); err != nil {
+			return ctrl.Result{}, err
 		}
 		pod := BuildPod(s, a, tools, opts, image, r.EventAPIURL, defaultPeerLabelKey, eventapi.HarnessPeerName)
 		pod.Annotations = map[string]string{
@@ -316,6 +320,9 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 		if allowed, reason, qerr := governance.CheckHarnessReplacement(ctx, r.Client, s.Namespace); qerr != nil {
 			return ctrl.Result{}, qerr
 		} else if !allowed {
+			// The CM is NOT updated on the keep paths: a container restart
+			// must reload the config the Pod's policy-state records, not the
+			// new rendering (the harness loads the file once at startup).
 			if live.Annotations[policyHashAnnotation] != polHash {
 				if !loadedPolicySatisfied(&live, opts) {
 					// Policy-invalid execution must stop even over cap: deletion
@@ -351,10 +358,10 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 			return ctrl.Result{}, err
 		}
 	} else if live.Annotations[policyHashAnnotation] != "" && live.Annotations[policyHashAnnotation] != polHash {
-		// Policy edit with the rendered config unchanged: the loaded config
-		// equals the current rendering (config-hash match), so it satisfies
-		// the policy; record the new fingerprint without a roll. "" keeps the
-		// pre-annotation drop-once convention.
+		// Policy edit with the rendered config unchanged: the CM defers with
+		// the roll, so a config-hash match means the loaded config equals the
+		// current rendering, which obeys the policy by construction. Record
+		// the new fingerprint without a roll; "" keeps the drop-once convention.
 		if err := r.refreshPolicyHash(ctx, &live, polHash); err != nil {
 			return ctrl.Result{}, err
 		}

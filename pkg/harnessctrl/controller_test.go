@@ -15,6 +15,7 @@
 package harnessctrl
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1002,9 +1003,17 @@ func TestHarnessPolicyCapRaiseKeepsPodOverQuota(t *testing.T) {
 	attachPolicy(t, "raise-agent", pol.Name)
 	waitRunning(t, s.Name)
 	nn := types.NamespacedName{Name: s.Name + "-harness", Namespace: "default"}
+	// Save only the policy-configured Pod: one created before attachPolicy
+	// lands rolls on the policy update, staling `first` for the UID checks.
 	var first corev1.Pod
 	eventually(t, 30*time.Second, func() bool {
-		return k8sClient.Get(ctx, nn, &first) == nil
+		if k8sClient.Get(ctx, nn, &first) != nil {
+			return false
+		}
+		var st loadedPolicyState
+		return first.Annotations[policyHashAnnotation] == policyHash(RenderOptions{MaxToolCalls: &p5}) &&
+			json.Unmarshal([]byte(first.Annotations[policyStateAnnotation]), &st) == nil &&
+			st.MaxToolCalls == 5
 	})
 
 	q := &agentv1alpha1.AgentQuota{
@@ -1109,6 +1118,124 @@ func TestHarnessPolicyCapTightenDropsPodOverQuota(t *testing.T) {
 		var pod corev1.Pod
 		return apierrors.IsNotFound(k8sClient.Get(ctx, nn, &pod))
 	})
+}
+
+// Over cap the ConfigMap must stay at the config the running Pod loaded: a
+// restart would otherwise load tools the policy-state never recorded, and a
+// later deny of such a tool would be misclassified neutral (CWE-863). The CM
+// update defers with the roll and lands together with the new Pod.
+func TestHarnessOverCapDefersConfigMapWithRoll(t *testing.T) {
+	skipWithoutEnvtest(t)
+	pol := &agentv1alpha1.AgentPolicy{
+		Name: "defer-policy", Namespace: "default",
+		Spec: agentv1alpha1.AgentPolicySpec{Selector: metav1.LabelSelector{}},
+	}
+	require.NoError(t, k8sClient.Create(ctx, pol))
+	cleanup(t, pol)
+	s := fixture(t, "defer", &agentv1alpha1.HarnessSpec{})
+	attachPolicy(t, "defer-agent", pol.Name)
+	waitRunning(t, s.Name)
+	nn := types.NamespacedName{Name: s.Name + "-harness", Namespace: "default"}
+	cmNN := types.NamespacedName{Name: s.Name + "-harness-config", Namespace: "default"}
+	var first corev1.Pod
+	eventually(t, 30*time.Second, func() bool {
+		return k8sClient.Get(ctx, nn, &first) == nil &&
+			first.Annotations[policyHashAnnotation] == policyHash(RenderOptions{})
+	})
+	var loadedCM corev1.ConfigMap
+	require.NoError(t, k8sClient.Get(ctx, cmNN, &loadedCM))
+
+	q := &agentv1alpha1.AgentQuota{
+		Name: "default", Namespace: "default",
+		Spec: agentv1alpha1.AgentQuotaSpec{Hard: agentv1alpha1.QuotaList{HarnessPods: 1}},
+	}
+	require.NoError(t, k8sClient.Create(ctx, q))
+	cleanup(t, q)
+	filler := &corev1.Pod{
+		Name: "defer-filler", Namespace: "default",
+		Labels: map[string]string{"app.kubernetes.io/name": "agent-harness"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "harness", Image: "agent-harness:test"}},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, filler))
+	cleanup(t, filler)
+
+	// Add a second tool: the config-hash changes but the roll is quota-denied.
+	tool2 := &agentv1alpha1.AgentTool{
+		Name: "defer-tool2", Namespace: "default",
+		Spec: agentv1alpha1.AgentToolSpec{
+			Type: "http",
+			HTTP: &agentv1alpha1.HTTPToolSpec{URL: "http://echo2:9000", Method: "POST"},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, tool2))
+	cleanup(t, tool2)
+	eventually(t, 10*time.Second, func() bool {
+		var a agentv1alpha1.ManagedAgent
+		if k8sClient.Get(ctx, types.NamespacedName{Name: "defer-agent", Namespace: "default"}, &a) != nil {
+			return false
+		}
+		a.Spec.Tools = append(a.Spec.Tools, agentv1alpha1.ToolReference{
+			ToolRef: corev1.LocalObjectReference{Name: tool2.Name},
+		})
+		return k8sClient.Update(ctx, &a) == nil
+	})
+	eventually(t, 30*time.Second, func() bool {
+		cond := meta.FindStatusCondition(getSession(t, s.Name).Status.Conditions, agentv1alpha1.ConditionQuotaExceeded)
+		return cond != nil && cond.Status == metav1.ConditionTrue && strings.Contains(cond.Message, "harnessPods")
+	})
+	consistently(t, 2*time.Second, func() bool {
+		var pod corev1.Pod
+		return k8sClient.Get(ctx, nn, &pod) == nil && pod.UID == first.UID
+	})
+
+	// The kept Pod's CM must still be the config it loaded: a restart reloads
+	// exactly what the policy-state annotation records, never the new tool.
+	var cm corev1.ConfigMap
+	require.NoError(t, k8sClient.Get(ctx, cmNN, &cm))
+	assert.Equal(t, loadedCM.Data["config.yaml"], cm.Data["config.yaml"])
+	assert.NotContains(t, cm.Data["config.yaml"], tool2.Name)
+
+	// Deny the added tool: the rendering reverts to the loaded config
+	// (matching-hash branch). Neutral for the loaded config — the Pod stays,
+	// the policy hash refreshes, and a restart still loads no denied tool.
+	eventually(t, 10*time.Second, func() bool {
+		var live agentv1alpha1.AgentPolicy
+		if k8sClient.Get(ctx, types.NamespacedName{Name: pol.Name, Namespace: "default"}, &live) != nil {
+			return false
+		}
+		live.Spec.DeniedTools = []string{tool2.Name}
+		return k8sClient.Update(ctx, &live) == nil
+	})
+	eventually(t, 30*time.Second, func() bool {
+		var pod corev1.Pod
+		return k8sClient.Get(ctx, nn, &pod) == nil && pod.UID == first.UID &&
+			pod.Annotations[policyHashAnnotation] == policyHash(RenderOptions{DeniedTools: []string{tool2.Name}})
+	})
+	require.NoError(t, k8sClient.Get(ctx, cmNN, &cm))
+	assert.NotContains(t, cm.Data["config.yaml"], tool2.Name)
+
+	// Un-deny and free the slot: the deferred roll lands — CM, Pod and
+	// policy-state advance together.
+	eventually(t, 10*time.Second, func() bool {
+		var live agentv1alpha1.AgentPolicy
+		if k8sClient.Get(ctx, types.NamespacedName{Name: pol.Name, Namespace: "default"}, &live) != nil {
+			return false
+		}
+		live.Spec.DeniedTools = nil
+		return k8sClient.Update(ctx, &live) == nil
+	})
+	require.NoError(t, k8sClient.Delete(ctx, filler))
+	var next corev1.Pod
+	eventually(t, 30*time.Second, func() bool {
+		return k8sClient.Get(ctx, nn, &next) == nil && next.UID != first.UID
+	})
+	var st loadedPolicyState
+	require.NoError(t, json.Unmarshal([]byte(next.Annotations[policyStateAnnotation]), &st))
+	assert.Equal(t, []string{"defer-tool", tool2.Name}, st.Tools)
+	require.NoError(t, k8sClient.Get(ctx, cmNN, &cm))
+	assert.Contains(t, cm.Data["config.yaml"], tool2.Name)
 }
 
 // An externally deleted Pod (crash, eviction, restart) must be healed: the

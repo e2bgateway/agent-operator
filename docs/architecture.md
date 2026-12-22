@@ -1477,7 +1477,11 @@ children — and same-named children provisioned by other actors (the manual
 e2e harness) — survive. The Pod is create-only: an image change OR a config/env change
 (config-hash annotation over the rendered config, event-api URL, model key
 secret ref and sorted tool-auth refs) rolls it via delete + recreate —
-ConfigMap updates alone never reach a running harness process. Pods created
+ConfigMap updates alone never reach a running harness process. The ConfigMap
+is written only on the creation path (no Pod live): a quota-deferred roll keeps
+the file at the config the running Pod loaded, so a container restart reloads
+exactly what the `policy-state` annotation records; CM, Pod and policy-state
+advance together when the roll lands. Pods created
 before the annotation existed carry an empty hash and roll once on the first
 reconcile after the upgrade (one-time). The hash covers the secret REFs
 (name/key), not their values: rotating a secret in place does not roll the Pod
