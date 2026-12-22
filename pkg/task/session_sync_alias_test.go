@@ -17,6 +17,7 @@ package task
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -38,6 +39,8 @@ func newAliasFixture(t *testing.T) *aliasFixture {
 	store := events.NewMemoryStore()
 	sess := &agentv1alpha1.AgentSession{
 		Namespace: "default",
+		UID:       "uid-s1",
+		Labels:    map[string]string{taskSessionLabel: "creator-task"},
 		Status:    agentv1alpha1.AgentSessionStatus{SessionID: "sess_alias"},
 	}
 	return &aliasFixture{
@@ -50,10 +53,19 @@ func newAliasFixture(t *testing.T) *aliasFixture {
 
 func (f *aliasFixture) user(t *testing.T, key, text string) events.Event {
 	t.Helper()
+	corr := ""
+	if strings.HasPrefix(key, "task:") {
+		corr = f.sess.Labels[taskSessionLabel]
+	}
+	return f.userCorr(t, key, text, corr)
+}
+
+func (f *aliasFixture) userCorr(t *testing.T, key, text, corr string) events.Event {
+	t.Helper()
 	payload, err := json.Marshal(map[string]string{"message": text})
 	require.NoError(t, err)
 	id, err := f.store.AppendIfAbsent(context.Background(), f.key, key, events.Event{
-		Type: events.TypeUserMessage, Producer: "agent-operator", Payload: payload,
+		Type: events.TypeUserMessage, Producer: "agent-operator", CorrelationID: corr, Payload: payload,
 	})
 	require.NoError(t, err)
 	ev, err := f.store.Get(context.Background(), f.key, id)
@@ -81,6 +93,19 @@ func (f *aliasFixture) alias(t *testing.T, dupID, drivenID string) {
 	require.NoError(t, err)
 	_, err = f.store.AppendIfAbsent(context.Background(), f.key, "harness-aliased:uid-s1:"+dupID, events.Event{
 		Type: events.TypeUserMessageAliased, Producer: "agent-harness", CorrelationID: dupID,
+		Visibility: events.VisibilityInternal, Payload: payload,
+	})
+	require.NoError(t, err)
+}
+
+// peerAlias appends an alias as an Event API peer would: any producer, no
+// harness idempotency key (caller-writable metadata).
+func (f *aliasFixture) peerAlias(t *testing.T, producer, dupID, drivenID string) {
+	t.Helper()
+	payload, err := json.Marshal(map[string]string{"aliasOf": drivenID})
+	require.NoError(t, err)
+	_, err = f.store.Append(context.Background(), f.key, events.Event{
+		Type: events.TypeUserMessageAliased, Producer: producer, CorrelationID: dupID,
 		Visibility: events.VisibilityInternal, Payload: payload,
 	})
 	require.NoError(t, err)
@@ -122,13 +147,15 @@ func TestFindSyncReplyAliasBeforeReply(t *testing.T) {
 	require.Equal(t, "task reply", text)
 }
 
-// Alias chains are followed to the driven trigger's reply.
+// Alias chains are followed to the driven trigger's reply when every hop is
+// a legitimate create-session pair (a recreated creating task aliases to the
+// initial wake, which itself aliases to the first task instance's wake).
 func TestFindSyncReplyFollowsAliasChain(t *testing.T) {
 	f := newAliasFixture(t)
-	driven := f.user(t, "task:uid-t2", "hello world")
+	driven := f.user(t, "task:uid-t1", "hello world")
 	reply := f.reply(t, driven.EventID, "final reply")
-	mid := f.user(t, "task:uid-t1", "hello world")
-	dup := f.user(t, "initial:uid-s1", "hello world")
+	mid := f.user(t, "initial:uid-s1", "hello world")
+	dup := f.user(t, "task:uid-t2", "hello world")
 	f.alias(t, mid.EventID, driven.EventID)
 	f.alias(t, dup.EventID, mid.EventID)
 

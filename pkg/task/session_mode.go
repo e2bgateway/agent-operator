@@ -52,6 +52,10 @@ const (
 	defaultSyncWaitTimeout  = 60 * time.Second
 	defaultSyncPollInterval = time.Second
 	conditionSyncWaiting    = "SyncWaiting"
+
+	// harnessProducer is the only producer allowed to alias wakes; aliases
+	// from anyone else are caller-writable forgeries.
+	harnessProducer = "agent-harness"
 )
 
 // sessionModeEnabled reports whether the task takes the event-store path
@@ -315,8 +319,10 @@ func (r *AgentTaskReconciler) findSyncReply(ctx context.Context, sess *agentv1al
 }
 
 // findReplyFor resolves the first assistant.message correlated to target,
-// scanning from after. An alias for target restarts the scan from the stream
-// start (the driven reply may precede the duplicate); seen guards cycles.
+// scanning from after. An AUTHENTICATED alias for target restarts the scan
+// from the stream start (the driven reply may precede the duplicate); seen
+// guards cycles. Forged or cross-task aliases are ignored: the waiter then
+// requires a reply correlated to its own wake.
 func (r *AgentTaskReconciler) findReplyFor(ctx context.Context, sess *agentv1alpha1.AgentSession, target string, after int64, seen map[string]bool) (*events.Event, string, error) {
 	if seen[target] {
 		return nil, "", nil
@@ -345,7 +351,14 @@ func (r *AgentTaskReconciler) findReplyFor(ctx context.Context, sess *agentv1alp
 					AliasOf string `json:"aliasOf"`
 				}
 				_ = json.Unmarshal(ev.Payload, &p)
-				if p.AliasOf != "" {
+				if p.AliasOf == "" || ev.Producer != harnessProducer {
+					continue
+				}
+				ok, err := r.legitWakeAlias(ctx, sess, target, p.AliasOf)
+				if err != nil {
+					return nil, "", err
+				}
+				if ok {
 					return r.findReplyFor(ctx, sess, p.AliasOf, 0, seen)
 				}
 			}
@@ -356,6 +369,52 @@ func (r *AgentTaskReconciler) findReplyFor(ctx context.Context, sess *agentv1alp
 			return nil, "", nil
 		}
 	}
+}
+
+// legitWakeAlias authenticates a wake alias: both referenced events must be
+// operator-stored user.messages forming this session's create-session pair.
+// Anything else fails closed so a forged alias cannot resolve a stale reply.
+func (r *AgentTaskReconciler) legitWakeAlias(ctx context.Context, sess *agentv1alpha1.AgentSession, dupID, drivenID string) (bool, error) {
+	var dup, driven *events.Event
+	var after int64
+	for dup == nil || driven == nil {
+		evs, err := r.Events.Read(ctx, sessionStreamKey(sess), after, 1000)
+		if err != nil {
+			return false, err
+		}
+		if len(evs) == 0 {
+			break
+		}
+		for i := range evs {
+			ev := &evs[i]
+			after = ev.Sequence
+			switch ev.EventID {
+			case dupID:
+				dup = ev
+			case drivenID:
+				driven = ev
+			}
+		}
+	}
+	if dup == nil || driven == nil ||
+		dup.Type != events.TypeUserMessage || driven.Type != events.TypeUserMessage ||
+		dup.Producer != "agent-operator" || driven.Producer != "agent-operator" {
+		return false, nil
+	}
+	return pairedCreateSessionWakes(sess, *dup, *driven), nil
+}
+
+// pairedCreateSessionWakes mirrors pkg/harness pairedWakes: this session's
+// initial:<UID> enqueue and its creating task's task:<UID> wake (correlationId
+// = the session's task label). Distinct tasks never pair.
+func pairedCreateSessionWakes(sess *agentv1alpha1.AgentSession, a, b events.Event) bool {
+	initial, task := a, b
+	if initial.IdempotencyKey != "initial:"+string(sess.UID) {
+		initial, task = task, initial
+	}
+	return initial.IdempotencyKey == "initial:"+string(sess.UID) &&
+		strings.HasPrefix(task.IdempotencyKey, "task:") &&
+		task.CorrelationID != "" && task.CorrelationID == sess.Labels[taskSessionLabel]
 }
 
 // syncWaitExpired reports whether the durable SyncWaiting condition has aged
