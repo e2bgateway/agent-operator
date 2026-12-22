@@ -16,9 +16,11 @@ package events
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -41,11 +43,20 @@ type sessionState struct {
 	lastSequence int64
 	eventIndex   map[string]int    // EventID -> index in events (duplicate rejection + O(1) Get)
 	idempotency  map[string]string // idempotencyKey -> EventID
-	checkpoint   *Checkpoint
+	checkpoint   *Checkpoint       // legacy latest-wins slot (GetCheckpoint)
+	keyed        map[string]keyedCheckpoint
+	keyedWrites  int64 // per-session write counter (clock-immune ordering)
 	subscribers  []chan Event
 }
 
+// keyedCheckpoint is a keyed-history row: the checkpoint plus its write order.
+type keyedCheckpoint struct {
+	cp    Checkpoint
+	order int64
+}
+
 var _ EventStore = (*MemoryStore)(nil)
+var _ keyedCheckpointWriter = (*MemoryStore)(nil)
 
 // NewMemoryStore returns an empty in-memory EventStore.
 func NewMemoryStore() *MemoryStore {
@@ -176,6 +187,14 @@ func (s *MemoryStore) DeleteOlderThan(ctx context.Context, sessionID string, cut
 
 // CreateCheckpoint implements EventStore.
 func (s *MemoryStore) CreateCheckpoint(ctx context.Context, sessionID string, checkpoint Checkpoint) error {
+	_, err := s.createCheckpointWithPruning(ctx, sessionID, checkpoint)
+	return err
+}
+
+// createCheckpointWithPruning upserts the legacy slot and the keyed history,
+// pruning superseded same-family rows and enforcing the per-session row cap.
+// It returns the pruned rows so LimitingStore can clean their offloaded objects.
+func (s *MemoryStore) createCheckpointWithPruning(ctx context.Context, sessionID string, checkpoint Checkpoint) ([]Checkpoint, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -185,7 +204,7 @@ func (s *MemoryStore) CreateCheckpoint(ctx context.Context, sessionID string, ch
 	if cp.CheckpointID == "" {
 		id, err := randomID("ckpt_")
 		if err != nil {
-			return err
+			return nil, err
 		}
 		cp.CheckpointID = id
 	}
@@ -193,8 +212,48 @@ func (s *MemoryStore) CreateCheckpoint(ctx context.Context, sessionID string, ch
 		cp.CreatedAt = time.Now().UTC()
 	}
 	cp.State = bytes.Clone(cp.State)
-	st.checkpoint = &cp
-	return nil
+	st.checkpoint = &cp // legacy latest-wins slot, unchanged
+
+	st.keyedWrites++
+	if st.keyed == nil {
+		st.keyed = make(map[string]keyedCheckpoint)
+	}
+	keyed := cp
+	keyed.State = bytes.Clone(cp.State) // independent of the legacy slot
+	st.keyed[cp.CheckpointID] = keyedCheckpoint{cp: keyed, order: st.keyedWrites}
+
+	var pruned []Checkpoint
+	family := checkpointFamily(cp.CheckpointID)
+	for id, k := range st.keyed {
+		if id != cp.CheckpointID && checkpointFamily(id) == family {
+			pruned = append(pruned, k.cp)
+			delete(st.keyed, id)
+		}
+	}
+	// Cap safety net: evict the oldest rows by write order beyond the cap. The
+	// just-written row has the highest order, so it is never evicted.
+	if len(st.keyed) > maxKeyedCheckpointsPerSession {
+		orders := make([]keyedCheckpoint, 0, len(st.keyed))
+		for _, k := range st.keyed {
+			orders = append(orders, k)
+		}
+		slices.SortFunc(orders, func(a, b keyedCheckpoint) int { return cmp.Compare(a.order, b.order) })
+		for _, k := range orders[:len(st.keyed)-maxKeyedCheckpointsPerSession] {
+			pruned = append(pruned, k.cp)
+			delete(st.keyed, k.cp.CheckpointID)
+		}
+	}
+	return pruned, nil
+}
+
+// checkpointFamily returns the pruning family of a checkpoint ID: the ID minus
+// its last "_" segment (harness_<UID>_<turn> -> harness_<UID>_). An ID with no
+// "_" is its own family (only same-ID upserts replace it).
+func checkpointFamily(id string) string {
+	if i := strings.LastIndex(id, "_"); i >= 0 {
+		return id[:i+1]
+	}
+	return id
 }
 
 // GetCheckpoint implements EventStore.
@@ -207,6 +266,34 @@ func (s *MemoryStore) GetCheckpoint(ctx context.Context, sessionID string) (*Che
 		return nil, nil
 	}
 	cp := *st.checkpoint
+	cp.State = bytes.Clone(cp.State)
+	return &cp, nil
+}
+
+// GetLatestCheckpointByPrefix implements EventStore: the newest keyed-history
+// row whose ID starts with prefix, by write order (nil, nil when none matches).
+func (s *MemoryStore) GetLatestCheckpointByPrefix(ctx context.Context, sessionID, prefix string) (*Checkpoint, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	st := s.sessions[sessionID]
+	if st == nil {
+		return nil, nil
+	}
+	var best *keyedCheckpoint
+	for id := range st.keyed {
+		if !strings.HasPrefix(id, prefix) {
+			continue
+		}
+		k := st.keyed[id]
+		if best == nil || k.order > best.order {
+			best = &k
+		}
+	}
+	if best == nil {
+		return nil, nil
+	}
+	cp := best.cp
 	cp.State = bytes.Clone(cp.State)
 	return &cp, nil
 }

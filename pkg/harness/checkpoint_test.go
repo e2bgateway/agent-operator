@@ -140,20 +140,40 @@ func TestRecoveryRestoresAndResumes(t *testing.T) {
 	}, reqs[1].Messages, "conversation restored from checkpoint despite deleted events")
 }
 
-func TestRecoveryLatestNotHarnessFreshStart(t *testing.T) {
-	f := newLoopFixture(t, mockllm.Script{Text: "one"}, mockllm.Script{Text: "two"})
-	f.appendUser(t, "first")
+// TestRecoveryIgnoresLifecycleAnchor: a lifecycle anchor written after the
+// harness checkpoint lands in the legacy latest-wins slot only; recovery reads
+// the keyed harness_ history, so the anchor cannot supersede the conversation
+// checkpoint. With retention having removed the covered events, the checkpoint
+// is the only copy of the history and recovery must still restore it.
+func TestRecoveryIgnoresLifecycleAnchor(t *testing.T) {
+	f := newLoopFixture(t, mockllm.Script{Text: "reply1"}, mockllm.Script{Text: "reply2"})
+	f.appendUser(t, "hello")
 	f.runToCheckpoint(t, Config{Harness: Limits{CheckpointEveryTurns: 1}}, 1)
 
-	// A lifecycle anchor written after the harness checkpoint supersedes it
-	// (latest-wins slot): recovery must fall back to a fresh start.
+	// Retention drops the conversation events; the checkpoint is the only copy.
+	_, err := f.store.DeleteOlderThan(context.Background(), testStreamKey, time.Now())
+	require.NoError(t, err)
+	require.Empty(t, f.eventsOfType(t, events.TypeUserMessage))
+
+	// A lifecycle anchor written afterwards supersedes the legacy slot only.
 	require.NoError(t, f.store.CreateCheckpoint(context.Background(), testStreamKey, events.Checkpoint{
 		CheckpointID: "ckpt_uid-s1_Running", Sequence: 99, State: json.RawMessage(`{"phase":"Running"}`),
 	}))
-	f.appendUser(t, "second")
-	f.run(t, f.loop(Config{}))
-	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 2 })
-	require.Empty(t, f.eventsOfType(t, events.TypeHarnessRecovered))
+	require.Equal(t, "ckpt_uid-s1_Running", f.checkpoint(t).CheckpointID, "legacy slot holds the anchor")
+
+	f.appendUser(t, "next")
+	f.run(t, f.loop(Config{})) // recovery enabled by default
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 1 })
+
+	rec := f.eventsOfType(t, events.TypeHarnessRecovered)
+	require.Len(t, rec, 1, "recovery restores from the keyed checkpoint despite the anchor")
+	reqs := f.llm.Requests()
+	require.Len(t, reqs, 2)
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "hello"},
+		{Role: "assistant", Content: "reply1"},
+		{Role: "user", Content: "next"},
+	}, reqs[1].Messages, "conversation restored from the keyed checkpoint despite deleted events + anchor")
 }
 
 func TestRecoveryDisabled(t *testing.T) {

@@ -32,9 +32,9 @@ import (
 // defaultRecoveryAttempts matches HarnessSpec.Recovery.MaxAttempts' default.
 const defaultRecoveryAttempts = 5
 
-// harnessCheckpointPrefix distinguishes conversation checkpoints from the
-// session controller's lifecycle anchors (ckpt_<UID>_<phase>) in the shared
-// latest-wins slot; recovery reads only harness_ prefixed IDs.
+// harnessCheckpointPrefix selects conversation checkpoints from the keyed
+// history, separate from the session controller's lifecycle anchors
+// (ckpt_<UID>_<phase>) in the legacy latest-wins slot.
 const harnessCheckpointPrefix = "harness_"
 
 // conversationState is the serialized checkpoint payload: the conversation
@@ -76,19 +76,23 @@ func (l *Loop) saveCheckpoint(ctx context.Context, sess *agentv1alpha1.AgentSess
 	}, true)
 }
 
-// recover restores conversation state from the latest harness_ checkpoint,
-// emitting harness.recovered; a missing, non-harness or corrupt checkpoint
-// starts fresh. Exhausted attempts append session.failed and return a terminal error.
+// recover restores conversation state from the latest keyed harness_ checkpoint
+// (independent of lifecycle anchors), emitting harness.recovered; a missing,
+// non-harness or corrupt checkpoint starts fresh. Exhausted attempts append
+// session.failed and return a terminal error.
 func (l *Loop) recover(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState) error {
 	// A terminal session needs no recovery: exit before the backoff sleep
 	// and the harness.recovered append (the run loop has not checked yet).
 	if act, serr := l.checkState(ctx, sess); serr == nil && act == stateExit {
 		return errStopped
 	}
-	cp, err := l.Store.GetCheckpoint(ctx, streamKey)
+	cp, err := l.Store.GetLatestCheckpointByPrefix(ctx, streamKey, harnessCheckpointPrefix)
 	if err != nil {
 		return fmt.Errorf("get checkpoint: %w", err)
 	}
+	// Defense in depth: the prefix query already filters, but an old event-api
+	// ignores ?prefix and returns the legacy latest (maybe a lifecycle anchor) —
+	// reject any non-harness ID so version skew degrades to a fresh start.
 	if cp == nil || !strings.HasPrefix(cp.CheckpointID, harnessCheckpointPrefix) {
 		return nil
 	}

@@ -99,6 +99,10 @@ func (s *toggleEventStore) GetCheckpoint(ctx context.Context, sessionID string) 
 	return s.inner.GetCheckpoint(ctx, sessionID)
 }
 
+func (s *toggleEventStore) GetLatestCheckpointByPrefix(ctx context.Context, sessionID, prefix string) (*events.Checkpoint, error) {
+	return s.inner.GetLatestCheckpointByPrefix(ctx, sessionID, prefix)
+}
+
 func (s *toggleEventStore) Subscribe(ctx context.Context, sessionID string, afterSequence int64) (<-chan events.Event, error) {
 	return s.inner.Subscribe(ctx, sessionID, afterSequence)
 }

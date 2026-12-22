@@ -1023,6 +1023,113 @@ func TestLimitingStoreResolveDanglingRefFallsBackToStub(t *testing.T) {
 	requireClosed(t, ch)
 }
 
+// TestLimitingStoreKeyedCheckpointResolvesState: GetLatestCheckpointByPrefix
+// resolves offloaded State server-side (same classifier as GetCheckpoint),
+// passes inline state through, and falls back to the raw stub on a dangling ref.
+func TestLimitingStoreKeyedCheckpointResolvesState(t *testing.T) {
+	objects := NewFilesystemObjectStore(t.TempDir())
+	s := NewLimitingStore(NewMemoryStore(), objects, 64)
+	ctx := context.Background()
+
+	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "harness_uid_1", Sequence: 2, State: largePayload()}))
+	cp, err := s.GetLatestCheckpointByPrefix(ctx, "s1", "harness_")
+	require.NoError(t, err)
+	require.NotNil(t, cp)
+	assert.Contains(t, string(cp.State), strings.Repeat("x", 100))
+	assert.Contains(t, string(cp.State), "[REDACTED]")
+	assert.NotContains(t, string(cp.State), "$ref")
+	assert.NotContains(t, string(cp.State), "supersecretvalue")
+
+	// Inline state passes through unchanged.
+	require.NoError(t, s.CreateCheckpoint(ctx, "s2", Checkpoint{CheckpointID: "harness_uid_1", Sequence: 1, State: json.RawMessage(`{"cursor":1}`)}))
+	cp, err = s.GetLatestCheckpointByPrefix(ctx, "s2", "harness_")
+	require.NoError(t, err)
+	require.NotNil(t, cp)
+	assert.JSONEq(t, `{"cursor":1}`, string(cp.State))
+
+	// Dangling ref falls back to the raw stub, never a failed read.
+	require.NoError(t, objects.Delete(ctx, "s1/chk/harness_uid_1"))
+	cp, err = s.GetLatestCheckpointByPrefix(ctx, "s1", "harness_")
+	require.NoError(t, err)
+	require.NotNil(t, cp)
+	var ref testPayloadRef
+	require.NoError(t, json.Unmarshal(cp.State, &ref))
+	assert.Equal(t, "s1/chk/harness_uid_1", ref.Ref)
+
+	// Absent prefix -> (nil, nil).
+	cp, err = s.GetLatestCheckpointByPrefix(ctx, "s1", "ckpt_")
+	require.NoError(t, err)
+	assert.Nil(t, cp)
+}
+
+// TestLimitingStorePrunedCheckpointObjectCleanup: pruning a superseded
+// same-family checkpoint deletes its offloaded object best-effort; the latest
+// object, same-ID upserts and the legacy slot's object are never deleted.
+func TestLimitingStorePrunedCheckpointObjectCleanup(t *testing.T) {
+	objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
+	s := NewLimitingStore(NewMemoryStore(), objects, 64)
+	ctx := context.Background()
+
+	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "harness_uid_1", Sequence: 1, State: largePayload()}))
+	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "harness_uid_2", Sequence: 2, State: largePayload()}))
+
+	_, err := objects.Get(ctx, "s1/chk/harness_uid_1")
+	require.ErrorIs(t, err, os.ErrNotExist, "superseded offloaded object deleted")
+	assert.Contains(t, objects.deletes, "s1/chk/harness_uid_1")
+	raw, err := objects.Get(ctx, "s1/chk/harness_uid_2")
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), strings.Repeat("x", 100))
+
+	// Same-ID upsert overwrites the object, never deletes it.
+	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "harness_uid_2", Sequence: 3, State: largePayload()}))
+	_, err = objects.Get(ctx, "s1/chk/harness_uid_2")
+	require.NoError(t, err, "same-ID upsert keeps its object")
+
+	// The legacy slot's referenced object survives pruning.
+	legacy, err := s.GetCheckpoint(ctx, "s1")
+	require.NoError(t, err)
+	require.NotNil(t, legacy)
+	_, err = objects.Get(ctx, "s1/chk/"+legacy.CheckpointID)
+	require.NoError(t, err, "legacy-referenced object survives pruning")
+}
+
+// legacyOverrideStore forces GetCheckpoint to return a chosen checkpoint,
+// simulating a concurrent writer that re-established a pruned ID as the legacy
+// latest. It embeds *MemoryStore so the keyed-pruning write path still applies.
+type legacyOverrideStore struct {
+	*MemoryStore
+	legacy *Checkpoint
+}
+
+func (s *legacyOverrideStore) GetCheckpoint(ctx context.Context, sessionID string) (*Checkpoint, error) {
+	if s.legacy != nil {
+		return s.legacy, nil
+	}
+	return s.MemoryStore.GetCheckpoint(ctx, sessionID)
+}
+
+// TestLimitingStorePruneKeepsLegacyReferencedObject: the ownership check must
+// never delete an object the legacy slot still references, even when pruning
+// reports that checkpoint as superseded (concurrent-rewrite race).
+func TestLimitingStorePruneKeepsLegacyReferencedObject(t *testing.T) {
+	objects := NewFilesystemObjectStore(t.TempDir())
+	inner := &legacyOverrideStore{MemoryStore: NewMemoryStore()}
+	s := NewLimitingStore(inner, objects, 64)
+	ctx := context.Background()
+
+	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "harness_uid_1", Sequence: 1, State: largePayload()}))
+	stored, err := inner.MemoryStore.GetCheckpoint(ctx, "s1")
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	inner.legacy = stored // legacy slot still references harness_uid_1's object
+
+	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "harness_uid_2", Sequence: 2, State: largePayload()}))
+	_, err = objects.Get(ctx, "s1/chk/harness_uid_1")
+	require.NoError(t, err, "legacy-referenced object must survive pruning")
+	_, err = objects.Get(ctx, "s1/chk/harness_uid_2")
+	require.NoError(t, err)
+}
+
 // deleteFailObjectStore fails Delete; Put/Get use the embedded filesystem store.
 type deleteFailObjectStore struct {
 	*FilesystemObjectStore

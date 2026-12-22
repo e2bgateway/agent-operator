@@ -114,7 +114,7 @@ additive.
 | `AgentSession.spec.execution.mode` / `.streamProtocol` | honored: mode=sync makes append-to-session tasks wait (bounded 60s, SyncWaiting condition) for the correlated assistant reply and return it in the task output (timeout → TaskFailed); asynchronous (default) is fire-and-forget; streamProtocol=sse (the only enum) selects the harness streaming protocol. Presence of `execution` opts into event-mode. The other sub-fields are honored: autoStart=false publishes Paused (session.paused) until first task activity; interruptible=false fails interrupt tasks terminally ("session is not interruptible"); resumable=false holds Paused until task activity in all configurations (explicit-resume wake disabled; pause or spec-change clears pre-pause activity) — wake-on-task still resumes |
 | `AgentSession.spec.retention` | `eventRetentionSeconds` enforced: per-pass `DeleteOlderThan` sweep on event-mode sessions (cadence clamp(retention/4, 10s, 5min), terminal short-circuits included; failure logs + 30s retry, never demotes the phase, status pointers never rewritten); legacy sessions never swept; `artifactRetentionSeconds` reserved (independent window, no artifact enumeration) |
 | `AgentSession.spec.callback` | implemented with limits: terminal-only POST (Cancelled/Completed/Expired; Failed is recoverable, excluded), events filter, bearer secretRef, 30s retry while CallbackFailed=True — at-least-once, receivers dedupe by sessionId+eventType (§3) |
-| `AgentSession.status.lastCheckpointID` | set by the session controller on Paused/terminal transitions (lifecycle checkpoint, deterministic `ckpt_<UID>_<phase>`, latest-wins); the harness shares the slot with conversation checkpoints (`harness_<UID>_<turn>`), recovery reads only `harness_` IDs |
+| `AgentSession.status.lastCheckpointID` | set by the session controller on Paused/terminal transitions (lifecycle checkpoint, deterministic `ckpt_<UID>_<phase>`, latest-wins legacy slot); harness conversation checkpoints (`harness_<UID>_<turn>`) live in a separate keyed history, recovery reads the latest `harness_` write by prefix |
 | `AgentSession` phase `Pausing` | counted by quota aggregation but the state machine pauses directly (no intermediate publish) |
 | `AgentTask.spec.priority` | recorded, not used for ordering (Phase 5) |
 | `AgentTask.spec.execution.interrupt` | appends `session.interrupted` + sets desiredState=Paused; the harness observes either signal mid-turn, cancels the in-flight model call and checkpoints (in-flight tool POSTs finish first); interrupting a Paused session is a no-op success; legacy sessions are refused; `execution.interruptible=false` sessions fail the interrupt task terminally |
@@ -227,12 +227,15 @@ Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
   latest-wins upsert; State carries `{phase, lastEventId, sessionName}` and
   Sequence the current `eventSequence`. A failed write is best-effort (30s
   requeue) and never demotes the phase. The harness writes conversation-state
-  checkpoints (`checkpointEveryTurns`, `harness_<UID>_<turn>`) into the same
-  latest-wins slot; recovery reads only `harness_` IDs (§11). An idle-pause
-  anchor written after a conversation checkpoint therefore supersedes it:
-  recovery falls back to event replay, and if retention has removed the
-  covered events the conversation is no longer recoverable. Separate
-  conversation/lifecycle checkpoint storage is a follow-up.
+  checkpoints (`checkpointEveryTurns`, `harness_<UID>_<turn>`): every write
+  updates the legacy latest-wins slot AND a separate keyed history, and
+  recovery reads the latest keyed `harness_` write by prefix (§11). An
+  idle-pause anchor written after a conversation checkpoint therefore no longer
+  supersedes it — retention-deleted history stays recoverable from the keyed
+  checkpoint. The keyed history prunes superseded same-family rows on write
+  (family = ID minus its last `_` segment) with a 64-row per-session cap;
+  pruned offloaded objects are deleted best-effort, never one the legacy slot
+  still references.
 - **Harness reads do not resolve offloaded payloads**: the production
   LimitingStore offloads payloads/state over 32 KiB to `{"$ref","size"}`
   stubs, and the Event API returns them unchanged (no resolution route).

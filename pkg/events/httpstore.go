@@ -97,8 +97,8 @@ type HTTPStore struct {
 	client  *http.Client
 
 	// UnaryTimeout bounds each unary call (Append/AppendIfAbsent/Read/Get/
-	// CreateCheckpoint/GetCheckpoint/DeleteOlderThan) independently of the
-	// caller's context.
+	// CreateCheckpoint/GetCheckpoint/GetLatestCheckpointByPrefix/DeleteOlderThan)
+	// independently of the caller's context.
 	// Defaults to DefaultUnaryTimeout; set <=0 to disable (caller ctx only).
 	// It does NOT apply to Subscribe, whose SSE stream is long-lived.
 	UnaryTimeout time.Duration
@@ -248,6 +248,32 @@ func (s *HTTPStore) GetCheckpoint(ctx context.Context, sessionID string) (*Check
 		return nil, nil
 	default:
 		return nil, fmt.Errorf("get checkpoint for session %q: status %d: %s", sessionID, code, apiErrorMessage(data))
+	}
+}
+
+// GetLatestCheckpointByPrefix implements EventStore over GET
+// checkpoint?prefix=<prefix>: the keyed history's latest-by-write-order match.
+// 404 maps to (nil, nil). An old server ignores ?prefix and returns the legacy
+// latest (callers guard the ID prefix, so a mismatch degrades to a fresh start).
+func (s *HTTPStore) GetLatestCheckpointByPrefix(ctx context.Context, sessionID, prefix string) (*Checkpoint, error) {
+	q := url.Values{}
+	q.Set("prefix", prefix)
+	code, data, err := s.do(ctx, http.MethodGet, s.sessionURL(sessionID, "checkpoint", q), nil)
+	if err != nil {
+		return nil, fmt.Errorf("get keyed checkpoint for session %q: %w", sessionID, err)
+	}
+	switch code {
+	case http.StatusOK:
+		var cp Checkpoint
+		if err := json.Unmarshal(data, &cp); err != nil {
+			return nil, fmt.Errorf("decode keyed checkpoint for session %q: %w", sessionID, err)
+		}
+		cp.SessionID = sessionID
+		return &cp, nil
+	case http.StatusNotFound:
+		return nil, nil
+	default:
+		return nil, fmt.Errorf("get keyed checkpoint for session %q: status %d: %s", sessionID, code, apiErrorMessage(data))
 	}
 }
 

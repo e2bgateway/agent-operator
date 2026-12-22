@@ -38,6 +38,9 @@ import (
 // INSERT so Subscribe can wake on notifications instead of waiting for the
 // fallback poll tick. agent_event_sequences holds the per-session sequence
 // high-water mark so retention deletes never cause sequence reuse.
+// agent_checkpoints_keyed is the additive keyed checkpoint history (PK
+// session_id+checkpoint_id, BIGSERIAL write_order for clock-immune ordering);
+// agent_checkpoints stays the legacy latest-wins slot, byte-identical.
 const postgresDDL = `
 CREATE TABLE IF NOT EXISTS agent_events (
   session_id TEXT NOT NULL, sequence BIGINT NOT NULL, event_id TEXT NOT NULL,
@@ -49,6 +52,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS agent_events_event_id ON agent_events(session_
 CREATE TABLE IF NOT EXISTS agent_checkpoints (
   session_id TEXT PRIMARY KEY, checkpoint_id TEXT NOT NULL, sequence BIGINT NOT NULL,
   state JSONB, created_at TIMESTAMPTZ NOT NULL);
+CREATE TABLE IF NOT EXISTS agent_checkpoints_keyed (
+  session_id TEXT NOT NULL, checkpoint_id TEXT NOT NULL, sequence BIGINT NOT NULL,
+  state JSONB, created_at TIMESTAMPTZ NOT NULL, write_order BIGSERIAL,
+  PRIMARY KEY (session_id, checkpoint_id));
+CREATE INDEX IF NOT EXISTS agent_checkpoints_keyed_order ON agent_checkpoints_keyed (session_id, write_order);
 CREATE TABLE IF NOT EXISTS agent_event_sequences (
   session_id TEXT PRIMARY KEY, last_sequence BIGINT NOT NULL);
 CREATE OR REPLACE FUNCTION agent_events_notify() RETURNS trigger AS $$
@@ -97,6 +105,7 @@ type PostgresStore struct {
 }
 
 var _ EventStore = (*PostgresStore)(nil)
+var _ keyedCheckpointWriter = (*PostgresStore)(nil)
 
 // defaultStatementTimeoutMS bounds every statement server-side (30s) so a
 // stalled query cannot pin a connection forever. lib/pq forwards unrecognized
@@ -174,6 +183,15 @@ func OpenPostgres(dsn string) (*PostgresStore, error) {
 		GROUP BY session_id ON CONFLICT (session_id) DO NOTHING`); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("backfill sequence high-water marks: %w", err)
+	}
+	// Upgrade backfill (idempotent): copy the legacy latest checkpoint into the
+	// keyed history so pre-upgrade harness checkpoints survive recovery instead
+	// of fresh-starting. DO NOTHING keeps newer keyed writes authoritative.
+	if _, err := db.ExecContext(ctx, `INSERT INTO agent_checkpoints_keyed (session_id, checkpoint_id, sequence, state, created_at)
+		SELECT session_id, checkpoint_id, sequence, state, created_at FROM agent_checkpoints
+		ON CONFLICT (session_id, checkpoint_id) DO NOTHING`); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("backfill keyed checkpoints: %w", err)
 	}
 	return &PostgresStore{db: db, dsn: effectiveDSN}, nil
 }
@@ -348,28 +366,141 @@ func (s *PostgresStore) DeleteOlderThan(ctx context.Context, sessionID string, c
 
 // CreateCheckpoint implements EventStore (upsert, latest wins).
 func (s *PostgresStore) CreateCheckpoint(ctx context.Context, sessionID string, checkpoint Checkpoint) error {
+	_, err := s.createCheckpointWithPruning(ctx, sessionID, checkpoint)
+	return err
+}
+
+// createCheckpointWithPruning upserts the legacy slot and the keyed history in
+// ONE transaction (per-session advisory lock), then prunes superseded
+// same-family rows and enforces the per-session row cap. It returns the pruned
+// rows so LimitingStore can clean their offloaded objects. Prefix matching is
+// literal (left() = prefix), immune to LIKE wildcards in caller-set IDs.
+func (s *PostgresStore) createCheckpointWithPruning(ctx context.Context, sessionID string, checkpoint Checkpoint) ([]Checkpoint, error) {
 	cp := checkpoint
 	cp.SessionID = sessionID
 	if cp.CheckpointID == "" {
 		id, err := randomID("ckpt_")
 		if err != nil {
-			return err
+			return nil, err
 		}
 		cp.CheckpointID = id
 	}
 	if cp.CreatedAt.IsZero() {
 		cp.CreatedAt = time.Now().UTC()
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO agent_checkpoints
-		(session_id, checkpoint_id, sequence, state, created_at) VALUES ($1,$2,$3,$4,$5)
-		ON CONFLICT (session_id) DO UPDATE SET
-			checkpoint_id=EXCLUDED.checkpoint_id, sequence=EXCLUDED.sequence,
-			state=EXCLUDED.state, created_at=EXCLUDED.created_at`,
-		cp.SessionID, cp.CheckpointID, cp.Sequence, jsonParam(cp.State), cp.CreatedAt)
+	family := checkpointFamily(cp.CheckpointID)
+	var pruned []Checkpoint
+	err := s.retrySerialization(ctx, func() error {
+		return s.inTx(ctx, func(tx *sql.Tx) error {
+			pruned = nil // reset on serialization retry
+			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, sessionID); err != nil {
+				return fmt.Errorf("lock session %q: %w", sessionID, err)
+			}
+			// Legacy latest-wins slot: byte-identical upsert.
+			if _, err := tx.ExecContext(ctx, `INSERT INTO agent_checkpoints
+				(session_id, checkpoint_id, sequence, state, created_at) VALUES ($1,$2,$3,$4,$5)
+				ON CONFLICT (session_id) DO UPDATE SET
+					checkpoint_id=EXCLUDED.checkpoint_id, sequence=EXCLUDED.sequence,
+					state=EXCLUDED.state, created_at=EXCLUDED.created_at`,
+				cp.SessionID, cp.CheckpointID, cp.Sequence, jsonParam(cp.State), cp.CreatedAt); err != nil {
+				return fmt.Errorf("upsert checkpoint for session %q: %w", sessionID, err)
+			}
+			// Keyed history: refresh write_order on upsert (clock-immune ordering).
+			if _, err := tx.ExecContext(ctx, `INSERT INTO agent_checkpoints_keyed
+				(session_id, checkpoint_id, sequence, state, created_at) VALUES ($1,$2,$3,$4,$5)
+				ON CONFLICT (session_id, checkpoint_id) DO UPDATE SET
+					sequence=EXCLUDED.sequence, state=EXCLUDED.state, created_at=EXCLUDED.created_at,
+					write_order=nextval(pg_get_serial_sequence('agent_checkpoints_keyed','write_order'))`,
+				cp.SessionID, cp.CheckpointID, cp.Sequence, jsonParam(cp.State), cp.CreatedAt); err != nil {
+				return fmt.Errorf("upsert keyed checkpoint for session %q: %w", sessionID, err)
+			}
+			// Prune superseded same-family rows: ID starts with the family and
+			// has no further "_" segment (family = ID minus its last "_" segment).
+			// right($3,1)='_' skips the prune for underscore-less families, which
+			// are their own family (memory's checkpointFamily rule) — otherwise a
+			// bare prefix like "snap" would wrongly prune "snapshot".
+			rows, err := tx.QueryContext(ctx, `DELETE FROM agent_checkpoints_keyed
+				WHERE session_id=$1 AND checkpoint_id <> $2
+					AND right($3, 1)='_'
+					AND left(checkpoint_id, length($3))=$3
+					AND strpos(substr(checkpoint_id, length($3)+1), '_')=0
+				RETURNING checkpoint_id, session_id, sequence, state, created_at`,
+				sessionID, cp.CheckpointID, family)
+			if err != nil {
+				return fmt.Errorf("prune keyed checkpoints for session %q: %w", sessionID, err)
+			}
+			pruned, err = scanCheckpointRows(rows)
+			if err != nil {
+				return fmt.Errorf("prune keyed checkpoints for session %q: %w", sessionID, err)
+			}
+			// Cap safety net: evict oldest rows by write order beyond the cap.
+			rows, err = tx.QueryContext(ctx, `WITH ranked AS (
+					SELECT write_order, row_number() OVER (ORDER BY write_order DESC) AS rn
+					FROM agent_checkpoints_keyed WHERE session_id=$1)
+				DELETE FROM agent_checkpoints_keyed k USING ranked r
+				WHERE k.session_id=$1 AND k.write_order=r.write_order AND r.rn > $2
+				RETURNING k.checkpoint_id, k.session_id, k.sequence, k.state, k.created_at`,
+				sessionID, maxKeyedCheckpointsPerSession)
+			if err != nil {
+				return fmt.Errorf("cap keyed checkpoints for session %q: %w", sessionID, err)
+			}
+			capped, err := scanCheckpointRows(rows)
+			if err != nil {
+				return fmt.Errorf("cap keyed checkpoints for session %q: %w", sessionID, err)
+			}
+			pruned = append(pruned, capped...)
+			return nil
+		})
+	})
 	if err != nil {
-		return fmt.Errorf("upsert checkpoint for session %q: %w", sessionID, err)
+		return nil, err
 	}
-	return nil
+	return pruned, nil
+}
+
+// GetLatestCheckpointByPrefix implements EventStore: the newest keyed-history
+// row whose ID starts with prefix, by write order (nil, nil when none matches).
+func (s *PostgresStore) GetLatestCheckpointByPrefix(ctx context.Context, sessionID, prefix string) (*Checkpoint, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT checkpoint_id, session_id, sequence, state, created_at
+		FROM agent_checkpoints_keyed
+		WHERE session_id=$1 AND left(checkpoint_id, length($2))=$2
+		ORDER BY write_order DESC LIMIT 1`, sessionID, prefix)
+	cp, err := scanCheckpoint(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get keyed checkpoint for session %q: %w", sessionID, err)
+	}
+	return &cp, nil
+}
+
+// scanCheckpoint reads one checkpoint row (checkpoint_id, session_id, sequence,
+// state, created_at). sql.ErrNoRows passes through for the caller to map.
+func scanCheckpoint(r rowScanner) (Checkpoint, error) {
+	var cp Checkpoint
+	var state []byte
+	var createdAt time.Time
+	if err := r.Scan(&cp.CheckpointID, &cp.SessionID, &cp.Sequence, &state, &createdAt); err != nil {
+		return Checkpoint{}, err
+	}
+	cp.State = json.RawMessage(state)
+	cp.CreatedAt = createdAt.UTC()
+	return cp, nil
+}
+
+// scanCheckpointRows drains a RETURNING result set into checkpoints.
+func scanCheckpointRows(rows *sql.Rows) ([]Checkpoint, error) {
+	defer func() { _ = rows.Close() }()
+	var out []Checkpoint
+	for rows.Next() {
+		cp, err := scanCheckpoint(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, cp)
+	}
+	return out, rows.Err()
 }
 
 // GetCheckpoint implements EventStore.

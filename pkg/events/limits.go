@@ -63,13 +63,13 @@ type payloadRef struct {
 // stored-ref comparison, so a retention-freed ID can never slip an oversized
 // payload inline. Legacy flat-file migration is owned here: an orphan flat
 // file is removed only when no live row/checkpoint owns it, and Put never
-// removes parent files. Read/Get/GetCheckpoint/Subscribe resolve genuine
-// offload stubs server-side (best-effort: a dangling ref returns the raw
-// stub with a warning), so remote consumers need no ObjectStore access;
-// inline payloads pass through unchanged. DeleteOlderThan removes offloaded
-// objects with their deleted events; retention collection, orphan cleanup
-// and the checkpoint ownership veto keep reading raw stubs from the inner
-// store.
+// removes parent files. Read/Get/GetCheckpoint/GetLatestCheckpointByPrefix/
+// Subscribe resolve genuine offload stubs server-side (best-effort: a dangling
+// ref returns the raw stub with a warning), so remote consumers need no
+// ObjectStore access; inline payloads pass through unchanged. DeleteOlderThan
+// removes offloaded objects with their deleted events; retention collection,
+// orphan cleanup, pruned-checkpoint cleanup and the checkpoint ownership veto
+// keep reading raw stubs from the inner store.
 type LimitingStore struct {
 	inner           EventStore
 	objects         ObjectStore
@@ -249,9 +249,9 @@ func (s *LimitingStore) Get(ctx context.Context, sessionID, eventID string) (Eve
 // generated before offload (same "ckpt_" convention as the inner stores) so
 // the key always matches the stored checkpoint.
 //
-// Checkpoints are latest-wins upserts: replacing a checkpoint does NOT delete
-// the previous checkpoint's offloaded object (it may still be referenced by
-// in-flight readers); superseded objects are left to store-level cleanup.
+// The keyed history prunes superseded same-family rows on write; their
+// offloaded objects are deleted best-effort with an ownership check (never the
+// legacy slot's or the new row's object). The legacy latest-wins slot is kept.
 func (s *LimitingStore) CreateCheckpoint(ctx context.Context, sessionID string, checkpoint Checkpoint) error {
 	if checkpoint.CheckpointID != "" {
 		if err := checkIDSegments("checkpoint", checkpoint.CheckpointID); err != nil {
@@ -315,7 +315,58 @@ func (s *LimitingStore) CreateCheckpoint(ctx context.Context, sessionID string, 
 		}
 		checkpoint.State = ref
 	}
-	return s.inner.CreateCheckpoint(ctx, sessionID, checkpoint)
+	pruned, err := s.createInnerCheckpoint(ctx, sessionID, checkpoint)
+	if err != nil {
+		return err
+	}
+	s.deletePrunedCheckpointObjects(ctx, sessionID, checkpoint, pruned)
+	return nil
+}
+
+// createInnerCheckpoint delegates the write, preferring the pruning variant so
+// the wrapper can clean superseded offloaded objects. Stores without keyed
+// pruning (e.g. a remote HTTPStore, whose server does its own cleanup) fall
+// back to plain CreateCheckpoint.
+func (s *LimitingStore) createInnerCheckpoint(ctx context.Context, sessionID string, checkpoint Checkpoint) ([]Checkpoint, error) {
+	if w, ok := s.inner.(keyedCheckpointWriter); ok {
+		return w.createCheckpointWithPruning(ctx, sessionID, checkpoint)
+	}
+	return nil, s.inner.CreateCheckpoint(ctx, sessionID, checkpoint)
+}
+
+// deletePrunedCheckpointObjects best-effort deletes the offloaded objects of
+// pruned keyed rows (mirrors deleteOrphanedOffload's ownership stance). It
+// NEVER deletes an object the legacy slot still references (concurrent-rewrite
+// race) nor the just-written row's object, and only touches the exact
+// chk-namespace key of the pruned ID — never a legacy flat stub. A failed
+// Delete leaves an orphan, not a broken reference.
+func (s *LimitingStore) deletePrunedCheckpointObjects(ctx context.Context, sessionID string, stored Checkpoint, pruned []Checkpoint) {
+	if len(pruned) == 0 {
+		return
+	}
+	// Raw inner read: ownership must see the stored stub, not a resolved payload.
+	legacy, err := s.inner.GetCheckpoint(ctx, sessionID)
+	if err != nil {
+		return // cannot verify ownership: skip cleanup (best-effort)
+	}
+	legacyRef := ""
+	if legacy != nil {
+		if ref, ok := s.checkpointOffloadRef(sessionID, legacy.CheckpointID, legacy.State); ok {
+			legacyRef = ref.Ref
+		}
+	}
+	newKey := url.PathEscape(sessionID) + "/chk/" + url.PathEscape(stored.CheckpointID)
+	for _, p := range pruned {
+		ref, ok := s.checkpointOffloadRef(sessionID, p.CheckpointID, p.State)
+		if !ok {
+			continue
+		}
+		key := url.PathEscape(sessionID) + "/chk/" + url.PathEscape(p.CheckpointID)
+		if ref.Ref != key || key == newKey || key == legacyRef {
+			continue // flat stub, the new row, or the legacy slot owns it
+		}
+		_ = s.objects.Delete(ctx, key)
+	}
 }
 
 // GetCheckpoint implements EventStore. An offloaded State is resolved
@@ -323,6 +374,20 @@ func (s *LimitingStore) CreateCheckpoint(ctx context.Context, sessionID string, 
 // without ObjectStore access; a dangling ref falls back to the raw stub.
 func (s *LimitingStore) GetCheckpoint(ctx context.Context, sessionID string) (*Checkpoint, error) {
 	cp, err := s.inner.GetCheckpoint(ctx, sessionID)
+	if err != nil || cp == nil {
+		return cp, err
+	}
+	if ref, ok := s.checkpointOffloadRef(sessionID, cp.CheckpointID, cp.State); ok {
+		cp.State = s.resolveRef(ctx, sessionID, ref, cp.State)
+	}
+	return cp, nil
+}
+
+// GetLatestCheckpointByPrefix implements EventStore. An offloaded State is
+// resolved server-side exactly like GetCheckpoint; a dangling ref falls back
+// to the raw stub.
+func (s *LimitingStore) GetLatestCheckpointByPrefix(ctx context.Context, sessionID, prefix string) (*Checkpoint, error) {
+	cp, err := s.inner.GetLatestCheckpointByPrefix(ctx, sessionID, prefix)
 	if err != nil || cp == nil {
 		return cp, err
 	}

@@ -319,6 +319,59 @@ func TestAPICheckpointAndValidation(t *testing.T) {
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 }
 
+// TestAPICheckpointPrefixQuery: GET checkpoint?prefix= selects the keyed
+// history's latest-by-write-order matching checkpoint; an absent prefix keeps
+// the byte-identical legacy latest-wins response. A non-matching prefix is 404.
+func TestAPICheckpointPrefixQuery(t *testing.T) {
+	baseURL, _ := newTestAPI(t)
+	cpURL := baseURL + "/v1/sessions/s1/checkpoint?namespace=ns1"
+
+	// No checkpoint yet: both legacy and prefix queries are 404.
+	resp, err := http.Get(cpURL + "&prefix=harness_")
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	require.Equal(t, http.StatusNotFound, resp.StatusCode)
+
+	require.Equal(t, http.StatusCreated, postJSON(t, cpURL, `{"checkpointId":"harness_uid_1","sequence":5,"state":{"turns":1}}`).StatusCode)
+	require.Equal(t, http.StatusCreated, postJSON(t, cpURL, `{"checkpointId":"ckpt_uid_Running","sequence":99,"state":{"phase":"Running"}}`).StatusCode)
+
+	// Absent prefix: legacy latest-wins (the anchor), byte-identical contract.
+	resp, err = http.Get(cpURL)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var cp Checkpoint
+	decodeJSON(t, resp, &cp)
+	assert.Equal(t, "ckpt_uid_Running", cp.CheckpointID)
+
+	// prefix=harness_ returns the conversation checkpoint despite the newer anchor.
+	resp, err = http.Get(cpURL + "&prefix=harness_")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	decodeJSON(t, resp, &cp)
+	assert.Equal(t, "harness_uid_1", cp.CheckpointID)
+	assert.JSONEq(t, `{"turns":1}`, string(cp.State))
+
+	// prefix=ckpt_ returns the anchor.
+	resp, err = http.Get(cpURL + "&prefix=ckpt_")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	decodeJSON(t, resp, &cp)
+	assert.Equal(t, "ckpt_uid_Running", cp.CheckpointID)
+
+	// Empty prefix value matches any ID: overall latest keyed write (== legacy).
+	resp, err = http.Get(cpURL + "&prefix=")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	decodeJSON(t, resp, &cp)
+	assert.Equal(t, "ckpt_uid_Running", cp.CheckpointID)
+
+	// Non-matching prefix is 404.
+	resp, err = http.Get(cpURL + "&prefix=missing_")
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+}
+
 // TestAPIAppendValidation: invalid event bodies are rejected with 400.
 func TestAPIAppendValidation(t *testing.T) {
 	for _, tc := range []struct {

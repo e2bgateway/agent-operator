@@ -789,7 +789,7 @@ the harness also produces assistant.thinking.started/completed,
 assistant.delta (streaming chunks), tool.call.* and harness.started.
 Approval events are not produced yet.
 
-The eight-method `EventStore` contract (`store.go`):
+The nine-method `EventStore` contract (`store.go`):
 
 - `Append` / `AppendIfAbsent` — sequence monotonic per session from 1;
   a non-empty idempotencyKey makes Append idempotent too (a hit returns the
@@ -799,6 +799,12 @@ The eight-method `EventStore` contract (`store.go`):
   at 1000; skips sequence gaps left by retention deletes.
 - `Get` — `ErrEventNotFound` sentinel.
 - `CreateCheckpoint` / `GetCheckpoint` — latest-wins upsert; none → (nil, nil).
+  `CreateCheckpoint` also records the write in a keyed history (below).
+- `GetLatestCheckpointByPrefix(prefix)` — the most recently WRITTEN checkpoint
+  whose ID starts with prefix (literal match), by write order rather than
+  ID/Sequence/CreatedAt; none → (nil, nil). Separates harness conversation
+  checkpoints (`harness_`) from lifecycle anchors (`ckpt_`) so a later anchor
+  cannot shadow the conversation checkpoint.
 - `Subscribe(afterSequence)` — buffered channel (64), replay-then-live,
   skip-on-full (consumers backfill via Read), closed on ctx.Done.
 - `DeleteOlderThan(cutoff)` — retention: deletes events with Timestamp
@@ -815,12 +821,22 @@ against the same semantics.
   binary-search Read (sequences may gap after retention) and an eventID→index
   map gives O(1) Get; payloads cloned on write/read. The sequence counter
   survives deletes; idempotency keys of deleted events are dropped (matching
-  postgres, where the row's unique index frees the key). Dev/e2e default.
-  Lost on Pod restart.
+  postgres, where the row's unique index frees the key). A keyed checkpoint
+  map + per-session write counter mirrors the postgres keyed history (same
+  family pruning and 64-row cap). Dev/e2e default. Lost on Pod restart.
 - **postgres** (`postgres.go`, `lib/pq`) — durable. Schema auto-migrated
   (IF NOT EXISTS): `agent_events` (PK session_id+sequence, partial unique
-  idempotency index, unique event_id index), `agent_checkpoints` and
-  `agent_event_sequences` (per-session sequence high-water mark). Append
+  idempotency index, unique event_id index), `agent_checkpoints` (legacy
+  latest-wins slot, PK session_id), `agent_checkpoints_keyed` (additive keyed
+  history, PK session_id+checkpoint_id, BIGSERIAL `write_order` for
+  clock-immune ordering) and `agent_event_sequences` (per-session sequence
+  high-water mark). `CreateCheckpoint` upserts both checkpoint tables in ONE
+  transaction (per-session advisory lock); `GetCheckpoint` reads the legacy
+  slot unchanged, `GetLatestCheckpointByPrefix` reads keyed by `write_order`.
+  Each write prunes superseded same-family rows (family = ID minus its last
+  `_` segment) and caps rows per session (64, oldest evicted); `OpenPostgres`
+  idempotently backfills the legacy latest into keyed so upgraded harness
+  checkpoints survive recovery. Append
   runs in a transaction with a per-session advisory lock serializing
   sequence assignment: seq = GREATEST(MAX(sequence), high-water)+1, and the
   high-water advances only on committed inserts — retention deletes never
@@ -882,11 +898,14 @@ alone. A checkpoint offload is refused while a pre-upgrade EventID-"chk"
 row is live (it owns the flat `<session>/chk` object) or the stored
 checkpoint is a genuine legacy stub — a flat-key `$ref`, size over the
 inline limit AND a backing object at the stored ref; an inline lookalike
-owns nothing and never vetoes. Checkpoints are latest-wins: superseded
-offloaded objects are left to store-level cleanup.
+owns nothing and never vetoes. The keyed history prunes superseded same-family
+checkpoints on write; their offloaded objects are deleted best-effort with an
+ownership check (never an object the legacy slot or the new row still
+references, never a legacy flat stub). The legacy latest-wins slot is kept.
 
-Reads resolve server-side: `Read`/`Get`/`GetCheckpoint`/`Subscribe`
-dereference genuine offload stubs via `objects.Get` (same classifier as
+Reads resolve server-side: `Read`/`Get`/`GetCheckpoint`/
+`GetLatestCheckpointByPrefix`/`Subscribe` dereference genuine offload stubs via
+`objects.Get` (same classifier as
 retention — the event's own flat/sibling key, or the checkpoint's `chk/` key
 or a genuine legacy flat stub), so remote HTTPStore/SDK consumers receive
 full payloads without ObjectStore access; inline payloads and `$ref`
@@ -943,7 +962,7 @@ DELETE /v1/sessions/{session}/events          ?before=RFC3339 (required) → 200
 GET  /v1/sessions/{session}/events/{eventId}  one event | 404 (unfiltered)
 GET  /v1/sessions/{session}/stream            SSE (?afterSequence=&visibility=)
 POST /v1/sessions/{session}/checkpoint        latest-wins upsert → 201
-GET  /v1/sessions/{session}/checkpoint        latest | 404
+GET  /v1/sessions/{session}/checkpoint        latest | 404 (?prefix= keyed history)
 GET  /healthz
 ```
 
@@ -1116,9 +1135,10 @@ latest-wins with the controller's lifecycle anchors, so `CheckpointReady` /
 ownership.
 Failure is best-effort and never demotes the phase; Events==nil/legacy skips
 it. The harness also writes conversation-state checkpoints (`harness_<UID>_<turn>`,
-`checkpointEveryTurns`) into the same latest-wins slot; harness recovery reads
-only `harness_` IDs, so a lifecycle anchor written afterwards supersedes the
-harness checkpoint and recovery falls back to a fresh start (§11).
+`checkpointEveryTurns`): every `CreateCheckpoint` updates the legacy slot AND
+the keyed history, but recovery reads the keyed `harness_` family
+(`GetLatestCheckpointByPrefix`), so a lifecycle anchor written afterwards no
+longer supersedes the conversation checkpoint (§11).
 
 Retention (`sweepRetention` in `session_lifecycle.go`): with
 `spec.retention.eventRetentionSeconds` set, every event-mode pass — including
@@ -1251,20 +1271,20 @@ is the test gateway).
   `CreateCheckpoint` under `harness_<UID>_<turn>` and emits
   `harness.checkpointed` (internal, key `harness-checkpointed:<UID>:<turn>`).
   On startup with `harness.recovery.enabled` (default true) it reads the
-  latest checkpoint: a `harness_` ID restores the conversation prefix, turn
-  counter and stream cursor (Subscribe resumes from `checkpoint.sequence`),
+  latest keyed `harness_` checkpoint (`GetLatestCheckpointByPrefix`), separate
+  from the session controller's lifecycle anchors (`ckpt_<UID>_<phase>`) in the
+  legacy latest-wins slot: a `harness_` ID restores the conversation prefix,
+  turn counter and stream cursor (Subscribe resumes from `checkpoint.sequence`),
   emits `harness.recovered` (internal, key
   `harness-recovered:<UID>:<checkpointSequence>:<attempt>`) and replays only
-  events after the checkpoint — so retention-deleted history survives. The
-  checkpoint slot is shared latest-wins with the session controller's
-  lifecycle anchors (`ckpt_<UID>_<phase>`): recovery reads only `harness_`
-  IDs, so an anchor written after a harness checkpoint supersedes it and
-  recovery falls back to a fresh start (if retention has since removed the
-  covered events, that conversation is no longer recoverable — separate
-  checkpoint storage is a follow-up); an unreadable or invalid checkpoint
-  state (bad JSON, negative turns/sequence, state/checkpoint sequence
-  mismatch, turns without messages) logs and starts fresh too — the slot is
-  client-writable, so corruption never wedges the session. A terminal
+  events after the checkpoint — so retention-deleted history survives even when
+  a lifecycle anchor was written after the conversation checkpoint. Version
+  skew: a new harness against an old event-api that ignores `?prefix=` gets the
+  legacy latest (maybe an anchor); the `harness_` ID guard rejects it and
+  recovery fresh-starts — today's behavior, a safe degradation. An unreadable or
+  invalid checkpoint state (bad JSON, negative turns/sequence, state/checkpoint
+  sequence mismatch, turns without messages) logs and starts fresh too — the
+  slot is client-writable, so corruption never wedges the session. A terminal
   session skips recovery entirely (no backoff, no `harness.recovered`). Recovery
   attempts are counted from `harness.recovered` events after the checkpoint's
   sequence (the current crash loop only): a healthy recovery followed by a

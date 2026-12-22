@@ -61,7 +61,7 @@ const (
 //	GET  /v1/sessions/{session}/events/{eventId}  fetch one event (unfiltered)
 //	GET  /v1/sessions/{session}/stream            SSE (?afterSequence=&visibility=)
 //	POST /v1/sessions/{session}/checkpoint        store latest checkpoint
-//	GET  /v1/sessions/{session}/checkpoint        fetch latest checkpoint
+//	GET  /v1/sessions/{session}/checkpoint        fetch latest (?prefix= keyed history)
 //	GET  /healthz                                 liveness
 func NewHandler(store EventStore) http.Handler {
 	return NewHandlerWithHeartbeat(store, defaultSSEHeartbeat)
@@ -398,7 +398,15 @@ func (h *apiHandler) getCheckpoint(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	cp, err := h.store.GetCheckpoint(r.Context(), sessionID)
+	// Additive ?prefix= selects the keyed history (latest-by-write-order match);
+	// an absent prefix keeps the byte-identical legacy latest-wins response.
+	var cp *Checkpoint
+	var err error
+	if q := r.URL.Query(); q.Has("prefix") {
+		cp, err = h.store.GetLatestCheckpointByPrefix(r.Context(), sessionID, q.Get("prefix"))
+	} else {
+		cp, err = h.store.GetCheckpoint(r.Context(), sessionID)
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

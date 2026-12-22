@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -299,6 +300,201 @@ func testStoreContract(t *testing.T, store EventStore) {
 		got, err = store.GetCheckpoint(ctx, p+"empty")
 		require.NoError(t, err)
 		assert.Nil(t, got)
+	})
+
+	// Keyed history: GetLatestCheckpointByPrefix selects the most recently
+	// WRITTEN checkpoint whose ID starts with prefix, independent of the
+	// legacy latest-wins slot. Absent session/prefix -> (nil, nil).
+	t.Run("KeyedCheckpointEmpty", func(t *testing.T) {
+		p := sessionPrefix(t)
+		ctx := context.Background()
+
+		got, err := store.GetLatestCheckpointByPrefix(ctx, p+"absent", "harness_")
+		require.NoError(t, err)
+		assert.Nil(t, got)
+
+		// Empty prefix matches any ID; an empty session still yields nil.
+		got, err = store.GetLatestCheckpointByPrefix(ctx, p+"absent", "")
+		require.NoError(t, err)
+		assert.Nil(t, got)
+
+		// A session with only a non-matching checkpoint yields nil for the prefix.
+		s1 := p + "s1"
+		require.NoError(t, store.CreateCheckpoint(ctx, s1, Checkpoint{CheckpointID: "ckpt_x_Running", Sequence: 1}))
+		got, err = store.GetLatestCheckpointByPrefix(ctx, s1, "harness_")
+		require.NoError(t, err)
+		assert.Nil(t, got)
+	})
+
+	// Prefix isolation: harness_ conversation checkpoints and ckpt_ lifecycle
+	// anchors live in separate families; a newer anchor must not shadow the
+	// harness checkpoint. Prefix matching is literal (no LIKE wildcards).
+	t.Run("KeyedCheckpointPrefixIsolation", func(t *testing.T) {
+		p := sessionPrefix(t)
+		s1 := p + "s1"
+		ctx := context.Background()
+
+		require.NoError(t, store.CreateCheckpoint(ctx, s1, Checkpoint{
+			CheckpointID: "harness_uid_1", Sequence: 5, State: json.RawMessage(`{"turns":1}`),
+		}))
+		// A lifecycle anchor written afterwards wins the legacy slot...
+		require.NoError(t, store.CreateCheckpoint(ctx, s1, Checkpoint{
+			CheckpointID: "ckpt_uid_Running", Sequence: 99, State: json.RawMessage(`{"phase":"Running"}`),
+		}))
+		legacy, err := store.GetCheckpoint(ctx, s1)
+		require.NoError(t, err)
+		require.NotNil(t, legacy)
+		assert.Equal(t, "ckpt_uid_Running", legacy.CheckpointID)
+
+		// ...but the keyed harness_ query still returns the conversation checkpoint.
+		got, err := store.GetLatestCheckpointByPrefix(ctx, s1, "harness_")
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, "harness_uid_1", got.CheckpointID)
+		assert.JSONEq(t, `{"turns":1}`, string(got.State))
+
+		got, err = store.GetLatestCheckpointByPrefix(ctx, s1, "ckpt_")
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, "ckpt_uid_Running", got.CheckpointID)
+
+		// Literal prefix: "harness_" must not match "harnessX_" (no wildcard).
+		require.NoError(t, store.CreateCheckpoint(ctx, s1, Checkpoint{CheckpointID: "harnessX_uid_1", Sequence: 7}))
+		got, err = store.GetLatestCheckpointByPrefix(ctx, s1, "harness_")
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, "harness_uid_1", got.CheckpointID, "literal prefix must not match harnessX_")
+	})
+
+	// Latest-by-WRITE-ORDER, not ID/Sequence/CreatedAt: a checkpoint written
+	// last with a smaller ID, smaller Sequence and earlier CreatedAt still wins
+	// (clock-immune last-write-wins). TWO families under one prefix so both
+	// candidates survive same-family pruning and the ordering is really asserted.
+	t.Run("KeyedCheckpointLatestByWriteOrder", func(t *testing.T) {
+		p := sessionPrefix(t)
+		s1 := p + "s1"
+		ctx := context.Background()
+
+		early := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+		late := time.Now().UTC().Truncate(time.Second)
+		require.NoError(t, store.CreateCheckpoint(ctx, s1, Checkpoint{
+			CheckpointID: "harness_z_9", Sequence: 90, State: json.RawMessage(`{"n":9}`), CreatedAt: late,
+		}))
+		// Written LAST, but smaller ID, smaller Sequence, earlier CreatedAt.
+		require.NoError(t, store.CreateCheckpoint(ctx, s1, Checkpoint{
+			CheckpointID: "harness_a_2", Sequence: 2, State: json.RawMessage(`{"n":2}`), CreatedAt: early,
+		}))
+
+		// Both families survive pruning (distinct families), so two candidates
+		// compete — the test is not vacuous.
+		first, err := store.GetLatestCheckpointByPrefix(ctx, s1, "harness_z_")
+		require.NoError(t, err)
+		require.NotNil(t, first, "the earlier family must survive pruning")
+		assert.Equal(t, "harness_z_9", first.CheckpointID)
+
+		got, err := store.GetLatestCheckpointByPrefix(ctx, s1, "harness_")
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, "harness_a_2", got.CheckpointID, "latest by write order, not ID/Sequence/CreatedAt")
+		assert.JSONEq(t, `{"n":2}`, string(got.State))
+	})
+
+	// Underscore-less IDs are their own family (only same-ID upserts replace
+	// them): writing "snap" after "snapshot" must NOT prune "snapshot". Pins
+	// memory/postgres equivalence for legal client-set IDs without "_".
+	t.Run("KeyedCheckpointNoUnderscoreFamily", func(t *testing.T) {
+		p := sessionPrefix(t)
+		s1 := p + "s1"
+		ctx := context.Background()
+
+		require.NoError(t, store.CreateCheckpoint(ctx, s1, Checkpoint{
+			CheckpointID: "snapshot", Sequence: 1, State: json.RawMessage(`{"v":1}`),
+		}))
+		require.NoError(t, store.CreateCheckpoint(ctx, s1, Checkpoint{
+			CheckpointID: "snap", Sequence: 2, State: json.RawMessage(`{"v":2}`),
+		}))
+
+		// "snapshot" survives the "snap" write (distinct underscore-less families).
+		got, err := store.GetLatestCheckpointByPrefix(ctx, s1, "snapshot")
+		require.NoError(t, err)
+		require.NotNil(t, got, "underscore-less ID must not be pruned by a shorter prefix write")
+		assert.Equal(t, "snapshot", got.CheckpointID)
+		assert.JSONEq(t, `{"v":1}`, string(got.State))
+
+		// Literal prefix "snap" matches both; the latest write ("snap") wins.
+		got, err = store.GetLatestCheckpointByPrefix(ctx, s1, "snap")
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, "snap", got.CheckpointID)
+	})
+
+	// Same-ID upsert replaces the keyed row's state and refreshes its write
+	// order; the legacy slot is updated too.
+	t.Run("KeyedCheckpointSameIDUpsert", func(t *testing.T) {
+		p := sessionPrefix(t)
+		s1 := p + "s1"
+		ctx := context.Background()
+
+		require.NoError(t, store.CreateCheckpoint(ctx, s1, Checkpoint{
+			CheckpointID: "harness_uid_1", Sequence: 1, State: json.RawMessage(`{"v":1}`),
+		}))
+		require.NoError(t, store.CreateCheckpoint(ctx, s1, Checkpoint{
+			CheckpointID: "harness_uid_1", Sequence: 2, State: json.RawMessage(`{"v":2}`),
+		}))
+		got, err := store.GetLatestCheckpointByPrefix(ctx, s1, "harness_")
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, "harness_uid_1", got.CheckpointID)
+		assert.Equal(t, int64(2), got.Sequence)
+		assert.JSONEq(t, `{"v":2}`, string(got.State))
+
+		legacy, err := store.GetCheckpoint(ctx, s1)
+		require.NoError(t, err)
+		require.NotNil(t, legacy)
+		assert.JSONEq(t, `{"v":2}`, string(legacy.State))
+	})
+
+	// The legacy GetCheckpoint contract is unchanged by keyed history: it
+	// always returns the overall latest write, regardless of prefix queries.
+	t.Run("KeyedCheckpointLegacyUnaffected", func(t *testing.T) {
+		p := sessionPrefix(t)
+		s1 := p + "s1"
+		ctx := context.Background()
+
+		require.NoError(t, store.CreateCheckpoint(ctx, s1, Checkpoint{CheckpointID: "harness_uid_1", Sequence: 1}))
+		require.NoError(t, store.CreateCheckpoint(ctx, s1, Checkpoint{CheckpointID: "harness_uid_2", Sequence: 2}))
+		_, err := store.GetLatestCheckpointByPrefix(ctx, s1, "harness_")
+		require.NoError(t, err)
+		legacy, err := store.GetCheckpoint(ctx, s1)
+		require.NoError(t, err)
+		require.NotNil(t, legacy)
+		assert.Equal(t, "harness_uid_2", legacy.CheckpointID, "legacy slot stays overall latest-wins")
+
+		// Empty prefix returns the overall latest keyed write (== legacy latest).
+		got, err := store.GetLatestCheckpointByPrefix(ctx, s1, "")
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, "harness_uid_2", got.CheckpointID)
+	})
+
+	// Growth control: many same-family writes keep the latest correct (the
+	// store prunes superseded same-family rows; semantics never degrade).
+	t.Run("KeyedCheckpointManyWritesLatest", func(t *testing.T) {
+		p := sessionPrefix(t)
+		s1 := p + "s1"
+		ctx := context.Background()
+
+		for i := 1; i <= 200; i++ {
+			require.NoError(t, store.CreateCheckpoint(ctx, s1, Checkpoint{
+				CheckpointID: "harness_uid_" + strconv.Itoa(i), Sequence: int64(i),
+				State: json.RawMessage(`{"turn":` + strconv.Itoa(i) + `}`),
+			}))
+		}
+		got, err := store.GetLatestCheckpointByPrefix(ctx, s1, "harness_")
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, "harness_uid_200", got.CheckpointID)
+		assert.JSONEq(t, `{"turn":200}`, string(got.State))
 	})
 
 	// Acceptance 5: Get with unknown eventID -> ErrEventNotFound.

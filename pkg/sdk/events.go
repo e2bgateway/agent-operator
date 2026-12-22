@@ -218,6 +218,30 @@ func (c *Client) GetCheckpoint(ctx context.Context, ns, session string) (*Checkp
 	}
 }
 
+// GetLatestCheckpointByPrefix fetches the keyed history's most recently written
+// checkpoint whose ID starts with prefix (GET checkpoint?prefix=); 404 maps to
+// (nil, nil). An old server ignores ?prefix and returns the legacy latest.
+func (c *Client) GetLatestCheckpointByPrefix(ctx context.Context, ns, session, prefix string) (*Checkpoint, error) {
+	q := url.Values{}
+	q.Set("prefix", prefix)
+	code, data, err := c.do(ctx, http.MethodGet, c.sessionURL(ns, session, "checkpoint", q), nil)
+	if err != nil {
+		return nil, fmt.Errorf("get keyed checkpoint for session %q: %w", session, err)
+	}
+	switch code {
+	case http.StatusOK:
+		var cp Checkpoint
+		if err := json.Unmarshal(data, &cp); err != nil {
+			return nil, fmt.Errorf("decode keyed checkpoint for session %q: %w", session, err)
+		}
+		return &cp, nil
+	case http.StatusNotFound:
+		return nil, nil
+	default:
+		return nil, fmt.Errorf("get keyed checkpoint for session %q: status %d: %s", session, code, apiErrorMessage(data))
+	}
+}
+
 // stream maintains the SSE connection until ctx is done, reconnecting with
 // the last observed sequence after drops. A permanent 4xx failure (except
 // 408/429) stops the loop after reporting the error. visibility ("" = server
