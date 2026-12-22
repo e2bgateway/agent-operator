@@ -834,9 +834,11 @@ against the same semantics.
   transaction (per-session advisory lock); `GetCheckpoint` reads the legacy
   slot unchanged, `GetLatestCheckpointByPrefix` reads keyed by `write_order`.
   Each write prunes superseded same-family rows (family = ID minus its last
-  `_` segment) and caps rows per session (64, oldest evicted); `OpenPostgres`
-  idempotently backfills the legacy latest into keyed so upgraded harness
-  checkpoints survive recovery. Append
+  `_` segment) and caps rows per session (64, oldest evicted); the replaced
+  same-ID generation is reported as superseded too. `OpenPostgres`
+  idempotently backfills the legacy latest into keyed per session under the
+  same advisory lock, so a concurrent write cannot be shadowed by a
+  re-inserted older row and upgraded harness checkpoints survive recovery. Append
   runs in a transaction with a per-session advisory lock serializing
   sequence assignment: seq = GREATEST(MAX(sequence), high-water)+1, and the
   high-water advances only on committed inserts — retention deletes never
@@ -881,9 +883,12 @@ keys (pure PathEscape output) and sibling keys are provably disjoint
 keyspaces. The object is a sibling file in the session directory — no
 directory at `<session>/<ID>` is ever created and a legacy flat file there
 cannot block the write) and stored as a `{"$ref","size"}` stub; checkpoint
-State takes the same path under a distinct `<session>/chk/<checkpointID>`
-namespace
-(caller-set EventID "chk" is rejected, so no event key prefix reaches it).
+State takes the same path under a distinct
+`<session>/chk/<checkpointID>%2f<nonce>` namespace (fresh nonce per offload:
+a reused CheckpointID writes a NEW generation key, so prune cleanup deletes
+only the superseded generation's object — never a concurrent same-ID
+restore's; caller-set EventID "chk" is rejected, so no event key prefix
+reaches it).
 Caller-set IDs with empty, `.` or `..` path segments are rejected too:
 PathEscape leaves them intact and the filesystem would collapse the key
 onto another object. Oversized payloads are always offloaded (no existence
@@ -898,10 +903,13 @@ alone. A checkpoint offload is refused while a pre-upgrade EventID-"chk"
 row is live (it owns the flat `<session>/chk` object) or the stored
 checkpoint is a genuine legacy stub — a flat-key `$ref`, size over the
 inline limit AND a backing object at the stored ref; an inline lookalike
-owns nothing and never vetoes. The keyed history prunes superseded same-family
-checkpoints on write; their offloaded objects are deleted best-effort with an
-ownership check (never an object the legacy slot or the new row still
-references, never a legacy flat stub). The legacy latest-wins slot is kept.
+owns nothing and never vetoes. The keyed history reports superseded rows on
+write (same-family prunes, cap evictions, the replaced same-ID generation);
+their offloaded objects are deleted best-effort by the EXACT generation key
+read from the superseded stub — never a re-derived ID key a concurrent
+same-ID restore may have rewritten — with an ownership check (never an object
+the legacy slot or the new row still references, never a legacy flat stub).
+The legacy latest-wins slot is kept.
 
 Reads resolve server-side: `Read`/`Get`/`GetCheckpoint`/
 `GetLatestCheckpointByPrefix`/`Subscribe` dereference genuine offload stubs via

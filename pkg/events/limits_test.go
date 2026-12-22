@@ -48,6 +48,15 @@ func assertOffloadRef(t *testing.T, ref testPayloadRef, session, id string) {
 	assert.Len(t, strings.TrimPrefix(ref.Ref, prefix), 16, "nonce must be hex(8 bytes)")
 }
 
+// assertCheckpointOffloadRef checks the checkpoint sibling key shape:
+// sessionID/chk/checkpointID%2f<16 hex> (fresh generation per offload).
+func assertCheckpointOffloadRef(t *testing.T, ref testPayloadRef, session, id string) {
+	t.Helper()
+	prefix := url.PathEscape(session) + "/chk/" + url.PathEscape(id) + "%2f"
+	require.True(t, strings.HasPrefix(ref.Ref, prefix), "checkpoint offload key %q must start with %q", ref.Ref, prefix)
+	assert.Len(t, strings.TrimPrefix(ref.Ref, prefix), 16, "nonce must be hex(8 bytes)")
+}
+
 // storedOffloadRef fetches an event's stored stub from the INNER store
 // (wrapper reads resolve offloaded payloads) and decodes its ref.
 func storedOffloadRef(t *testing.T, s *LimitingStore, session, id string) testPayloadRef {
@@ -586,7 +595,6 @@ func TestLimitingStoreCheckpointOffload(t *testing.T) {
 		WantCheckpointID string
 		WantGeneratedID  bool
 		WantOffloaded    bool
-		WantRef          string // exact expected ref when set (otherwise derived from the stored ID).
 		WantMaxStub      int
 		WantInlineJSON   string
 		WantObjectEquals string
@@ -612,7 +620,6 @@ func TestLimitingStoreCheckpointOffload(t *testing.T) {
 			State:            bigState,
 			WantCheckpointID: "ckpt_big",
 			WantOffloaded:    true,
-			WantRef:          url.PathEscape("ns1/s1") + "/chk/ckpt_big",
 			WantMaxStub:      64 + 64,
 			WantContains:     []string{"[REDACTED]", strings.Repeat("x", 100)},
 			WantMissing:      []string{"supersecretvalue"},
@@ -650,13 +657,14 @@ func TestLimitingStoreCheckpointOffload(t *testing.T) {
 		},
 	} {
 		t.Run(tc.Scenario, func(t *testing.T) {
-			objects := NewFilesystemObjectStore(t.TempDir())
+			objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
 			s := NewLimitingStore(NewMemoryStore(), objects, tc.MaxBytes)
 			ctx := context.Background()
 
 			if tc.Prior != nil {
 				require.NoError(t, s.CreateCheckpoint(ctx, tc.Session, *tc.Prior))
 			}
+			putsBefore := len(objects.puts)
 			require.NoError(t, s.CreateCheckpoint(ctx, tc.Session, Checkpoint{CheckpointID: tc.CheckpointID, Sequence: tc.Sequence, State: tc.State}))
 
 			// Stored-form assertions read the inner store: GetCheckpoint resolves.
@@ -674,11 +682,7 @@ func TestLimitingStoreCheckpointOffload(t *testing.T) {
 			if tc.WantOffloaded {
 				var ref testPayloadRef
 				require.NoError(t, json.Unmarshal(cp.State, &ref), "oversized state must be the stub")
-				wantRef := tc.WantRef
-				if wantRef == "" {
-					wantRef = url.PathEscape(tc.Session) + "/chk/" + url.PathEscape(cp.CheckpointID)
-				}
-				assert.Equal(t, wantRef, ref.Ref)
+				assertCheckpointOffloadRef(t, ref, tc.Session, cp.CheckpointID)
 				if tc.WantMaxStub > 0 {
 					assert.LessOrEqual(t, len(cp.State), tc.WantMaxStub, "stored state must be the small stub")
 				}
@@ -698,8 +702,7 @@ func TestLimitingStoreCheckpointOffload(t *testing.T) {
 			}
 
 			assert.JSONEq(t, tc.WantInlineJSON, string(cp.State))
-			_, err = objects.Get(ctx, url.PathEscape(tc.Session)+"/chk/"+url.PathEscape(cp.CheckpointID))
-			require.ErrorIs(t, err, os.ErrNotExist, "small state must not be offloaded")
+			assert.Len(t, objects.puts, putsBefore, "small state must not be offloaded")
 		})
 	}
 }
@@ -823,7 +826,7 @@ func TestLimitingStoreCheckpointKeyDoesNotAliasEventID(t *testing.T) {
 	require.NotNil(t, cp)
 	var cpRef testPayloadRef
 	require.NoError(t, json.Unmarshal(cp.State, &cpRef))
-	assert.Equal(t, url.PathEscape("ns1/s1")+"/chk/X", cpRef.Ref)
+	assertCheckpointOffloadRef(t, cpRef, "ns1/s1", "X")
 	assert.NotEqual(t, evRef.Ref, cpRef.Ref, "event and checkpoint offload keys must be distinct")
 
 	// Both objects are retrievable with their own payloads intact.
@@ -993,8 +996,9 @@ func TestLimitingStoreResolveDanglingRefFallsBackToStub(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "ckpt_big", Sequence: 1, State: largePayload()}))
 	evRef := storedOffloadRef(t, s, "s1", id)
+	cpRef := storedCheckpointRef(t, s, "s1")
 	require.NoError(t, objects.Delete(ctx, evRef.Ref))
-	require.NoError(t, objects.Delete(ctx, "s1/chk/ckpt_big"))
+	require.NoError(t, objects.Delete(ctx, cpRef.Ref))
 
 	stored, err := s.inner.Get(ctx, "s1", id)
 	require.NoError(t, err)
@@ -1010,9 +1014,9 @@ func TestLimitingStoreResolveDanglingRefFallsBackToStub(t *testing.T) {
 	cp, err := s.GetCheckpoint(ctx, "s1")
 	require.NoError(t, err, "a dangling checkpoint ref must not fail the read")
 	require.NotNil(t, cp)
-	var cpRef testPayloadRef
-	require.NoError(t, json.Unmarshal(cp.State, &cpRef))
-	assert.Equal(t, "s1/chk/ckpt_big", cpRef.Ref, "GetCheckpoint must fall back to the raw stub")
+	var gotRef testPayloadRef
+	require.NoError(t, json.Unmarshal(cp.State, &gotRef))
+	assert.Equal(t, cpRef.Ref, gotRef.Ref, "GetCheckpoint must fall back to the raw stub")
 
 	// Subscribe replay delivers the raw stub as well.
 	ch, err := s.Subscribe(ctx, "s1", 0)
@@ -1048,13 +1052,18 @@ func TestLimitingStoreKeyedCheckpointResolvesState(t *testing.T) {
 	assert.JSONEq(t, `{"cursor":1}`, string(cp.State))
 
 	// Dangling ref falls back to the raw stub, never a failed read.
-	require.NoError(t, objects.Delete(ctx, "s1/chk/harness_uid_1"))
+	stored, err := s.inner.GetLatestCheckpointByPrefix(ctx, "s1", "harness_")
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	var storedRef testPayloadRef
+	require.NoError(t, json.Unmarshal(stored.State, &storedRef))
+	require.NoError(t, objects.Delete(ctx, storedRef.Ref))
 	cp, err = s.GetLatestCheckpointByPrefix(ctx, "s1", "harness_")
 	require.NoError(t, err)
 	require.NotNil(t, cp)
 	var ref testPayloadRef
 	require.NoError(t, json.Unmarshal(cp.State, &ref))
-	assert.Equal(t, "s1/chk/harness_uid_1", ref.Ref)
+	assert.Equal(t, storedRef.Ref, ref.Ref)
 
 	// Absent prefix -> (nil, nil).
 	cp, err = s.GetLatestCheckpointByPrefix(ctx, "s1", "ckpt_")
@@ -1063,33 +1072,39 @@ func TestLimitingStoreKeyedCheckpointResolvesState(t *testing.T) {
 }
 
 // TestLimitingStorePrunedCheckpointObjectCleanup: pruning a superseded
-// same-family checkpoint deletes its offloaded object best-effort; the latest
-// object, same-ID upserts and the legacy slot's object are never deleted.
+// same-family checkpoint deletes its exact generation object best-effort; the
+// latest object, a same-ID upsert's fresh generation and the legacy slot's
+// object are never deleted (the replaced generation IS cleaned).
 func TestLimitingStorePrunedCheckpointObjectCleanup(t *testing.T) {
 	objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
 	s := NewLimitingStore(NewMemoryStore(), objects, 64)
 	ctx := context.Background()
 
 	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "harness_uid_1", Sequence: 1, State: largePayload()}))
+	ref1 := storedCheckpointRef(t, s, "s1")
 	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "harness_uid_2", Sequence: 2, State: largePayload()}))
+	ref2 := storedCheckpointRef(t, s, "s1")
 
-	_, err := objects.Get(ctx, "s1/chk/harness_uid_1")
+	_, err := objects.Get(ctx, ref1.Ref)
 	require.ErrorIs(t, err, os.ErrNotExist, "superseded offloaded object deleted")
-	assert.Contains(t, objects.deletes, "s1/chk/harness_uid_1")
-	raw, err := objects.Get(ctx, "s1/chk/harness_uid_2")
+	assert.Contains(t, objects.deletes, ref1.Ref)
+	raw, err := objects.Get(ctx, ref2.Ref)
 	require.NoError(t, err)
 	assert.Contains(t, string(raw), strings.Repeat("x", 100))
 
-	// Same-ID upsert overwrites the object, never deletes it.
+	// Same-ID upsert writes a fresh generation and cleans the replaced one.
 	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "harness_uid_2", Sequence: 3, State: largePayload()}))
-	_, err = objects.Get(ctx, "s1/chk/harness_uid_2")
-	require.NoError(t, err, "same-ID upsert keeps its object")
+	ref3 := storedCheckpointRef(t, s, "s1")
+	assert.NotEqual(t, ref2.Ref, ref3.Ref)
+	assert.Contains(t, objects.deletes, ref2.Ref, "the replaced generation's object is cleaned")
+	_, err = objects.Get(ctx, ref3.Ref)
+	require.NoError(t, err, "same-ID upsert keeps its current object")
 
 	// The legacy slot's referenced object survives pruning.
 	legacy, err := s.GetCheckpoint(ctx, "s1")
 	require.NoError(t, err)
 	require.NotNil(t, legacy)
-	_, err = objects.Get(ctx, "s1/chk/"+legacy.CheckpointID)
+	_, err = objects.Get(ctx, ref3.Ref)
 	require.NoError(t, err, "legacy-referenced object survives pruning")
 }
 
@@ -1122,11 +1137,18 @@ func TestLimitingStorePruneKeepsLegacyReferencedObject(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, stored)
 	inner.legacy = stored // legacy slot still references harness_uid_1's object
+	var ref1 testPayloadRef
+	require.NoError(t, json.Unmarshal(stored.State, &ref1))
 
 	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "harness_uid_2", Sequence: 2, State: largePayload()}))
-	_, err = objects.Get(ctx, "s1/chk/harness_uid_1")
+	_, err = objects.Get(ctx, ref1.Ref)
 	require.NoError(t, err, "legacy-referenced object must survive pruning")
-	_, err = objects.Get(ctx, "s1/chk/harness_uid_2")
+	stored2, err := inner.MemoryStore.GetCheckpoint(ctx, "s1")
+	require.NoError(t, err)
+	require.NotNil(t, stored2)
+	var ref2 testPayloadRef
+	require.NoError(t, json.Unmarshal(stored2.State, &ref2))
+	_, err = objects.Get(ctx, ref2.Ref)
 	require.NoError(t, err)
 }
 
@@ -1814,7 +1836,7 @@ func TestLimitingStoreCheckpointMigratesOrphanChkFile(t *testing.T) {
 	require.NotNil(t, cp)
 	var ref testPayloadRef
 	require.NoError(t, json.Unmarshal(cp.State, &ref))
-	assert.Equal(t, "s1/chk/cp1", ref.Ref)
+	assertCheckpointOffloadRef(t, ref, "s1", "cp1")
 	raw, err := objects.Get(ctx, ref.Ref)
 	require.NoError(t, err)
 	assert.Contains(t, string(raw), strings.Repeat("x", 100))
@@ -2085,7 +2107,7 @@ func TestLimitingStoreCheckpointVetoRequiresGenuineStub(t *testing.T) {
 			assert.Equal(t, "cp_new", cp.CheckpointID)
 			var ref testPayloadRef
 			require.NoError(t, json.Unmarshal(cp.State, &ref))
-			assert.Equal(t, "s1/chk/cp_new", ref.Ref)
+			assertCheckpointOffloadRef(t, ref, "s1", "cp_new")
 			raw, err := objects.Get(ctx, ref.Ref)
 			require.NoError(t, err)
 			assert.Contains(t, string(raw), strings.Repeat("x", 100))
@@ -2158,4 +2180,116 @@ func TestLimitingStoreReadResolvesOversizedFirstEvent(t *testing.T) {
 	empty, err := s.Read(ctx, "s1", page[0].Sequence, 0)
 	require.NoError(t, err)
 	assert.Empty(t, empty)
+}
+
+// storedCheckpointRef decodes the legacy slot's stored stub from the INNER
+// store (wrapper reads resolve offloaded state).
+func storedCheckpointRef(t *testing.T, s *LimitingStore, session string) testPayloadRef {
+	t.Helper()
+	cp, err := s.inner.GetCheckpoint(context.Background(), session)
+	require.NoError(t, err)
+	require.NotNil(t, cp)
+	var ref testPayloadRef
+	require.NoError(t, json.Unmarshal(cp.State, &ref))
+	return ref
+}
+
+// deleteHookObjectStore runs hook once, before the first Delete reaches the
+// filesystem — simulating a concurrent writer committing inside the cleanup
+// window (after the ownership read, before the object delete). The fired flag
+// (not sync.Once) keeps the hook's own nested cleanup Delete re-entrant.
+type deleteHookObjectStore struct {
+	*FilesystemObjectStore
+	fired bool
+	hook  func()
+}
+
+func (s *deleteHookObjectStore) Delete(ctx context.Context, key string) error {
+	if !s.fired && s.hook != nil {
+		s.fired = true
+		s.hook()
+	}
+	return s.FilesystemObjectStore.Delete(ctx, key)
+}
+
+// TestLimitingStorePruneSparesConcurrentSameIDRestore: writer B prunes
+// harness_uid_1 while writer C restores the SAME ID inside B's cleanup window
+// (after B's ownership read, before B's delete). C's committed checkpoint must
+// stay readable — pruning may only delete the superseded generation's object,
+// never a re-derived ID key that a concurrent restore has rewritten.
+func TestLimitingStorePruneSparesConcurrentSameIDRestore(t *testing.T) {
+	objects := &deleteHookObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
+	s := NewLimitingStore(NewMemoryStore(), objects, 64)
+	ctx := context.Background()
+	marker := func(m string) json.RawMessage {
+		return json.RawMessage(`{"marker":"` + m + `","data":"` + strings.Repeat("x", 100) + `"}`)
+	}
+
+	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "harness_uid_1", Sequence: 1, State: marker("first")}))
+	// C restores harness_uid_1 during B's first cleanup Delete.
+	objects.hook = func() {
+		require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "harness_uid_1", Sequence: 3, State: marker("restored")}))
+	}
+	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "harness_uid_2", Sequence: 2, State: marker("second")}))
+
+	cp, err := s.GetLatestCheckpointByPrefix(ctx, "s1", "harness_")
+	require.NoError(t, err)
+	require.NotNil(t, cp)
+	assert.Equal(t, "harness_uid_1", cp.CheckpointID)
+	assert.Contains(t, string(cp.State), `"marker":"restored"`, "C's restored checkpoint must stay readable")
+	assert.NotContains(t, string(cp.State), "$ref", "a dangling ref would fresh-start the harness")
+}
+
+// TestLimitingStoreSameIDUpsertCleansSupersededGeneration: a same-ID upsert
+// writes a NEW generation key and cleans the replaced generation's object —
+// the current object stays readable and no orphan accumulates per restore.
+func TestLimitingStoreSameIDUpsertCleansSupersededGeneration(t *testing.T) {
+	objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
+	s := NewLimitingStore(NewMemoryStore(), objects, 64)
+	ctx := context.Background()
+
+	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "harness_uid_1", Sequence: 1, State: largePayload()}))
+	ref1 := storedCheckpointRef(t, s, "s1")
+	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "harness_uid_1", Sequence: 2, State: largePayload()}))
+	ref2 := storedCheckpointRef(t, s, "s1")
+
+	assert.NotEqual(t, ref1.Ref, ref2.Ref, "a reused ID must write a fresh generation key")
+	assert.Contains(t, objects.deletes, ref1.Ref, "the superseded generation's object is cleaned")
+	raw, err := objects.Get(ctx, ref2.Ref)
+	require.NoError(t, err, "the current generation's object must survive")
+	assert.Len(t, raw, ref2.Size)
+	cp, err := s.GetCheckpoint(ctx, "s1")
+	require.NoError(t, err)
+	require.NotNil(t, cp)
+	assert.Contains(t, string(cp.State), strings.Repeat("x", 100), "the upserted checkpoint resolves")
+}
+
+// TestLimitingStoreLegacyDeterministicCheckpointKeyMigration: a pre-generation
+// checkpoint stub refs the exact deterministic key "<session>/chk/<id>": it
+// still resolves, and pruning deletes that exact legacy object while the new
+// generation's object stays intact.
+func TestLimitingStoreLegacyDeterministicCheckpointKeyMigration(t *testing.T) {
+	objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
+	inner := NewMemoryStore()
+	s := NewLimitingStore(inner, objects, 64)
+	ctx := context.Background()
+
+	legacyKey := "s1/chk/harness_uid_1"
+	payload := []byte(`{"marker":"legacy","data":"` + strings.Repeat("x", 100) + `"}`)
+	require.NoError(t, objects.Put(ctx, legacyKey, payload))
+	stub := json.RawMessage(`{"$ref":"` + legacyKey + `","size":` + fmt.Sprint(len(payload)) + `}`)
+	require.NoError(t, inner.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "harness_uid_1", Sequence: 1, State: stub}))
+
+	cp, err := s.GetCheckpoint(ctx, "s1")
+	require.NoError(t, err)
+	require.NotNil(t, cp)
+	assert.Equal(t, string(payload), string(cp.State), "the legacy deterministic stub must resolve")
+
+	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "harness_uid_2", Sequence: 2, State: largePayload()}))
+	assert.Contains(t, objects.deletes, legacyKey, "the superseded legacy object is cleaned")
+	ref2 := storedCheckpointRef(t, s, "s1")
+	assert.NotEqual(t, legacyKey, ref2.Ref)
+	raw, err := objects.Get(ctx, ref2.Ref)
+	require.NoError(t, err, "the new generation's object must survive")
+	assert.Contains(t, string(raw), strings.Repeat("x", 100))
 }

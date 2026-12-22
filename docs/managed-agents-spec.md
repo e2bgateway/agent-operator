@@ -412,7 +412,9 @@ Source: `pkg/events` (model `event.go`, contract `store.go`, adapters
   the write; retention cleanup never deletes a reused EventID's live
   object; EventID "chk" reserved; caller-set IDs
   with empty/`.`/`..` path segments rejected; checkpoints:
-  `<session>/chk/<id>`) and stored as `{"$ref","size"}` stubs;
+  `<session>/chk/<id>%2f<nonce>`, fresh generation per offload so prune
+  cleanup never deletes a concurrent same-ID restore's object) and stored
+  as `{"$ref","size"}` stubs;
   idempotency-hit and duplicate-rejection orphans cleaned; an ownership
   pre-check (inner.Get) gates the legacy flat-file migration (orphan flat
   files removed as hygiene; a live row's file stays), and a checkpoint

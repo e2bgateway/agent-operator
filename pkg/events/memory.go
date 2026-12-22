@@ -193,7 +193,8 @@ func (s *MemoryStore) CreateCheckpoint(ctx context.Context, sessionID string, ch
 
 // createCheckpointWithPruning upserts the legacy slot and the keyed history,
 // pruning superseded same-family rows and enforcing the per-session row cap.
-// It returns the pruned rows so LimitingStore can clean their offloaded objects.
+// It returns the superseded rows (prunes plus the replaced same-ID generation)
+// so LimitingStore can clean their offloaded objects.
 func (s *MemoryStore) createCheckpointWithPruning(ctx context.Context, sessionID string, checkpoint Checkpoint) ([]Checkpoint, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -218,11 +219,16 @@ func (s *MemoryStore) createCheckpointWithPruning(ctx context.Context, sessionID
 	if st.keyed == nil {
 		st.keyed = make(map[string]keyedCheckpoint)
 	}
+	var pruned []Checkpoint
+	// The replaced same-ID generation is superseded too: report its stored
+	// stub so LimitingStore cleans that generation's offloaded object.
+	if old, ok := st.keyed[cp.CheckpointID]; ok {
+		pruned = append(pruned, old.cp)
+	}
 	keyed := cp
 	keyed.State = bytes.Clone(cp.State) // independent of the legacy slot
 	st.keyed[cp.CheckpointID] = keyedCheckpoint{cp: keyed, order: st.keyedWrites}
 
-	var pruned []Checkpoint
 	family := checkpointFamily(cp.CheckpointID)
 	for id, k := range st.keyed {
 		if id != cp.CheckpointID && checkpointFamily(id) == family {

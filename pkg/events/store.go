@@ -85,9 +85,10 @@ type EventStore interface {
 const maxKeyedCheckpointsPerSession = 64
 
 // keyedCheckpointWriter is the CreateCheckpoint variant implemented by the
-// memory and postgres adapters: it reports the keyed-history rows pruned by the
-// write so LimitingStore can clean their offloaded objects. Stores without
-// keyed pruning (e.g. a remote HTTPStore) fall back to plain CreateCheckpoint.
+// memory and postgres adapters: it reports the keyed-history rows superseded
+// by the write (same-family prunes, cap evictions, the replaced same-ID
+// generation) so LimitingStore can clean their offloaded objects. Stores
+// without keyed pruning (e.g. a remote HTTPStore) fall back to CreateCheckpoint.
 type keyedCheckpointWriter interface {
 	createCheckpointWithPruning(ctx context.Context, sessionID string, checkpoint Checkpoint) (pruned []Checkpoint, err error)
 }

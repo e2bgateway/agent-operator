@@ -621,3 +621,147 @@ func TestPostgresKeyedWriteOrder(t *testing.T) {
 	require.NotNil(t, got)
 	assert.Equal(t, int64(2), got.Sequence, "dual-write: keyed row updated")
 }
+
+// TestPostgresKeyedBackfillSessionLock: the startup keyed backfill must take
+// the per-session advisory lock createCheckpointWithPruning holds. While a
+// concurrent writer holds that lock, OpenPostgres's backfill for the session
+// must block (not copy the legacy row); once released it proceeds. Without the
+// lock the backfill copies immediately regardless of the held lock.
+func TestPostgresKeyedBackfillSessionLock(t *testing.T) {
+	store := openPostgresForTest(t)
+	ctx := t.Context()
+	session, err := randomID("bflock_")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		bg := context.Background()
+		_, _ = store.db.ExecContext(bg, `DELETE FROM agent_checkpoints WHERE session_id=$1`, session)
+		_, _ = store.db.ExecContext(bg, `DELETE FROM agent_checkpoints_keyed WHERE session_id=$1`, session)
+	})
+
+	// Pre-upgrade legacy checkpoint, no keyed row.
+	_, err = store.db.ExecContext(ctx, `INSERT INTO agent_checkpoints (session_id, checkpoint_id, sequence, state, created_at)
+		VALUES ($1,'harness_uid_1',1,'{"turns":1}',NOW())`, session)
+	require.NoError(t, err)
+
+	// A concurrent writer holds the per-session checkpoint lock.
+	conn, err := store.db.Conn(ctx)
+	require.NoError(t, err)
+	tx, err := conn.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	committed := false
+	t.Cleanup(func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+		_ = conn.Close() // after rollback: Close blocks on an open tx
+	})
+	_, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, session)
+	require.NoError(t, err)
+
+	keyedExists := func() bool {
+		var n int
+		require.NoError(t, store.db.QueryRowContext(ctx,
+			`SELECT count(*) FROM agent_checkpoints_keyed WHERE session_id=$1`, session).Scan(&n))
+		return n > 0
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		upgraded, oerr := OpenPostgres(os.Getenv("EVENTS_POSTGRES_DSN"))
+		if oerr == nil {
+			_ = upgraded.Close()
+		}
+		done <- oerr
+	}()
+
+	// While the lock is held the backfill must not copy the row nor return.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case oerr := <-done:
+			require.NoError(t, oerr)
+			t.Fatal("OpenPostgres returned while the session checkpoint lock was held: backfill is not serialized")
+		default:
+		}
+		require.False(t, keyedExists(), "backfill copied the legacy row while the session lock was held")
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Release the lock; the backfill now proceeds and copies the legacy row.
+	require.NoError(t, tx.Commit())
+	committed = true
+	select {
+	case oerr := <-done:
+		require.NoError(t, oerr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("OpenPostgres did not finish after the session lock was released")
+	}
+	assert.True(t, keyedExists(), "backfill copies the legacy checkpoint once the lock is free")
+}
+
+// TestPostgresCheckpointGenerationCleanup: over postgres, a same-ID restore
+// landing inside the prune cleanup window must stay readable — pruning deletes
+// only the superseded generation's object, never the concurrent restore's.
+func TestPostgresCheckpointGenerationCleanup(t *testing.T) {
+	store := openPostgresForTest(t)
+	ctx := t.Context()
+	session, err := randomID("gen_")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		bg := context.Background()
+		_, _ = store.db.ExecContext(bg, `DELETE FROM agent_checkpoints WHERE session_id=$1`, session)
+		_, _ = store.db.ExecContext(bg, `DELETE FROM agent_checkpoints_keyed WHERE session_id=$1`, session)
+	})
+	objects := &deleteHookObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
+	s := NewLimitingStore(store, objects, 64)
+	marker := func(m string) json.RawMessage {
+		return json.RawMessage(`{"marker":"` + m + `","data":"` + strings.Repeat("x", 100) + `"}`)
+	}
+
+	require.NoError(t, s.CreateCheckpoint(ctx, session, Checkpoint{CheckpointID: "harness_uid_1", Sequence: 1, State: marker("first")}))
+	objects.hook = func() {
+		require.NoError(t, s.CreateCheckpoint(ctx, session, Checkpoint{CheckpointID: "harness_uid_1", Sequence: 3, State: marker("restored")}))
+	}
+	require.NoError(t, s.CreateCheckpoint(ctx, session, Checkpoint{CheckpointID: "harness_uid_2", Sequence: 2, State: marker("second")}))
+
+	cp, err := s.GetLatestCheckpointByPrefix(ctx, session, "harness_")
+	require.NoError(t, err)
+	require.NotNil(t, cp)
+	assert.Equal(t, "harness_uid_1", cp.CheckpointID)
+	assert.Contains(t, string(cp.State), `"marker":"restored"`, "the concurrent restore must stay readable")
+	assert.NotContains(t, string(cp.State), "$ref")
+}
+
+// TestPostgresSameIDUpsertCleansSupersededGeneration: over postgres, a same-ID
+// upsert writes a NEW generation key and the replaced generation's object is
+// cleaned (the family-prune scan must not clobber the replaced-row report).
+func TestPostgresSameIDUpsertCleansSupersededGeneration(t *testing.T) {
+	store := openPostgresForTest(t)
+	ctx := t.Context()
+	session, err := randomID("sameid_")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		bg := context.Background()
+		_, _ = store.db.ExecContext(bg, `DELETE FROM agent_checkpoints WHERE session_id=$1`, session)
+		_, _ = store.db.ExecContext(bg, `DELETE FROM agent_checkpoints_keyed WHERE session_id=$1`, session)
+	})
+	objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
+	s := NewLimitingStore(store, objects, 64)
+
+	require.NoError(t, s.CreateCheckpoint(ctx, session, Checkpoint{CheckpointID: "harness_uid_1", Sequence: 1, State: largePayload()}))
+	ref1 := storedCheckpointRef(t, s, session)
+	require.NoError(t, s.CreateCheckpoint(ctx, session, Checkpoint{CheckpointID: "harness_uid_1", Sequence: 2, State: largePayload()}))
+	ref2 := storedCheckpointRef(t, s, session)
+
+	assert.NotEqual(t, ref1.Ref, ref2.Ref, "a reused ID must write a fresh generation key")
+	assert.Contains(t, objects.deletes, ref1.Ref, "the superseded generation's object is cleaned")
+	_, err = objects.Get(ctx, ref1.Ref)
+	require.ErrorIs(t, err, os.ErrNotExist, "superseded generation object deleted")
+	raw, err := objects.Get(ctx, ref2.Ref)
+	require.NoError(t, err, "the current generation's object must survive")
+	assert.Len(t, raw, ref2.Size)
+	cp, err := s.GetCheckpoint(ctx, session)
+	require.NoError(t, err)
+	require.NotNil(t, cp)
+	assert.Contains(t, string(cp.State), strings.Repeat("x", 100), "the upserted checkpoint resolves")
+}

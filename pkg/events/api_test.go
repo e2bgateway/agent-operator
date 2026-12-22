@@ -732,19 +732,18 @@ func TestAPICheckpointRedactionAndOffload(t *testing.T) {
 	assert.JSONEq(t, wantResolved, string(cp.State))
 
 	// The stored form stays the {"$ref","size"} stub; the object holds the
-	// redacted state.
-	refKey := url.PathEscape("ns1/s1") + "/chk/ckpt_big"
-	raw, err := objects.Get(context.Background(), refKey)
-	require.NoError(t, err)
-	assert.NotContains(t, string(raw), "supersecretvalue")
-	assert.Contains(t, string(raw), "[REDACTED]")
-	assert.Contains(t, string(raw), strings.Repeat("x", 100))
+	// redacted state under a fresh generation key.
 	stored, err := store.inner.GetCheckpoint(context.Background(), "ns1/s1")
 	require.NoError(t, err)
 	require.NotNil(t, stored)
 	var ref testPayloadRef
 	require.NoError(t, json.Unmarshal(stored.State, &ref))
-	assert.Equal(t, refKey, ref.Ref)
+	assertCheckpointOffloadRef(t, ref, "ns1/s1", "ckpt_big")
+	raw, err := objects.Get(context.Background(), ref.Ref)
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), "supersecretvalue")
+	assert.Contains(t, string(raw), "[REDACTED]")
+	assert.Contains(t, string(raw), strings.Repeat("x", 100))
 	assert.Len(t, raw, ref.Size)
 }
 

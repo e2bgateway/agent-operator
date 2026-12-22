@@ -53,9 +53,12 @@ type payloadRef struct {
 // object; the nonce keeps retention cleanup of a freed caller-set EventID
 // away from a reused ID's live object. CreateCheckpoint applies the same
 // path to checkpoint State in a distinct path namespace (key
-// "<escaped sessionID>/chk/<escaped checkpointID>") so a caller-set EventID
-// like "chk_X" can never alias checkpoint "X"; the bare EventID "chk" is
-// reserved (rejected) so no event prefix reaches the chk namespace.
+// "<escaped sessionID>/chk/<escaped checkpointID>%2f<nonce>", fresh nonce per
+// offload) so a caller-set EventID like "chk_X" can never alias checkpoint
+// "X" and a reused CheckpointID writes a NEW generation key — prune cleanup
+// deletes only the superseded generation's object, never a concurrent
+// same-ID restore's; the bare EventID "chk" is reserved (rejected) so no
+// event prefix reaches the chk namespace.
 // Caller-set IDs with empty/"."/".." path segments are rejected too:
 // PathEscape leaves them intact and the filesystem would collapse the key.
 // Oversized payloads are ALWAYS offloaded (no existence pre-check): a
@@ -258,17 +261,19 @@ func (s *LimitingStore) Get(ctx context.Context, sessionID, eventID string) (Eve
 // CreateCheckpoint implements EventStore. State goes through the same
 // redaction + size-limit offload path as event payloads: sensitive values are
 // redacted first, then state larger than maxPayloadBytes is stored in the
-// ObjectStore under "<url.PathEscape(sessionID)>/chk/<url.PathEscape(id)>"
-// and replaced with the {"$ref","size"} stub. The "/chk/" path segment keeps
-// checkpoint keys disjoint from event keys: a prefix concatenation ("chk_"+id)
-// would let a caller-set EventID "chk_X" alias checkpoint "X" and overwrite its
-// object. An empty CheckpointID is
+// ObjectStore under "<url.PathEscape(sessionID)>/chk/<url.PathEscape(id)>%2f<nonce>"
+// (fresh nonce per offload) and replaced with the {"$ref","size"} stub. The
+// "/chk/" path segment keeps checkpoint keys disjoint from event keys: a
+// prefix concatenation ("chk_"+id) would let a caller-set EventID "chk_X"
+// alias checkpoint "X" and overwrite its object. An empty CheckpointID is
 // generated before offload (same "ckpt_" convention as the inner stores) so
 // the key always matches the stored checkpoint.
 //
-// The keyed history prunes superseded same-family rows on write; their
-// offloaded objects are deleted best-effort with an ownership check (never the
-// legacy slot's or the new row's object). The legacy latest-wins slot is kept.
+// The keyed history reports superseded rows on write (same-family prunes, cap
+// evictions, the replaced same-ID generation); their offloaded objects are
+// deleted best-effort by the exact generation key in the superseded stub,
+// with an ownership check (never the legacy slot's or the new row's object).
+// The legacy latest-wins slot is kept.
 func (s *LimitingStore) CreateCheckpoint(ctx context.Context, sessionID string, checkpoint Checkpoint) error {
 	if checkpoint.CheckpointID != "" {
 		if err := checkIDSegments("checkpoint", checkpoint.CheckpointID); err != nil {
@@ -280,6 +285,7 @@ func (s *LimitingStore) CreateCheckpoint(ctx context.Context, sessionID string, 
 			checkpoint.State = redacted
 		}
 	}
+	offloadKey := ""
 	if len(checkpoint.State) > s.maxPayloadBytes {
 		if checkpoint.CheckpointID == "" {
 			id, err := randomID("ckpt_")
@@ -291,7 +297,14 @@ func (s *LimitingStore) CreateCheckpoint(ctx context.Context, sessionID string, 
 		// Escape each segment so "/" inside a composed namespace/sessionID or
 		// a caller-set CheckpointID cannot alias another object path. The "chk"
 		// segment namespaces checkpoints away from events (EventID "chk" reserved).
-		key := url.PathEscape(sessionID) + "/chk/" + url.PathEscape(checkpoint.CheckpointID)
+		// The per-offload nonce makes every write a distinct generation: a reused
+		// ID never overwrites a superseded generation's object, so prune cleanup
+		// cannot delete a concurrent same-ID restore's live object.
+		var nonceBuf [8]byte
+		if _, err := rand.Read(nonceBuf[:]); err != nil {
+			return fmt.Errorf("generate checkpoint offload nonce for session %q: %w", sessionID, err)
+		}
+		key := url.PathEscape(sessionID) + "/chk/" + url.PathEscape(checkpoint.CheckpointID) + "%2f" + hex.EncodeToString(nonceBuf[:])
 		// Ownership gates: a pre-upgrade EventID-"chk" row owns the flat object
 		// at "<session>/chk" — this key's parent directory — and so does a
 		// legacy "." checkpoint whose key collapsed onto that file. Refuse the
@@ -331,12 +344,13 @@ func (s *LimitingStore) CreateCheckpoint(ctx context.Context, sessionID string, 
 			return fmt.Errorf("marshal checkpoint state ref: %w", err)
 		}
 		checkpoint.State = ref
+		offloadKey = key
 	}
 	pruned, err := s.createInnerCheckpoint(ctx, sessionID, checkpoint)
 	if err != nil {
 		return err
 	}
-	s.deletePrunedCheckpointObjects(ctx, sessionID, checkpoint, pruned)
+	s.deletePrunedCheckpointObjects(ctx, sessionID, offloadKey, pruned)
 	return nil
 }
 
@@ -352,12 +366,12 @@ func (s *LimitingStore) createInnerCheckpoint(ctx context.Context, sessionID str
 }
 
 // deletePrunedCheckpointObjects best-effort deletes the offloaded objects of
-// pruned keyed rows (mirrors deleteOrphanedOffload's ownership stance). It
-// NEVER deletes an object the legacy slot still references (concurrent-rewrite
-// race) nor the just-written row's object, and only touches the exact
-// chk-namespace key of the pruned ID — never a legacy flat stub. A failed
-// Delete leaves an orphan, not a broken reference.
-func (s *LimitingStore) deletePrunedCheckpointObjects(ctx context.Context, sessionID string, stored Checkpoint, pruned []Checkpoint) {
+// superseded keyed rows (mirrors deleteOrphanedOffload's ownership stance). It
+// deletes the EXACT generation key read from the superseded stub — never a
+// re-derived ID key a concurrent same-ID restore may have rewritten — and
+// NEVER an object the legacy slot or the just-written row still references,
+// nor a legacy flat stub. A failed Delete leaves an orphan, not a broken ref.
+func (s *LimitingStore) deletePrunedCheckpointObjects(ctx context.Context, sessionID, newRef string, pruned []Checkpoint) {
 	if len(pruned) == 0 {
 		return
 	}
@@ -372,17 +386,19 @@ func (s *LimitingStore) deletePrunedCheckpointObjects(ctx context.Context, sessi
 			legacyRef = ref.Ref
 		}
 	}
-	newKey := url.PathEscape(sessionID) + "/chk/" + url.PathEscape(stored.CheckpointID)
 	for _, p := range pruned {
 		ref, ok := s.checkpointOffloadRef(sessionID, p.CheckpointID, p.State)
 		if !ok {
 			continue
 		}
-		key := url.PathEscape(sessionID) + "/chk/" + url.PathEscape(p.CheckpointID)
-		if ref.Ref != key || key == newKey || key == legacyRef {
-			continue // flat stub, the new row, or the legacy slot owns it
+		base := url.PathEscape(sessionID) + "/chk/" + url.PathEscape(p.CheckpointID)
+		if ref.Ref != base && !strings.HasPrefix(ref.Ref, base+"%2f") {
+			continue // legacy flat stub: owned by the migration/veto path
 		}
-		_ = s.objects.Delete(ctx, key)
+		if ref.Ref == newRef || ref.Ref == legacyRef {
+			continue // the new row's or the legacy slot's object
+		}
+		_ = s.objects.Delete(ctx, ref.Ref)
 	}
 }
 
@@ -467,15 +483,26 @@ func eventOffloadRef(sessionID, eventID string, payload []byte) (payloadRef, boo
 }
 
 // checkpointOffloadRef reports whether state is the session checkpoint's
-// offload stub: the exact chk-namespace key, or a genuine legacy flat stub
-// (flat-key ref + size over the inline limit, as in the ownership veto).
+// offload stub: a generation sibling key (chk/<id>%2f<16 hex>), the exact
+// legacy deterministic key (pre-generation writes), or a genuine legacy flat
+// stub (flat-key ref + size over the inline limit, as in the ownership veto).
 func (s *LimitingStore) checkpointOffloadRef(sessionID, checkpointID string, state []byte) (payloadRef, bool) {
 	var ref payloadRef
 	if err := json.Unmarshal(state, &ref); err != nil {
 		return payloadRef{}, false
 	}
-	if ref.Ref == url.PathEscape(sessionID)+"/chk/"+url.PathEscape(checkpointID) {
+	base := url.PathEscape(sessionID) + "/chk/" + url.PathEscape(checkpointID)
+	if ref.Ref == base {
 		return ref, true
+	}
+	// Generation keys are sibling files under the lowercase "%2f" separator
+	// (same disjoint-keyspace rule as event offload keys).
+	prefix := base + "%2f"
+	nonce := strings.TrimPrefix(ref.Ref, prefix)
+	if strings.HasPrefix(ref.Ref, prefix) && len(nonce) == 16 {
+		if _, err := hex.DecodeString(nonce); err == nil {
+			return ref, true
+		}
 	}
 	flatKey := url.PathEscape(sessionID) + "/chk"
 	if path.Clean(ref.Ref) == path.Clean(flatKey) && ref.Size > s.maxPayloadBytes {
