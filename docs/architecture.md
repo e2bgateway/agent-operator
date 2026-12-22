@@ -1275,12 +1275,18 @@ is the test gateway).
   closes the pre-tool crash window: restart resumes the stored outcome
   without a new model call, re-appends assistant/thinking (per-turn keys
   dedupe), skips tools whose results already landed (the stored payload feeds
-  the model) and executes the rest. Result reconstruction is verbatim except
-  a bare JSON-string result (e.g. a tool returning `"hello"`): the stored
-  form is ambiguous between raw JSON and escaped text, so it reconstructs
-  unquoted, diverging from the live feedback; JSON-object results (the
-  convention) and error strings reconstruct exactly. A started tool with no
-  stored result is re-POSTed — the post-POST window stays at-least-once —
+  the model) and executes the rest. Each planned input carries a SHA-256
+  `inputHash` of its stored bytes: the production LimitingStore redacts
+  sensitive values before persistence, so a plan whose inputs were modified
+  (e.g. redacted) is REJECTED on recovery — the trigger re-drives with a
+  fresh model call instead of executing substituted arguments, and the audit
+  event stays redacted. Legacy plans without a checksum stay resumable. Result
+  reconstruction is verbatim: a `resultIsJSON` discriminator keeps raw JSON
+  (including a bare JSON string such as `"hello"`) quoted and decodes plain
+  text from its JSON string; legacy payloads without the discriminator keep
+  the old inference (a bare JSON string reconstructs unquoted). Error
+  strings reconstruct exactly. A started tool with no stored result is
+  re-POSTed — the post-POST window stays at-least-once —
   but every tool POST (REST and MCP) carries `Idempotency-Key: <toolUseId>`,
   a durable invocation identity endpoints can dedupe on; side-effecting
   endpoints still need their own idempotency protection. `maxToolCalls` stays per wake: skipped resume

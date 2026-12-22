@@ -1,0 +1,230 @@
+// Copyright e2bgateway
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package harness
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/e2bgateway/agent-operator/pkg/events"
+	"github.com/e2bgateway/agent-operator/pkg/mockllm"
+	"github.com/e2bgateway/agent-operator/pkg/modeladapter"
+)
+
+// limitingStore wraps the fixture's memory store the way production event-api
+// always does: recursive payload redaction before persistence.
+func limitingStore(t *testing.T, inner events.EventStore) *events.LimitingStore {
+	t.Helper()
+	return events.NewLimitingStore(inner, events.NewFilesystemObjectStore(t.TempDir()), 0)
+}
+
+// TestRestartRejectsRedactedPlan: audit redaction substituted a plan input
+// before persistence; recovery must REJECT the plan and re-drive the trigger
+// with a fresh model call, never POST the substituted arguments.
+func TestRestartRejectsRedactedPlan(t *testing.T) {
+	url, keys := headerToolServer(t)
+	f := newLoopFixture(t,
+		mockllm.Script{Text: "calling", ToolUses: []modeladapter.ToolUse{
+			{ID: "tu1", Name: "echo", Input: json.RawMessage(`{"token":"real-secret-value"}`)},
+		}},
+		mockllm.Script{Text: "redriven"},
+		mockllm.Script{Text: "reply B"},
+	)
+	cfg := Config{Tools: []ToolEntry{{Name: "echo", Endpoint: url}}}
+	limited := limitingStore(t, f.store)
+	aID := f.appendUser(t, "message A")
+
+	l1 := f.loop(cfg)
+	l1.Store = &failKeyPrefixStore{EventStore: limited, prefix: "harness-tool-started:"}
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	t.Cleanup(cancel1)
+	done1 := make(chan error, 1)
+	go func() { done1 <- l1.Run(ctx1) }()
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 1 })
+	cancel1()
+	select {
+	case err := <-done1:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("first run did not exit")
+	}
+	plans := f.eventsOfType(t, events.TypeToolCallPlanned)
+	require.Len(t, plans, 1)
+	require.Contains(t, string(plans[0].Payload), "[REDACTED]", "audit redaction stays enabled")
+	require.Empty(t, keys(), "the tool must not have been POSTed before the crash")
+
+	l2 := f.loop(cfg)
+	l2.Store = limited
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	t.Cleanup(cancel2)
+	done2 := make(chan error, 1)
+	go func() { done2 <- l2.Run(ctx2) }()
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 2 })
+	cancel2()
+	select {
+	case err := <-done2:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("second run did not exit")
+	}
+	msgs := f.eventsOfType(t, events.TypeAssistantMessage)
+	require.Equal(t, "redriven", payloadString(t, msgs[1], "message"))
+	require.Equal(t, aID, msgs[1].CorrelationID)
+	reqs := f.llm.Requests()
+	require.Len(t, reqs, 2, "the redacted plan is rejected: the trigger re-drives via the model")
+	require.Empty(t, keys(), "no tool POST with substituted (redacted) arguments")
+
+	// A further restart must see the re-driven trigger as answered: the
+	// rejection never wedges it into repeated re-drives.
+	bID := f.appendUser(t, "message B")
+	l3 := f.loop(cfg)
+	l3.Store = limited
+	f.run(t, l3)
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 3 })
+	msgs = f.eventsOfType(t, events.TypeAssistantMessage)
+	require.Equal(t, "reply B", payloadString(t, msgs[2], "message"))
+	require.Equal(t, bID, msgs[2].CorrelationID)
+	require.Len(t, f.llm.Requests(), 3, "only message B drives a turn on the third wake")
+	require.Empty(t, keys())
+}
+
+// TestRestartIntactPlanResumesThroughLimitingStore: with nothing redacted the
+// LimitingStore keeps the plan byte-identical, so the T7 resume still avoids a
+// new model call for the turn.
+func TestRestartIntactPlanResumesThroughLimitingStore(t *testing.T) {
+	url, keys := headerToolServer(t)
+	f := newLoopFixture(t,
+		mockllm.Script{Text: "calling", ToolUses: []modeladapter.ToolUse{
+			{ID: "tu1", Name: "echo", Input: json.RawMessage(`{"text":"a"}`)},
+		}},
+		mockllm.Script{Text: "done"},
+	)
+	cfg := Config{Tools: []ToolEntry{{Name: "echo", Endpoint: url}}}
+	limited := limitingStore(t, f.store)
+	f.appendUser(t, "message A")
+
+	l1 := f.loop(cfg)
+	l1.Store = &failKeyPrefixStore{EventStore: limited, prefix: "harness-tool-started:"}
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	t.Cleanup(cancel1)
+	done1 := make(chan error, 1)
+	go func() { done1 <- l1.Run(ctx1) }()
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 1 })
+	cancel1()
+	select {
+	case err := <-done1:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("first run did not exit")
+	}
+	require.Empty(t, keys())
+
+	l2 := f.loop(cfg)
+	l2.Store = limited
+	f.run(t, l2)
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 2 })
+	require.Len(t, f.llm.Requests(), 2, "the intact plan resumes without a new model call")
+	require.Equal(t, []string{"tu1"}, keys(), "the tool executes once with its original arguments")
+}
+
+// TestRecoveryResultRepresentation: the stored result feedback must match the
+// live callTool formatting for JSON-string, plain-text and JSON-object bodies.
+// tu1's result lands, tu2's append crashes; the restart skips tu1 (stored
+// feedback) and re-POSTs tu2, so both representations sit side by side.
+func TestRecoveryResultRepresentation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{"json string stays quoted", `"hello"`, `Tool echo returned: "hello"`},
+		{"plain text unchanged", `plain text`, `Tool echo returned: plain text`},
+		{"json object unchanged", `{"echo":"a"}`, `Tool echo returned: {"echo":"a"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			toolSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(toolSrv.Close)
+
+			f := newLoopFixture(t,
+				mockllm.Script{Text: "calling", ToolUses: []modeladapter.ToolUse{
+					{ID: "tu1", Name: "echo", Input: json.RawMessage(`{"text":"a"}`)},
+					{ID: "tu2", Name: "echo", Input: json.RawMessage(`{"text":"b"}`)},
+				}},
+				mockllm.Script{Text: "done"},
+			)
+			cfg := Config{Tools: []ToolEntry{{Name: "echo", Endpoint: toolSrv.URL}}}
+			f.appendUser(t, "message A")
+
+			l1 := f.loop(cfg)
+			l1.Store = &failKeyPrefixStore{EventStore: f.store, prefix: "harness-tool-result:uid-s1:1:tu2"}
+			ctx1, cancel1 := context.WithCancel(context.Background())
+			t.Cleanup(cancel1)
+			done1 := make(chan error, 1)
+			go func() { done1 <- l1.Run(ctx1) }()
+			waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeToolCallStarted)) == 2 })
+			cancel1()
+			select {
+			case err := <-done1:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("first run did not exit")
+			}
+			require.Len(t, f.eventsOfType(t, events.TypeToolCallResult), 1)
+
+			f.run(t, f.loop(cfg))
+			waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 2 })
+			reqs := f.llm.Requests()
+			require.Len(t, reqs, 2, "the stored plan resumes without a new model call")
+			require.Equal(t, []modeladapter.Message{
+				{Role: "user", Content: "message A"},
+				{Role: "assistant", Content: "calling"},
+				{Role: "user", Content: tc.want},
+				{Role: "user", Content: tc.want},
+			}, reqs[1].Messages, "the recovered feedback matches the live representation")
+		})
+	}
+}
+
+// TestToolFeedbackEncoding covers the result discriminator directly, including
+// legacy payloads written before it existed.
+func TestToolFeedbackEncoding(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		payload string
+		want    string
+	}{
+		{"json string flagged", `{"tool":"echo","result":"hello","resultIsJSON":true}`, `Tool echo returned: "hello"`},
+		{"plain text flagged", `{"tool":"echo","result":"plain text","resultIsJSON":false}`, `Tool echo returned: plain text`},
+		{"json object flagged", `{"tool":"echo","result":{"echo":"a"},"resultIsJSON":true}`, `Tool echo returned: {"echo":"a"}`},
+		{"legacy json string keeps inference", `{"tool":"echo","result":"hello"}`, `Tool echo returned: hello`},
+		{"legacy object keeps inference", `{"tool":"echo","result":{"echo":"a"}}`, `Tool echo returned: {"echo":"a"}`},
+		{"error unchanged", `{"tool":"echo","error":"boom"}`, `Tool echo failed: boom`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fb, ok := toolFeedback(json.RawMessage(tc.payload))
+			require.True(t, ok)
+			require.Equal(t, tc.want, fb)
+		})
+	}
+}

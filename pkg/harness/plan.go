@@ -16,6 +16,8 @@ package harness
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -25,11 +27,14 @@ import (
 	"github.com/e2bgateway/agent-operator/pkg/modeladapter"
 )
 
-// plannedTool is one tool_use in a tool.call.planned payload.
+// plannedTool is one tool_use in a tool.call.planned payload. InputHash is the
+// SHA-256 of the stored input bytes (not sensitive itself): recovery rejects
+// the plan when they changed, e.g. audit redaction substituted a value.
 type plannedTool struct {
-	ID    string          `json:"id"`
-	Name  string          `json:"name"`
-	Input json.RawMessage `json:"input,omitempty"`
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	Input     json.RawMessage `json:"input,omitempty"`
+	InputHash string          `json:"inputHash,omitempty"`
 }
 
 // toolPlanPayload carries the full turn outcome so a restart reconstructs
@@ -41,10 +46,12 @@ type toolPlanPayload struct {
 	ToolUses []plannedTool `json:"toolUses"`
 }
 
-// turnPlan is a stored tool.call.planned outcome for one model turn.
+// turnPlan is a stored tool.call.planned outcome for one model turn; rejected
+// marks a plan whose stored inputs were modified (it must never execute).
 type turnPlan struct {
-	turn int32
-	resp modeladapter.Response
+	turn     int32
+	resp     modeladapter.Response
+	rejected bool
 }
 
 // appendToolPlan stores the turn's tool-requesting outcome BEFORE the
@@ -52,7 +59,17 @@ type turnPlan struct {
 func (l *Loop) appendToolPlan(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState, triggerID string, resp modeladapter.Response) error {
 	uses := make([]plannedTool, 0, len(resp.ToolUses))
 	for _, tu := range resp.ToolUses {
-		uses = append(uses, plannedTool{ID: tu.ID, Name: tu.Name, Input: tu.Input})
+		pt := plannedTool{ID: tu.ID, Name: tu.Name}
+		if len(tu.Input) > 0 {
+			// Hash the exact stored bytes: json.Marshal compacts/escapes a
+			// RawMessage identically standalone and embedded in the payload.
+			enc, err := json.Marshal(tu.Input)
+			if err != nil {
+				return fmt.Errorf("marshal tool input: %w", err)
+			}
+			pt.Input, pt.InputHash = enc, inputHash(enc)
+		}
+		uses = append(uses, pt)
 	}
 	data, err := json.Marshal(toolPlanPayload{Text: resp.Text, Thinking: resp.Thinking, Model: l.Cfg.Model.Name, ToolUses: uses})
 	if err != nil {
@@ -67,24 +84,40 @@ func (l *Loop) appendToolPlan(ctx context.Context, sess *agentv1alpha1.AgentSess
 	}, true)
 }
 
-// parseToolPlan decodes a stored plan back into the model response.
-func parseToolPlan(raw json.RawMessage) (modeladapter.Response, bool) {
-	var p toolPlanPayload
-	if err := json.Unmarshal(raw, &p); err != nil || len(p.ToolUses) == 0 {
-		return modeladapter.Response{}, false
+// inputHash fingerprints the stored input bytes for the recovery integrity
+// check; the hex digest itself carries no sensitive content.
+func inputHash(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// planInputsIntact reports whether every hashed input still matches its stored
+// bytes. Unhashed (legacy) inputs predate the checksum and stay accepted.
+func planInputsIntact(p toolPlanPayload) bool {
+	for _, u := range p.ToolUses {
+		if u.InputHash != "" && inputHash(u.Input) != u.InputHash {
+			return false
+		}
 	}
+	return true
+}
+
+// planResponse rebuilds the model response from a decoded plan payload.
+func planResponse(p toolPlanPayload) modeladapter.Response {
 	resp := modeladapter.Response{Text: p.Text, Thinking: p.Thinking}
 	for _, u := range p.ToolUses {
 		resp.ToolUses = append(resp.ToolUses, modeladapter.ToolUse{ID: u.ID, Name: u.Name, Input: u.Input})
 	}
-	return resp, true
+	return resp
 }
 
 // recordPlan stores a scanned tool.call.planned event for the answered rule
-// and resume; the highest-turn plan per trigger is the interrupted one.
+// and resume; the highest-turn plan per trigger is the interrupted one. A
+// plan whose inputs were modified (audit redaction) is recorded rejected:
+// its tools never execute and the trigger re-drives with a fresh model call.
 func recordPlan(st *runState, ev events.Event) {
-	resp, ok := parseToolPlan(ev.Payload)
-	if !ok {
+	var p toolPlanPayload
+	if err := json.Unmarshal(ev.Payload, &p); err != nil || len(p.ToolUses) == 0 {
 		return // unreadable plan: legacy answered semantics apply
 	}
 	n, ok := turnFromKey(ev.IdempotencyKey)
@@ -92,14 +125,21 @@ func recordPlan(st *runState, ev events.Event) {
 		return
 	}
 	corr := ev.CorrelationID
+	if st.plans == nil {
+		st.plans = make(map[string]turnPlan)
+	}
+	if !planInputsIntact(p) {
+		if n >= st.plans[corr].turn {
+			st.plans[corr] = turnPlan{turn: n, rejected: true}
+		}
+		return
+	}
+	resp := planResponse(p)
 	if st.planIDs == nil {
 		st.planIDs = make(map[string][]string)
 	}
 	for _, tu := range resp.ToolUses {
 		st.planIDs[corr] = append(st.planIDs[corr], tu.ID)
-	}
-	if st.plans == nil {
-		st.plans = make(map[string]turnPlan)
 	}
 	if n >= st.plans[corr].turn {
 		st.plans[corr] = turnPlan{turn: n, resp: resp}
@@ -149,9 +189,10 @@ func resultToolUseID(ev events.Event) string {
 // tool.call.result payload, mirroring callTool's formatting.
 func toolFeedback(raw json.RawMessage) (string, bool) {
 	var p struct {
-		Tool   string          `json:"tool"`
-		Error  string          `json:"error"`
-		Result json.RawMessage `json:"result"`
+		Tool         string          `json:"tool"`
+		Error        string          `json:"error"`
+		Result       json.RawMessage `json:"result"`
+		ResultIsJSON bool            `json:"resultIsJSON"`
 	}
 	if err := json.Unmarshal(raw, &p); err != nil || p.Tool == "" {
 		return "", false
@@ -161,8 +202,10 @@ func toolFeedback(raw json.RawMessage) (string, bool) {
 	}
 	out := string(p.Result)
 	var s string
-	// Plain-text results are stored as JSON strings; raw JSON stays verbatim.
-	if json.Unmarshal(p.Result, &s) == nil && !json.Valid([]byte(s)) {
+	// resultIsJSON keeps raw JSON verbatim (a JSON string stays quoted);
+	// plain text decodes from its JSON string. Legacy payloads without the
+	// discriminator keep the old inference.
+	if !p.ResultIsJSON && json.Unmarshal(p.Result, &s) == nil && !json.Valid([]byte(s)) {
 		out = s
 	}
 	return fmt.Sprintf("Tool %s returned: %s", p.Tool, out), true

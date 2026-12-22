@@ -134,6 +134,11 @@ func (st *runState) answered(trigger string) bool {
 	if !st.landed[trigger] {
 		return false
 	}
+	// A rejected (modified/redacted) plan at the current turn never executed:
+	// the trigger stays unanswered and re-drives with a fresh model call.
+	if p, ok := st.plans[trigger]; ok && p.rejected && p.turn == st.turns {
+		return false
+	}
 	for _, id := range st.planIDs[trigger] {
 		if !st.resultIDs[trigger][id] {
 			return false
@@ -654,9 +659,11 @@ func (l *Loop) turn(ctx context.Context, sess *agentv1alpha1.AgentSession, strea
 		defer cancel()
 	}
 	// A stored plan for this turn means the model outcome already landed:
-	// resume it without a new model call (crash-window recovery, §11).
+	// resume it without a new model call (crash-window recovery, §11). A
+	// rejected plan (inputs modified by audit redaction) falls through to a
+	// fresh model call instead of executing substituted arguments.
 	var plan *turnPlan
-	if p, ok := st.plans[triggerID]; ok && p.turn == st.turns {
+	if p, ok := st.plans[triggerID]; ok && p.turn == st.turns && !p.rejected {
 		plan = &p
 	}
 	for {
@@ -980,13 +987,15 @@ func (l *Loop) callTool(ctx context.Context, sess *agentv1alpha1.AgentSession, s
 		return fmt.Sprintf("Tool %s failed: %v", tu.Name, callErr), nil
 	}
 	resultField := any(string(result))
-	if json.Valid(result) {
+	isJSON := json.Valid(result)
+	if isJSON {
 		resultField = json.RawMessage(result)
 	}
 	if err := appendEv(fmt.Sprintf("harness-tool-result:%s:%d:%s", uid, st.turns, tu.ID),
 		events.TypeToolCallResult, map[string]any{
 			"tool": tu.Name, "toolUseId": tu.ID, "result": resultField,
-			"summary": toolResultSummary(result, nil),
+			"resultIsJSON": isJSON,
+			"summary":      toolResultSummary(result, nil),
 		}, true); err != nil {
 		return "", err
 	}
