@@ -15,6 +15,7 @@
 package events
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1265,6 +1266,97 @@ func TestLimitingStoreKeyedCheckpointResolvesState(t *testing.T) {
 	cp, err = s.GetLatestCheckpointByPrefix(ctx, "s1", "ckpt_")
 	require.NoError(t, err)
 	assert.Nil(t, cp)
+}
+
+// staleLatestStore serves a stale checkpoint stub for the first staleCalls
+// GetLatestCheckpointByPrefix calls, then delegates to MemoryStore —
+// simulating a reader that selected a generation a concurrent write pruned.
+type staleLatestStore struct {
+	*MemoryStore
+	stale      *Checkpoint
+	staleCalls int
+	calls      int
+}
+
+func (s *staleLatestStore) GetLatestCheckpointByPrefix(ctx context.Context, sessionID, prefix string) (*Checkpoint, error) {
+	s.calls++
+	if s.stale != nil && s.calls <= s.staleCalls {
+		cp := *s.stale
+		cp.State = bytes.Clone(cp.State)
+		return &cp, nil
+	}
+	return s.MemoryStore.GetLatestCheckpointByPrefix(ctx, sessionID, prefix)
+}
+
+// TestLimitingStoreLatestCheckpointRetryAfterPrune: a concurrent write prunes
+// the exact generation an in-flight reader selected; re-selecting the latest
+// must resolve the newer live generation, not return the dangling raw stub.
+func TestLimitingStoreLatestCheckpointRetryAfterPrune(t *testing.T) {
+	objects := NewFilesystemObjectStore(t.TempDir())
+	inner := &staleLatestStore{MemoryStore: NewMemoryStore()}
+	s := NewLimitingStore(inner, objects, 64)
+	ctx := context.Background()
+
+	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "harness_uid_1", Sequence: 1, State: largePayload()}))
+	stale, err := inner.MemoryStore.GetLatestCheckpointByPrefix(ctx, "s1", "harness_")
+	require.NoError(t, err)
+	require.NotNil(t, stale)
+	// The newer write prunes G1's object via the real cleanup path.
+	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "harness_uid_2", Sequence: 2, State: largePayload()}))
+	inner.stale = stale
+	inner.staleCalls = 1
+
+	cp, err := s.GetLatestCheckpointByPrefix(ctx, "s1", "harness_")
+	require.NoError(t, err)
+	require.NotNil(t, cp)
+	assert.Equal(t, "harness_uid_2", cp.CheckpointID, "retry must re-select the newer live generation")
+	assert.Equal(t, int64(2), cp.Sequence)
+	assert.Contains(t, string(cp.State), strings.Repeat("x", 100))
+	assert.NotContains(t, string(cp.State), "$ref")
+	assert.Equal(t, 2, inner.calls, "one stale select plus one re-select")
+}
+
+// TestLimitingStoreLatestCheckpointOrphanBounded: a genuine orphan (no newer
+// write) terminates after a bounded number of selects and degrades to the raw
+// stub — never an infinite re-select loop.
+func TestLimitingStoreLatestCheckpointOrphanBounded(t *testing.T) {
+	objects := NewFilesystemObjectStore(t.TempDir())
+	inner := &staleLatestStore{MemoryStore: NewMemoryStore()}
+	s := NewLimitingStore(inner, objects, 64)
+	ctx := context.Background()
+
+	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "harness_uid_1", Sequence: 1, State: largePayload()}))
+	stale, err := inner.MemoryStore.GetLatestCheckpointByPrefix(ctx, "s1", "harness_")
+	require.NoError(t, err)
+	require.NotNil(t, stale)
+	var ref testPayloadRef
+	require.NoError(t, json.Unmarshal(stale.State, &ref))
+	require.NoError(t, objects.Delete(ctx, ref.Ref))
+	inner.stale = stale
+	inner.staleCalls = 1000 // every select would see the orphaned stub
+
+	cp, err := s.GetLatestCheckpointByPrefix(ctx, "s1", "harness_")
+	require.NoError(t, err)
+	require.NotNil(t, cp)
+	assert.JSONEq(t, string(stale.State), string(cp.State), "genuine orphan degrades to the raw stub")
+	assert.Equal(t, maxCheckpointResolveAttempts, inner.calls, "orphan exhausts the bounded re-select attempts")
+}
+
+// TestLimitingStoreLatestCheckpointSingleSelectOnLiveRef: a live object
+// resolves on the first attempt — no extra inner selects.
+func TestLimitingStoreLatestCheckpointSingleSelectOnLiveRef(t *testing.T) {
+	objects := NewFilesystemObjectStore(t.TempDir())
+	inner := &staleLatestStore{MemoryStore: NewMemoryStore()}
+	s := NewLimitingStore(inner, objects, 64)
+	ctx := context.Background()
+
+	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "harness_uid_1", Sequence: 1, State: largePayload()}))
+	cp, err := s.GetLatestCheckpointByPrefix(ctx, "s1", "harness_")
+	require.NoError(t, err)
+	require.NotNil(t, cp)
+	assert.Contains(t, string(cp.State), strings.Repeat("x", 100))
+	assert.NotContains(t, string(cp.State), "$ref")
+	assert.Equal(t, 1, inner.calls)
 }
 
 // TestLimitingStorePrunedCheckpointObjectCleanup: pruning a superseded

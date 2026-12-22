@@ -418,18 +418,36 @@ func (s *LimitingStore) GetCheckpoint(ctx context.Context, sessionID string) (*C
 	return cp, nil
 }
 
+// maxCheckpointResolveAttempts bounds GetLatestCheckpointByPrefix re-selects
+// when a concurrent write prunes the selected generation. Prune only deletes
+// AFTER the newer row lands, so one re-select usually suffices; 3 absorbs
+// back-to-back writes racing a single read.
+const maxCheckpointResolveAttempts = 3
+
 // GetLatestCheckpointByPrefix implements EventStore. An offloaded State is
-// resolved server-side exactly like GetCheckpoint; a dangling ref falls back
-// to the raw stub.
+// resolved server-side; a generation pruned mid-read triggers a bounded
+// re-select of the latest, and a genuine orphan falls back to the raw stub.
 func (s *LimitingStore) GetLatestCheckpointByPrefix(ctx context.Context, sessionID, prefix string) (*Checkpoint, error) {
-	cp, err := s.inner.GetLatestCheckpointByPrefix(ctx, sessionID, prefix)
-	if err != nil || cp == nil {
-		return cp, err
+	var cp *Checkpoint
+	for range maxCheckpointResolveAttempts {
+		var err error
+		cp, err = s.inner.GetLatestCheckpointByPrefix(ctx, sessionID, prefix)
+		if err != nil || cp == nil {
+			return cp, err
+		}
+		ref, ok := s.checkpointOffloadRef(sessionID, cp.CheckpointID, cp.State)
+		if !ok {
+			return cp, nil // inline state
+		}
+		resolved := s.resolveRef(ctx, sessionID, ref, cp.State)
+		if _, stillStub := s.checkpointOffloadRef(sessionID, cp.CheckpointID, resolved); !stillStub {
+			cp.State = resolved
+			return cp, nil
+		}
+		// The selected generation was pruned by a concurrent newer write:
+		// re-select the latest, which now points at a live generation.
 	}
-	if ref, ok := s.checkpointOffloadRef(sessionID, cp.CheckpointID, cp.State); ok {
-		cp.State = s.resolveRef(ctx, sessionID, ref, cp.State)
-	}
-	return cp, nil
+	return cp, nil // genuine orphan: raw stub (recover degrades to fresh)
 }
 
 // Subscribe implements EventStore. The buffer holds UNRESOLVED events (raw
