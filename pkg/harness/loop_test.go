@@ -860,9 +860,10 @@ func TestAssistantAppendRetry(t *testing.T) {
 	}
 }
 
-// The consecutive-duplicate-user collapse must span the checkpoint prefix
-// boundary: a prefix ending in user "hi" collapses a replayed "hi".
-func TestReplayCollapsesDuplicateAcrossCheckpointPrefix(t *testing.T) {
+// The alias gate spans the checkpoint prefix boundary: a replayed duplicate
+// recorded in st.aliases collapses against the prefix; identical text WITHOUT
+// an alias is independent work and stays distinct.
+func TestReplayAliasGateAcrossCheckpointPrefix(t *testing.T) {
 	f := newLoopFixture(t)
 	for range 5 {
 		_, err := f.store.Append(context.Background(), testStreamKey, events.Event{
@@ -870,16 +871,28 @@ func TestReplayCollapsesDuplicateAcrossCheckpointPrefix(t *testing.T) {
 		})
 		require.NoError(t, err)
 	}
-	f.appendUser(t, "hi") // sequence 6, after convBase
+	dup := f.appendUser(t, "hi") // sequence 6, after convBase
 	l := f.loop(Config{})
 	st := &runState{
 		conv:     []modeladapter.Message{{Role: "user", Content: "hi"}},
 		convBase: 5,
+		aliases:  map[string]string{dup: "ev-prefix"},
 	}
 	msgs, err := l.replay(context.Background(), testStreamKey, st, 0)
 	require.NoError(t, err)
 	require.Equal(t, []modeladapter.Message{{Role: "user", Content: "hi"}}, msgs,
-		"the prefix's last user message collapses the identical replayed one")
+		"the aliased duplicate collapses across the prefix boundary")
+
+	// Without an alias the identical text is an independent task, not a dup.
+	msgs, err = l.replay(context.Background(), testStreamKey, &runState{
+		conv:     []modeladapter.Message{{Role: "user", Content: "hi"}},
+		convBase: 5,
+	}, 0)
+	require.NoError(t, err)
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "hi"},
+		{Role: "user", Content: "hi"},
+	}, msgs, "unaliased identical text stays distinct")
 }
 
 func (f *loopFixture) appendAssistant(t *testing.T, correlationID, text string) string {
@@ -989,15 +1002,17 @@ func TestReplayPrefixOrderUnchangedWithoutCorrelatedReplies(t *testing.T) {
 }
 
 // Trigger indices returned for checkpointing map to the COLLAPSED message
-// list: a deduped duplicate user message must not shift later indices.
+// list: an aliased duplicate user message must not shift later indices.
 func TestReplaySeqTriggersFollowCollapse(t *testing.T) {
 	f := newLoopFixture(t)
 	id1 := f.appendUser(t, "hi")
-	f.appendUser(t, "hi") // consecutive duplicate collapses
+	id2 := f.appendUser(t, "hi") // aliased duplicate collapses
 	f.appendAssistant(t, id1, "r")
 	id3 := f.appendUser(t, "next")
 	l := f.loop(Config{})
-	msgs, seq, triggers, err := l.replaySeq(context.Background(), testStreamKey, &runState{}, 0)
+	// The scanned alias mapping, as processReads rebuilds it before driving.
+	st := &runState{aliases: map[string]string{id2: id1}}
+	msgs, seq, triggers, err := l.replaySeq(context.Background(), testStreamKey, st, 0)
 	require.NoError(t, err)
 	require.Equal(t, int64(4), seq)
 	require.Equal(t, []modeladapter.Message{

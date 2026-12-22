@@ -47,7 +47,8 @@ type toolPlanPayload struct {
 }
 
 // turnPlan is a stored tool.call.planned outcome for one model turn; rejected
-// marks a plan whose stored inputs were modified (it must never execute).
+// marks a plan whose stored inputs were modified (never executed). resp is
+// retained even when rejected: its tool identities gate completed-result reuse.
 type turnPlan struct {
 	turn     int32
 	resp     modeladapter.Response
@@ -111,10 +112,28 @@ func planResponse(p toolPlanPayload) modeladapter.Response {
 	return resp
 }
 
+// rejectedPlanContext seeds a rejected plan's fresh model call with the turn's
+// assistant text and stored feedback for completed tools (the live run used the
+// ORIGINAL args). Substituted inputs of pending tools are never executed.
+func rejectedPlanContext(msgs []modeladapter.Message, st *runState, triggerID string, p turnPlan) []modeladapter.Message {
+	if p.resp.Text != "" {
+		text := modeladapter.Message{Role: "assistant", Content: p.resp.Text}
+		if len(msgs) == 0 || msgs[len(msgs)-1] != text {
+			msgs = append(msgs, text)
+		}
+	}
+	for _, tu := range p.resp.ToolUses {
+		if fb, ok := st.toolResults[triggerID+":"+tu.ID]; ok {
+			msgs = append(msgs, modeladapter.Message{Role: "user", Content: fb})
+		}
+	}
+	return msgs
+}
+
 // recordPlan stores a scanned tool.call.planned event for the answered rule
 // and resume; the highest-turn plan per trigger is the interrupted one. A
-// plan whose inputs were modified (audit redaction) is recorded rejected:
-// its tools never execute and the trigger re-drives with a fresh model call.
+// plan whose inputs were modified (audit redaction) is recorded rejected: its
+// substituted inputs never execute, but completed results still count.
 func recordPlan(st *runState, ev events.Event) {
 	var p toolPlanPayload
 	if err := json.Unmarshal(ev.Payload, &p); err != nil || len(p.ToolUses) == 0 {
@@ -130,7 +149,7 @@ func recordPlan(st *runState, ev events.Event) {
 	}
 	if !planInputsIntact(p) {
 		if n >= st.plans[corr].turn {
-			st.plans[corr] = turnPlan{turn: n, rejected: true}
+			st.plans[corr] = turnPlan{turn: n, resp: planResponse(p), rejected: true}
 		}
 		return
 	}

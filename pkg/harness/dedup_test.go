@@ -145,6 +145,11 @@ func TestIndependentTasksSameTextBothDrive(t *testing.T) {
 	require.Equal(t, t2, msgs[1].CorrelationID)
 	require.Equal(t, "r2", payloadString(t, msgs[1], "message"), "the second task gets its OWN reply")
 	require.Empty(t, f.eventsOfType(t, events.TypeUserMessageAliased))
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "do the thing"},
+		{Role: "assistant", Content: "r1"},
+		{Role: "user", Content: "do the thing"},
+	}, f.llm.Requests()[1].Messages, "the second task's model request carries its own user message")
 }
 
 // The create-session initial/task pair still collapses to one turn; a third
@@ -211,6 +216,49 @@ func TestIndependentTaskBackfillDrives(t *testing.T) {
 	msgs := f.eventsOfType(t, events.TypeAssistantMessage)
 	require.Equal(t, task, msgs[1].CorrelationID)
 	require.Empty(t, f.eventsOfType(t, events.TypeUserMessageAliased))
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "hello world"},
+		{Role: "assistant", Content: "r1"},
+		{Role: "user", Content: "hello world"},
+	}, f.llm.Requests()[1].Messages, "the backfilled task's model request carries its own user message")
+}
+
+// Restart with a stored pair alias and an independent same-text task that
+// never drove: catch-up must rebuild st.aliases BEFORE the replay that uses
+// it — the aliased duplicate drops out, the independent task keeps its own
+// user message in the model context.
+func TestRestartReplayUsesRebuiltAliases(t *testing.T) {
+	f := newLoopFixture(t, mockllm.Script{Text: "r2"})
+	initial := f.appendKeyedUser(t, "initial:uid-s1", "", "hello world")
+	t1 := f.appendKeyedUser(t, "task:uid-t1", "t1", "hello world")
+	t2 := f.appendKeyedUser(t, "task:uid-t2", "t2", "hello world")
+	seed := func(key, typ, corr string, payload any, vis string) {
+		t.Helper()
+		data, err := json.Marshal(payload)
+		require.NoError(t, err)
+		_, err = f.store.AppendIfAbsent(context.Background(), testStreamKey, key, events.Event{
+			Type: typ, Producer: producer, CorrelationID: corr, Visibility: vis, Payload: data,
+		})
+		require.NoError(t, err)
+	}
+	// The pair's alias and reply landed before the crash; t2 never drove.
+	seed("harness-aliased:uid-s1:"+initial, events.TypeUserMessageAliased, initial,
+		map[string]string{"aliasOf": t1}, events.VisibilityInternal)
+	seed("harness-assistant:uid-s1:1", events.TypeAssistantMessage, t1,
+		map[string]string{"message": "r1", "model": "test-model"}, events.VisibilityUser)
+
+	f.run(t, f.loop(Config{}))
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 2 })
+	msgs := f.eventsOfType(t, events.TypeAssistantMessage)
+	require.Equal(t, t2, msgs[1].CorrelationID)
+	require.Equal(t, "r2", payloadString(t, msgs[1], "message"))
+	reqs := f.llm.Requests()
+	require.Len(t, reqs, 1, "only the independent task drives")
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "hello world"},
+		{Role: "assistant", Content: "r1"},
+		{Role: "user", Content: "hello world"},
+	}, reqs[0].Messages, "the rebuilt alias drops the paired duplicate; the independent task keeps its own message")
 }
 
 // Non-identical consecutive wakes still drive their own turns; identical

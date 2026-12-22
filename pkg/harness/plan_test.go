@@ -245,6 +245,138 @@ func TestRecoveryResultRepresentation(t *testing.T) {
 	}
 }
 
+// TestRestartRejectedPlanAllResultsReused: redaction rejected the stored plan,
+// but the live run executed the ORIGINAL arguments and every result landed
+// before the follow-up model call failed. The restart must treat the trigger
+// as answered: no fresh model call for it, no re-POST of the completed tool.
+func TestRestartRejectedPlanAllResultsReused(t *testing.T) {
+	url, keys := headerToolServer(t)
+	f := newLoopFixture(t,
+		mockllm.Script{Text: "calling", ToolUses: []modeladapter.ToolUse{
+			{ID: "tu1", Name: "echo", Input: json.RawMessage(`{"text":"a","token":"real-secret-value"}`)},
+		}},
+		mockllm.Script{Text: "reply B"},
+	)
+	cfg := Config{Tools: []ToolEntry{{Name: "echo", Endpoint: url}}}
+	limited := limitingStore(t, f.store)
+	srv := httptest.NewServer(&failSecondLLM{inner: f.llm})
+	t.Cleanup(srv.Close)
+	f.llmURL = srv.URL
+	aID := f.appendUser(t, "message A")
+
+	l1 := f.loop(cfg)
+	l1.Store = limited
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	t.Cleanup(cancel1)
+	done1 := make(chan error, 1)
+	go func() { done1 <- l1.Run(ctx1) }()
+	select {
+	case err := <-done1:
+		require.Error(t, err, "the failing follow-up call aborts the run")
+	case <-time.After(5 * time.Second):
+		t.Fatal("first run did not exit")
+	}
+	require.Len(t, f.eventsOfType(t, events.TypeToolCallResult), 1)
+	plans := f.eventsOfType(t, events.TypeToolCallPlanned)
+	require.Len(t, plans, 1)
+	require.Contains(t, string(plans[0].Payload), "[REDACTED]", "audit redaction stays enabled")
+	require.Equal(t, []string{"tu1"}, keys())
+
+	bID := f.appendUser(t, "message B")
+	l2 := f.loop(cfg)
+	l2.Store = limited
+	f.run(t, l2)
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) >= 2 })
+	msgs := f.eventsOfType(t, events.TypeAssistantMessage)
+	require.Equal(t, "reply B", payloadString(t, msgs[1], "message"))
+	require.Equal(t, bID, msgs[1].CorrelationID)
+	require.NotEqual(t, aID, msgs[1].CorrelationID, "the answered trigger must not be re-driven")
+	require.Equal(t, []string{"tu1"}, keys(), "the completed tool must not be re-POSTed")
+	reqs := f.llm.Requests()
+	require.Len(t, reqs, 2, "only message B drives a model call on the second wake")
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "message A"},
+		{Role: "assistant", Content: "calling"},
+		{Role: "user", Content: "message B"},
+	}, reqs[1].Messages)
+}
+
+// TestRestartRejectedPlanPendingToolRedrivesWithFeedback: one tool of a
+// redacted plan completed, another crashed before its result landed. The
+// restart re-drives with a fresh model call that carries the completed tool's
+// stored feedback, never POSTs the substituted pending arguments, and a third
+// wake sees the re-driven trigger as answered (no rejection wedge).
+func TestRestartRejectedPlanPendingToolRedrivesWithFeedback(t *testing.T) {
+	url, keys := headerToolServer(t)
+	f := newLoopFixture(t,
+		mockllm.Script{Text: "calling", ToolUses: []modeladapter.ToolUse{
+			{ID: "tu1", Name: "echo", Input: json.RawMessage(`{"text":"a","token":"real-secret-value"}`)},
+			{ID: "tu2", Name: "echo", Input: json.RawMessage(`{"text":"b","token":"real-secret-value"}`)},
+		}},
+		mockllm.Script{Text: "redriven"},
+		mockllm.Script{Text: "reply B"},
+	)
+	cfg := Config{Tools: []ToolEntry{{Name: "echo", Endpoint: url}}}
+	limited := limitingStore(t, f.store)
+	aID := f.appendUser(t, "message A")
+
+	l1 := f.loop(cfg)
+	l1.Store = &failKeyPrefixStore{EventStore: limited, prefix: "harness-tool-result:uid-s1:1:tu2"}
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	t.Cleanup(cancel1)
+	done1 := make(chan error, 1)
+	go func() { done1 <- l1.Run(ctx1) }()
+	waitFor(t, func() bool { return len(keys()) == 2 })
+	cancel1()
+	select {
+	case err := <-done1:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("first run did not exit")
+	}
+	results := f.eventsOfType(t, events.TypeToolCallResult)
+	require.Len(t, results, 1)
+	require.Equal(t, "harness-tool-result:uid-s1:1:tu1", results[0].IdempotencyKey)
+	require.Contains(t, string(f.eventsOfType(t, events.TypeToolCallPlanned)[0].Payload), "[REDACTED]")
+
+	l2 := f.loop(cfg)
+	l2.Store = limited
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	t.Cleanup(cancel2)
+	done2 := make(chan error, 1)
+	go func() { done2 <- l2.Run(ctx2) }()
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 2 })
+	cancel2()
+	select {
+	case err := <-done2:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("second run did not exit")
+	}
+	msgs := f.eventsOfType(t, events.TypeAssistantMessage)
+	require.Equal(t, "redriven", payloadString(t, msgs[1], "message"))
+	require.Equal(t, aID, msgs[1].CorrelationID)
+	require.Equal(t, []string{"tu1", "tu2"}, keys(), "no re-POST: substituted pending arguments never execute")
+	reqs := f.llm.Requests()
+	require.Len(t, reqs, 2, "the pending tool re-drives via a fresh model call")
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "message A"},
+		{Role: "assistant", Content: "calling"},
+		{Role: "user", Content: `Tool echo returned: {"echo":"a"}`},
+	}, reqs[1].Messages, "the completed tool's stored result feeds the fresh model call")
+
+	bID := f.appendUser(t, "message B")
+	l3 := f.loop(cfg)
+	l3.Store = limited
+	f.run(t, l3)
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 3 })
+	msgs = f.eventsOfType(t, events.TypeAssistantMessage)
+	require.Equal(t, "reply B", payloadString(t, msgs[2], "message"))
+	require.Equal(t, bID, msgs[2].CorrelationID)
+	require.Len(t, f.llm.Requests(), 3, "only message B drives a turn on the third wake")
+	require.Equal(t, []string{"tu1", "tu2"}, keys())
+}
+
 // TestToolFeedbackEncoding covers the result discriminator directly, including
 // legacy payloads written before it existed.
 func TestToolFeedbackEncoding(t *testing.T) {

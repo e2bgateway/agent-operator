@@ -135,10 +135,15 @@ func (st *runState) answered(trigger string) bool {
 	if !st.landed[trigger] {
 		return false
 	}
-	// A rejected (modified/redacted) plan at the current turn never executed:
-	// the trigger stays unanswered and re-drives with a fresh model call.
+	// A rejected (redacted) plan at the current turn may still have executed
+	// with the ORIGINAL arguments in the live run: it stays unanswered only
+	// while one of its tools lacks a stored result (pending tools re-drive).
 	if p, ok := st.plans[trigger]; ok && p.rejected && p.turn == st.turns {
-		return false
+		for _, tu := range p.resp.ToolUses {
+			if !st.resultIDs[trigger][tu.ID] {
+				return false
+			}
+		}
 	}
 	for _, id := range st.planIDs[trigger] {
 		if !st.resultIDs[trigger][id] {
@@ -679,11 +684,15 @@ func (l *Loop) turn(ctx context.Context, sess *agentv1alpha1.AgentSession, strea
 	}
 	// A stored plan for this turn means the model outcome already landed:
 	// resume it without a new model call (crash-window recovery, §11). A
-	// rejected plan (inputs modified by audit redaction) falls through to a
-	// fresh model call instead of executing substituted arguments.
+	// rejected plan (inputs modified by audit redaction) never executes its
+	// substituted arguments: completed results feed a fresh model call instead.
 	var plan *turnPlan
-	if p, ok := st.plans[triggerID]; ok && p.turn == st.turns && !p.rejected {
-		plan = &p
+	if p, ok := st.plans[triggerID]; ok && p.turn == st.turns {
+		if !p.rejected {
+			plan = &p
+		} else {
+			msgs = rejectedPlanContext(msgs, st, triggerID, p)
+		}
 	}
 	for {
 		if err := ctx.Err(); err != nil {
@@ -849,8 +858,8 @@ func (l *Loop) appendTurnEvents(ctx context.Context, sess *agentv1alpha1.AgentSe
 // replay rebuilds the conversation from user/assistant messages (all
 // visibilities — the harness is a trusted internal consumer). Correlated
 // replies stay attached to their triggering user message even when appended
-// after a newer mid-turn message; consecutive identical user messages
-// collapse (task:<UID> + initial:<UID> can enqueue the same prompt twice).
+// after a newer mid-turn message; aliased duplicates (the create-session
+// initial/task pair) collapse, independent same-text tasks stay distinct.
 // upTo > 0 bounds the replay at the triggering message's sequence.
 func (l *Loop) replay(ctx context.Context, streamKey string, st *runState, upTo int64) ([]modeladapter.Message, error) {
 	msgs, _, _, err := l.replaySeq(ctx, streamKey, st, upTo)
@@ -863,12 +872,6 @@ func (l *Loop) replay(ctx context.Context, streamKey string, st *runState, upTo 
 func (l *Loop) replaySeq(ctx context.Context, streamKey string, st *runState, upTo int64) ([]modeladapter.Message, int64, []TriggerRef, error) {
 	entries, threads := prefixEntries(st.conv, st.convThreads)
 	excluded := make(map[string]bool)
-	var lastUser string
-	// Seed the duplicate collapse from the recovered prefix so an identical
-	// user message right after the checkpoint boundary still collapses.
-	if n := len(st.conv); n > 0 && st.conv[n-1].Role == "user" {
-		lastUser = st.conv[n-1].Content
-	}
 	after := st.convBase
 	maxSeq := st.convBase
 	for {
@@ -897,14 +900,15 @@ func (l *Loop) replaySeq(ctx context.Context, streamKey string, st *runState, up
 			}
 			switch ev.Type {
 			case events.TypeUserMessage:
-				if text == lastUser {
+				// Only recorded aliases (create-session pair duplicates) collapse;
+				// independent same-text tasks keep their own entries. The scan in
+				// processReads rebuilds st.aliases before any replay uses it.
+				if st.aliases[ev.EventID] != "" {
 					continue
 				}
-				lastUser = text
 				threads[ev.EventID] = len(entries)
 				entries = append(entries, []modeladapter.Message{{Role: "user", Content: text}})
 			case events.TypeAssistantMessage:
-				lastUser = ""
 				msg := modeladapter.Message{Role: "assistant", Content: text}
 				if idx, ok := threads[ev.CorrelationID]; ok && ev.CorrelationID != "" {
 					entries[idx] = append(entries[idx], msg)
