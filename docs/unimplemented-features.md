@@ -56,6 +56,18 @@ Still open within the harness surface (reserved fields or future work):
   old controller routes Running tasks to runtime dispatch). Drain or account
   for in-flight sync waits before rollback; blind resubmission can repeat work
   the event store already accepted.
+- **Harness checkpoints across event-store rollback**: a harness conversation
+  checkpoint is dual-written to the legacy latest-wins slot and the keyed
+  history, but a later lifecycle anchor (`ckpt_<UID>_<phase>`) overwrites the
+  legacy slot. A HEAD harness recovers from the keyed history by prefix; a
+  pre-keyed (merge-base) harness reads only the legacy slot, so after an anchor
+  it finds a non-harness checkpoint and starts fresh. If retention already
+  pruned the events the keyed checkpoint covered, that fresh start cannot
+  reconstruct them. Preserving the harness checkpoint in the legacy slot would
+  require changing its latest-wins semantics (irreconcilable with anchors and
+  the byte-identical legacy contract), so this is a declared boundary: drain or
+  checkpoint in-flight harness sessions before rolling the event store/harness
+  back across the keyed-schema change.
 
 ### Phase 4 — security enforcement
 

@@ -838,7 +838,11 @@ against the same semantics.
   same-ID generation is reported as superseded too. `OpenPostgres`
   idempotently backfills the legacy latest into keyed per session under the
   same advisory lock, so a concurrent write cannot be shadowed by a
-  re-inserted older row and upgraded harness checkpoints survive recovery. Append
+  re-inserted older row and upgraded harness checkpoints survive recovery.
+  Rolling back across this schema change is a declared boundary: a pre-keyed
+  harness reads only the legacy slot, which a later lifecycle anchor overwrites,
+  so it starts fresh and cannot reconstruct retention-pruned history — drain
+  in-flight harness sessions first (unimplemented-features §Phase 3). Append
   runs in a transaction with a per-session advisory lock serializing
   sequence assignment: seq = GREATEST(MAX(sequence), high-water)+1, and the
   high-water advances only on committed inserts — retention deletes never
