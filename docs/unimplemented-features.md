@@ -246,13 +246,11 @@ Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
   oversized sync reply reports an empty assistantMessage). A payload
   resolution path for remote readers is a follow-up; keep payloads under the
   inline limit until then.
-- **Harness tool re-drive crash windows**: the no-re-POST guarantee covers
-  turns whose correlated reply/result already landed. A crash after the
-  assistant text is stored but before its tools run skips those tools on
-  restart; a crash after a tool POST succeeds but before its result is stored
-  may re-POST. Side-effecting tool endpoints need their own idempotency
-  protection; durable tool-plan/invocation identity is a follow-up
-  (architecture §11).
+- **Tool POSTs are at-least-once**: a crash after a tool POST succeeds but
+  before its result is stored re-POSTs on restart. The durable tool plan
+  resumes the turn without a new model call and every POST carries
+  `Idempotency-Key: <toolUseId>` (architecture §11), but side-effecting tool
+  endpoints must still dedupe on it themselves.
 - **Duplicate wake dispatch**: a create-session task's `task:<UID>` and the
   controller's `initial:<UID>` enqueues both drive their own turn (replay
   collapses only the text). With `maxTurns=1` the first wake consumes the

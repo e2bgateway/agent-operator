@@ -1242,22 +1242,29 @@ is the test gateway).
   turn and on resume.
 - **Restart semantics**: every harness `assistant.message`/`tool.call.result`
   carries `correlationId` = the triggering user.message's eventId; catch-up
-  and backfill drive only user.messages with no correlated harness reply, so
-  a restart never re-drives completed turns or re-POSTs a tool whose result
-  (or correlated reply) already landed, and a message arriving mid-turn is
-  never misattributed to another turn's reply. The turn counter is seeded
-  from existing harness idempotency keys, so new turns never collide with
-  pre-restart keys. A `tool.call.result` marks its message answered even if
-  the turn crashed before the final model call — recovery does not re-drive,
-  and therefore never completes, a turn that crashed mid-tool after its
-  result landed (a normal pause/interrupt after a tool result has the same
-  effect: no final reply on resume). Two crash windows sit outside that
-  guard: a stop after the assistant text is stored but before its requested
-  tools run (the text marks the trigger answered, so restart skips the
-  tools), and a stop after a tool POST succeeds but before its
-  `tool.call.result` is stored (the trigger looks unanswered, so recovery
-  may re-POST). Side-effecting tool endpoints need their own idempotency
-  protection; durable invocation identity is a follow-up. Replay keeps
+  and backfill drive only UNANSWERED user.messages — answered means a
+  correlated reply or tool result landed AND every toolUse planned for the
+  trigger's turns has a stored `tool.call.result`. A restart never re-drives
+  completed turns, and a message arriving mid-turn is never misattributed to
+  another turn's reply. The turn counter is seeded from existing harness
+  idempotency keys (including `harness-tool-planned:`), so new turns never
+  collide with pre-restart keys. A `tool.call.result` marks its message
+  answered even if the turn crashed before the final model call — recovery
+  does not re-drive, and therefore never completes, a turn that crashed
+  mid-tool after all its planned results landed (a normal pause/interrupt
+  after a tool result has the same effect: no final reply on resume).
+  A tool-requesting turn appends `tool.call.planned` (internal, key
+  `harness-tool-planned:<UID>:<turn>`, correlationId = trigger) carrying the
+  full turn outcome (text/thinking/toolUses) before the assistant text, which
+  closes the pre-tool crash window: restart resumes the stored outcome
+  without a new model call, re-appends assistant/thinking (per-turn keys
+  dedupe), skips tools whose results already landed (the stored payload feeds
+  the model) and executes the rest. A started tool with no stored result is
+  re-POSTed — the post-POST window stays at-least-once — but every tool POST
+  (REST and MCP) carries `Idempotency-Key: <toolUseId>`, a durable invocation
+  identity endpoints can dedupe on; side-effecting endpoints still need their
+  own idempotency protection. `maxToolCalls` stays per wake: skipped resume
+  tools never count, newly executed ones count fresh. Replay keeps
   correlated replies attached to their triggering message even when a newer
   user message arrived mid-turn; a turn's replay is bounded at its triggering
   message, so a later unanswered user message (and its reply) is excluded from
@@ -1307,8 +1314,9 @@ is the test gateway).
   `harness-thinking:<UID>:<turn>`) when thinking is non-empty and
   `assistant.message` (user visibility, key `harness-assistant:<UID>:<turn>`,
   payload `{message, model}`, correlationId = the triggering user.message's
-  eventId) when text is non-empty. Appends retry with backoff; the
-  idempotency keys dedupe.
+  eventId) when text is non-empty. When the response requests tools, a
+  `tool.call.planned` event carrying the full outcome lands first (restart
+  semantics above). Appends retry with backoff; the idempotency keys dedupe.
 - **Streaming**: with `harness.streaming.enabled` (default true) the session
   `streamProtocol` overrides the config default and the effective protocol
   must be `sse` (the only enum); the model call is `POST /v1/messages` with
@@ -1327,7 +1335,8 @@ is the test gateway).
 - **Tool loop**: `tool_use` blocks POST the configured tool endpoint
   (flattened input + `sessionId`, the runtime tool-call convention; the
   sessionId is assigned after the argument copy so model arguments cannot
-  reroute the call to another session). `mcp`-type tools dispatch as a
+  reroute the call to another session) with an `Idempotency-Key: <toolUseId>`
+  header for endpoint-side dedupe of re-POSTs. `mcp`-type tools dispatch as a
   JSON-RPC `tools/call` request instead, and a protocol error or `isError`
   result is reported as a tool failure. Events append
   `tool.call.started`/`tool.call.result` (internal, keys

@@ -88,8 +88,8 @@ var errStopped = errors.New("session stopped during append retry")
 var errBudgetExhausted = errors.New("active-time budget exhausted during append retry")
 
 // runState carries the per-run turn/tool counters, stream cursor and
-// active-time accounting (maxDuration counts active processing only, never
-// paused time). toolCalls is per wake: a restart starts it at zero.
+// active-time accounting (maxDuration counts active processing only).
+// toolCalls is per wake: restart starts at zero; skipped resume tools never count.
 type runState struct {
 	turns       int32
 	toolCalls   int32
@@ -105,6 +105,36 @@ type runState struct {
 	// convThreads maps a prefix user message's triggering EventID to its
 	// index in conv, so post-boundary replies attach at the prefix position.
 	convThreads map[string]int
+	// Durable-plan bookkeeping for crash-window resume (§11), accumulated
+	// across stream scans: landed reply/result triggers, planned and stored
+	// result toolUseIds per trigger, result feedback and the latest plan.
+	landed      map[string]bool
+	planIDs     map[string][]string
+	resultIDs   map[string]map[string]bool
+	toolResults map[string]string
+	plans       map[string]turnPlan
+}
+
+// markLanded records a correlated assistant reply or tool result.
+func (st *runState) markLanded(trigger string) {
+	if st.landed == nil {
+		st.landed = make(map[string]bool)
+	}
+	st.landed[trigger] = true
+}
+
+// answered reports whether a trigger's turn fully landed: a correlated
+// reply/result exists AND every planned toolUse has a stored result.
+func (st *runState) answered(trigger string) bool {
+	if !st.landed[trigger] {
+		return false
+	}
+	for _, id := range st.planIDs[trigger] {
+		if !st.resultIDs[trigger][id] {
+			return false
+		}
+	}
+	return true
 }
 
 func (st *runState) pause() {
@@ -354,12 +384,11 @@ func (l *Loop) checkState(ctx context.Context, sess *agentv1alpha1.AgentSession)
 	return stateContinue, nil
 }
 
-// processReads triggers turns for UNANSWERED user.message events: a correlated
-// assistant.message/tool.call.result marks it answered (no re-drive/re-POST after
-// restart; a pre-result crash may re-POST, §11). Turn counter seeds from harness keys.
+// processReads drives UNANSWERED user.message events: answered = a correlated
+// reply/result landed AND every planned toolUse has a stored result (§11).
+// Turn counter seeds from harness keys.
 func (l *Loop) processReads(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState, after int64) error {
 	var pending []events.Event
-	answered := make(map[string]bool)
 	for {
 		if l.limitsHit(st) || l.expired(st) || ctx.Err() != nil {
 			return nil
@@ -378,8 +407,16 @@ func (l *Loop) processReads(ctx context.Context, sess *agentv1alpha1.AgentSessio
 				if n, ok := turnFromKey(ev.IdempotencyKey); ok {
 					st.turns = max(st.turns, n)
 				}
-				if (ev.Type == events.TypeAssistantMessage || ev.Type == events.TypeToolCallResult) && ev.CorrelationID != "" {
-					answered[ev.CorrelationID] = true
+				if ev.CorrelationID != "" {
+					switch ev.Type {
+					case events.TypeAssistantMessage:
+						st.markLanded(ev.CorrelationID)
+					case events.TypeToolCallResult:
+						st.markLanded(ev.CorrelationID)
+						recordResult(st, ev)
+					case events.TypeToolCallPlanned:
+						recordPlan(st, ev)
+					}
 				}
 			}
 			if ev.Type == events.TypeUserMessage {
@@ -391,8 +428,8 @@ func (l *Loop) processReads(ctx context.Context, sess *agentv1alpha1.AgentSessio
 		}
 	}
 	for _, ev := range pending {
-		if answered[ev.EventID] {
-			continue // a harness reply already correlates to this message
+		if st.answered(ev.EventID) {
+			continue // the turn's reply and every planned tool result landed
 		}
 		if l.limitsHit(st) || l.expired(st) || ctx.Err() != nil {
 			return nil
@@ -412,7 +449,7 @@ func (l *Loop) processReads(ctx context.Context, sess *agentv1alpha1.AgentSessio
 
 // turnFromKey extracts the turn number from a turn-bearing harness idempotency
 // key (harness-{assistant,thinking,thinking-started,checkpointed,delta}:<uid>:<turn>[:<n>],
-// harness-tool-{started,result}:<uid>:<turn>:<toolUseId>).
+// harness-tool-{planned,started,result}:<uid>:<turn>[:<toolUseId>]).
 func turnFromKey(key string) (int32, bool) {
 	// Only turn-bearing keys seed the counter; harness-recovered carries an
 	// attempt number (not a turn) and harness-started has no turn segment.
@@ -421,6 +458,7 @@ func turnFromKey(key string) (int32, bool) {
 		strings.HasPrefix(key, "harness-thinking:"),
 		strings.HasPrefix(key, "harness-thinking-started:"),
 		strings.HasPrefix(key, "harness-delta:"),
+		strings.HasPrefix(key, "harness-tool-planned:"),
 		strings.HasPrefix(key, "harness-tool-started:"),
 		strings.HasPrefix(key, "harness-tool-result:"),
 		strings.HasPrefix(key, "harness-checkpointed:"):
@@ -438,9 +476,9 @@ func turnFromKey(key string) (int32, bool) {
 	return int32(n), true
 }
 
-// turn runs one user.message to completion (replay, model, assistant events,
-// tool loop); a mid-run pause/interrupt cancels the model call and checkpoints.
-// triggerID is the user.message EventID every reply/tool result correlates to.
+// turn runs one user.message to completion (replay, stored-plan resume or
+// model, assistant events, tool loop); a mid-run pause/interrupt cancels the
+// model call and checkpoints. Replies/tool results correlate to triggerID.
 func (l *Loop) turn(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState, triggerID string, triggerSeq int64) (err error) {
 	// Budget exhaustion mid-append ends the turn gracefully: the caller sees
 	// expired and completes the session, rather than crash-looping.
@@ -467,6 +505,12 @@ func (l *Loop) turn(ctx context.Context, sess *agentv1alpha1.AgentSession, strea
 		tctx, cancel = context.WithTimeout(tctx, remaining)
 		defer cancel()
 	}
+	// A stored plan for this turn means the model outcome already landed:
+	// resume it without a new model call (crash-window recovery, §11).
+	var plan *turnPlan
+	if p, ok := st.plans[triggerID]; ok && p.turn == st.turns {
+		plan = &p
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -477,17 +521,29 @@ func (l *Loop) turn(ctx context.Context, sess *agentv1alpha1.AgentSession, strea
 		if l.limitsHit(st) || l.expired(st) {
 			return nil
 		}
-		resp, err := l.completeModel(tctx, sess, streamKey, st, triggerID, msgs, tools)
-		if err != nil {
-			if act := w.fired(); act != stateContinue && ctx.Err() == nil {
-				return l.endInterrupted(ctx, sess, streamKey, st, act)
+		var resp modeladapter.Response
+		resumed := false
+		if plan != nil {
+			resp, resumed = plan.resp, true
+			plan = nil // st.turns already counts this turn (key-seeded)
+		} else {
+			resp, err = l.completeModel(tctx, sess, streamKey, st, triggerID, msgs, tools)
+			if err != nil {
+				if act := w.fired(); act != stateContinue && ctx.Err() == nil {
+					return l.endInterrupted(ctx, sess, streamKey, st, act)
+				}
+				if l.expired(st) {
+					return nil // budget exhausted mid-call: the caller completes gracefully
+				}
+				return fmt.Errorf("model complete: %w", err)
 			}
-			if l.expired(st) {
-				return nil // budget exhausted mid-call: the caller completes gracefully
+			st.turns++
+			if len(resp.ToolUses) > 0 {
+				if err := l.appendToolPlan(ctx, sess, streamKey, st, triggerID, resp); err != nil {
+					return err
+				}
 			}
-			return fmt.Errorf("model complete: %w", err)
 		}
-		st.turns++
 		l.touchActivity(ctx, sess)
 		if err := l.appendTurnEvents(ctx, sess, streamKey, st, triggerID, resp); err != nil {
 			return err
@@ -502,8 +558,12 @@ func (l *Loop) turn(ctx context.Context, sess *agentv1alpha1.AgentSession, strea
 		}
 		// Keep the model's own reply in context ahead of the tool feedback
 		// (text fidelity; full tool_use/tool_result blocks are a follow-up).
+		// On resume the replay may already carry it (landed before the crash).
 		if resp.Text != "" {
-			msgs = append(msgs, modeladapter.Message{Role: "assistant", Content: resp.Text})
+			text := modeladapter.Message{Role: "assistant", Content: resp.Text}
+			if !resumed || len(msgs) == 0 || msgs[len(msgs)-1] != text {
+				msgs = append(msgs, text)
+			}
 		}
 		for _, tu := range resp.ToolUses {
 			if l.limitsHit(st) {
@@ -511,6 +571,12 @@ func (l *Loop) turn(ctx context.Context, sess *agentv1alpha1.AgentSession, strea
 				// assistant text is already recorded); the outer loop
 				// completes the session gracefully, as with maxTurns.
 				break
+			}
+			if fb, ok := st.toolResults[triggerID+":"+tu.ID]; ok {
+				// Executed in a prior wake: feed the stored result back
+				// without re-POSTing or counting against the tool budget.
+				msgs = append(msgs, modeladapter.Message{Role: "user", Content: fb})
+				continue
 			}
 			content, err := l.callTool(ctx, sess, streamKey, st, triggerID, tu)
 			if err != nil {
@@ -795,6 +861,7 @@ func toolResultSummary(result []byte, callErr error) string {
 
 // postTool dispatches one tool_use: REST tools get the flattened input plus
 // sessionId (the runtime convention); mcp tools go out as JSON-RPC tools/call.
+// Both send Idempotency-Key: <toolUseId> so endpoints can dedupe re-POSTs.
 func (l *Loop) postTool(ctx context.Context, sess *agentv1alpha1.AgentSession, tu modeladapter.ToolUse) ([]byte, error) {
 	var entry *ToolEntry
 	for i := range l.Cfg.Tools {
@@ -823,7 +890,7 @@ func (l *Loop) postTool(ctx context.Context, sess *agentv1alpha1.AgentSession, t
 	}
 	body["sessionId"] = sid
 	if entry.Type == "mcp" {
-		return l.postMCPTool(ctx, entry, tu.Name, body)
+		return l.postMCPTool(ctx, entry, tu.Name, body, tu.ID)
 	}
 	data, err := json.Marshal(body)
 	if err != nil {
@@ -838,6 +905,7 @@ func (l *Loop) postTool(ctx context.Context, sess *agentv1alpha1.AgentSession, t
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", tu.ID)
 	setToolAuth(req, entry)
 	resp, err := l.toolHTTP().Do(req)
 	if err != nil {
@@ -868,7 +936,7 @@ func setToolAuth(req *http.Request, entry *ToolEntry) {
 
 // postMCPTool dispatches one JSON-RPC tools/call request. Protocol errors
 // (returned with HTTP 200) and isError results are tool failures, not results.
-func (l *Loop) postMCPTool(ctx context.Context, entry *ToolEntry, name string, args map[string]json.RawMessage) ([]byte, error) {
+func (l *Loop) postMCPTool(ctx context.Context, entry *ToolEntry, name string, args map[string]json.RawMessage, toolUseID string) ([]byte, error) {
 	data, err := json.Marshal(map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
 		"params": map[string]any{"name": name, "arguments": args},
@@ -881,6 +949,7 @@ func (l *Loop) postMCPTool(ctx context.Context, entry *ToolEntry, name string, a
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", toolUseID)
 	setToolAuth(req, entry)
 	resp, err := l.toolHTTP().Do(req)
 	if err != nil {

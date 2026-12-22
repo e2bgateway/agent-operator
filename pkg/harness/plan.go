@@ -1,0 +1,169 @@
+// Copyright e2bgateway
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package harness
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
+	"github.com/e2bgateway/agent-operator/pkg/events"
+	"github.com/e2bgateway/agent-operator/pkg/modeladapter"
+)
+
+// plannedTool is one tool_use in a tool.call.planned payload.
+type plannedTool struct {
+	ID    string          `json:"id"`
+	Name  string          `json:"name"`
+	Input json.RawMessage `json:"input,omitempty"`
+}
+
+// toolPlanPayload carries the full turn outcome so a restart reconstructs
+// the turn deterministically without a new model call.
+type toolPlanPayload struct {
+	Text     string        `json:"text,omitempty"`
+	Thinking string        `json:"thinking,omitempty"`
+	Model    string        `json:"model"`
+	ToolUses []plannedTool `json:"toolUses"`
+}
+
+// turnPlan is a stored tool.call.planned outcome for one model turn.
+type turnPlan struct {
+	turn int32
+	resp modeladapter.Response
+}
+
+// appendToolPlan stores the turn's tool-requesting outcome BEFORE the
+// assistant text marks the trigger answered (pre-tool crash window).
+func (l *Loop) appendToolPlan(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState, triggerID string, resp modeladapter.Response) error {
+	uses := make([]plannedTool, 0, len(resp.ToolUses))
+	for _, tu := range resp.ToolUses {
+		uses = append(uses, plannedTool{ID: tu.ID, Name: tu.Name, Input: tu.Input})
+	}
+	data, err := json.Marshal(toolPlanPayload{Text: resp.Text, Thinking: resp.Thinking, Model: l.Cfg.Model.Name, ToolUses: uses})
+	if err != nil {
+		return fmt.Errorf("marshal tool plan: %w", err)
+	}
+	return l.appendWithRetry(ctx, sess, streamKey, fmt.Sprintf("harness-tool-planned:%s:%d", string(sess.UID), st.turns), events.Event{
+		Type:          events.TypeToolCallPlanned,
+		Producer:      producer,
+		CorrelationID: triggerID,
+		Visibility:    events.VisibilityInternal,
+		Payload:       data,
+	}, true)
+}
+
+// parseToolPlan decodes a stored plan back into the model response.
+func parseToolPlan(raw json.RawMessage) (modeladapter.Response, bool) {
+	var p toolPlanPayload
+	if err := json.Unmarshal(raw, &p); err != nil || len(p.ToolUses) == 0 {
+		return modeladapter.Response{}, false
+	}
+	resp := modeladapter.Response{Text: p.Text, Thinking: p.Thinking}
+	for _, u := range p.ToolUses {
+		resp.ToolUses = append(resp.ToolUses, modeladapter.ToolUse{ID: u.ID, Name: u.Name, Input: u.Input})
+	}
+	return resp, true
+}
+
+// recordPlan stores a scanned tool.call.planned event for the answered rule
+// and resume; the highest-turn plan per trigger is the interrupted one.
+func recordPlan(st *runState, ev events.Event) {
+	resp, ok := parseToolPlan(ev.Payload)
+	if !ok {
+		return // unreadable plan: legacy answered semantics apply
+	}
+	n, ok := turnFromKey(ev.IdempotencyKey)
+	if !ok {
+		return
+	}
+	corr := ev.CorrelationID
+	if st.planIDs == nil {
+		st.planIDs = make(map[string][]string)
+	}
+	for _, tu := range resp.ToolUses {
+		st.planIDs[corr] = append(st.planIDs[corr], tu.ID)
+	}
+	if st.plans == nil {
+		st.plans = make(map[string]turnPlan)
+	}
+	if n >= st.plans[corr].turn {
+		st.plans[corr] = turnPlan{turn: n, resp: resp}
+	}
+}
+
+// recordResult stores a scanned tool.call.result for the answered rule and
+// the skip-completed decision on resume.
+func recordResult(st *runState, ev events.Event) {
+	id := resultToolUseID(ev)
+	if id == "" {
+		return
+	}
+	corr := ev.CorrelationID
+	if st.resultIDs == nil {
+		st.resultIDs = make(map[string]map[string]bool)
+	}
+	if st.resultIDs[corr] == nil {
+		st.resultIDs[corr] = make(map[string]bool)
+	}
+	st.resultIDs[corr][id] = true
+	if fb, ok := toolFeedback(ev.Payload); ok {
+		if st.toolResults == nil {
+			st.toolResults = make(map[string]string)
+		}
+		st.toolResults[corr+":"+id] = fb
+	}
+}
+
+// resultToolUseID reads the toolUseId from the payload, falling back to the
+// per-tool idempotency key suffix.
+func resultToolUseID(ev events.Event) string {
+	var p struct {
+		ToolUseID string `json:"toolUseId"`
+	}
+	if err := json.Unmarshal(ev.Payload, &p); err == nil && p.ToolUseID != "" {
+		return p.ToolUseID
+	}
+	parts := strings.Split(ev.IdempotencyKey, ":")
+	if len(parts) >= 4 {
+		return parts[3]
+	}
+	return ""
+}
+
+// toolFeedback rebuilds the model-facing content from a stored
+// tool.call.result payload, mirroring callTool's formatting.
+func toolFeedback(raw json.RawMessage) (string, bool) {
+	var p struct {
+		Tool   string          `json:"tool"`
+		Error  string          `json:"error"`
+		Result json.RawMessage `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &p); err != nil || p.Tool == "" {
+		return "", false
+	}
+	if p.Error != "" {
+		return fmt.Sprintf("Tool %s failed: %s", p.Tool, p.Error), true
+	}
+	out := string(p.Result)
+	var s string
+	// Plain-text results are stored as JSON strings; raw JSON stays verbatim.
+	if json.Unmarshal(p.Result, &s) == nil && !json.Valid([]byte(s)) {
+		out = s
+	}
+	return fmt.Sprintf("Tool %s returned: %s", p.Tool, out), true
+}
