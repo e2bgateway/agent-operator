@@ -61,7 +61,7 @@ const (
 //	GET  /v1/sessions/{session}/events/{eventId}  fetch one event (unfiltered)
 //	GET  /v1/sessions/{session}/stream            SSE (?afterSequence=&visibility=)
 //	POST /v1/sessions/{session}/checkpoint        store latest checkpoint
-//	GET  /v1/sessions/{session}/checkpoint        fetch latest checkpoint
+//	GET  /v1/sessions/{session}/checkpoint        fetch latest (?prefix= keyed history)
 //	GET  /healthz                                 liveness
 func NewHandler(store EventStore) http.Handler {
 	return NewHandlerWithHeartbeat(store, defaultSSEHeartbeat)
@@ -186,8 +186,9 @@ func (h *apiHandler) listEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Filtering happens AFTER the store Read: a page may return fewer than
-	// limit events. nextAfterSequence carries the last raw fetched sequence
-	// (omitted on an empty raw page) so clients advance past filtered pages.
+	// limit events (visibility filter or resolved-byte budget cut).
+	// nextAfterSequence carries the last raw fetched sequence (omitted on an
+	// empty raw page) so clients advance past short pages until an empty one.
 	filtered := make([]Event, 0, len(evs))
 	for _, ev := range evs {
 		if matchesVisibility(ev, visibility) {
@@ -294,7 +295,9 @@ func (h *apiHandler) stream(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if len(evs) < sseReplayPageSize {
+		// A short page may be a resolved-byte budget cut, not end-of-stream:
+		// only a truly EMPTY page ends the backlog replay.
+		if len(evs) == 0 {
 			break
 		}
 	}
@@ -347,8 +350,8 @@ func (h *apiHandler) stream(w http.ResponseWriter, r *http.Request) {
 							return
 						}
 					}
-					if !advanced || len(gap) < sseReplayPageSize {
-						break // gap drained (or store cannot fill it)
+					if !advanced || len(gap) == 0 {
+						break // gap drained (or store cannot fill it); a short page may be a budget cut
 					}
 				}
 			}
@@ -398,7 +401,15 @@ func (h *apiHandler) getCheckpoint(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	cp, err := h.store.GetCheckpoint(r.Context(), sessionID)
+	// Additive ?prefix= selects the keyed history (latest-by-write-order match);
+	// an absent prefix keeps the byte-identical legacy latest-wins response.
+	var cp *Checkpoint
+	var err error
+	if q := r.URL.Query(); q.Has("prefix") {
+		cp, err = h.store.GetLatestCheckpointByPrefix(r.Context(), sessionID, q.Get("prefix"))
+	} else {
+		cp, err = h.store.GetCheckpoint(r.Context(), sessionID)
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

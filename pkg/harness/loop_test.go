@@ -51,10 +51,12 @@ func loopScheme(t *testing.T) *runtime.Scheme {
 	return s
 }
 
-// loopSession is a Running event-mode session with an assigned sessionID.
+// loopSession is a Running event-mode session with an assigned sessionID,
+// created by task "t1" (the create-session label the dedup pairs key on).
 func loopSession() *agentv1alpha1.AgentSession {
 	return &agentv1alpha1.AgentSession{
 		Name: "s1", Namespace: "default", UID: types.UID("uid-s1"),
+		Labels: map[string]string{taskSessionLabel: "t1"},
 		Spec: agentv1alpha1.AgentSessionSpec{
 			DesiredState: agentv1alpha1.DesiredStateRunning,
 			Execution:    &agentv1alpha1.SessionExecution{},
@@ -538,6 +540,55 @@ func TestMCPToolDispatch(t *testing.T) {
 	require.Contains(t, reqs[1].Messages[len(reqs[1].Messages)-1].Content, `"echo":"ping"`)
 }
 
+// TestToolAuthBearer: a tool with AuthEnv sends Authorization: Bearer read
+// from the projected secret env at call time, on REST and MCP paths alike;
+// an empty env value sends no header.
+func TestToolAuthBearer(t *testing.T) {
+	cases := []struct {
+		name, kind, env, want string
+	}{
+		{"rest bearer", "http", "tok-123", "Bearer tok-123"},
+		{"mcp bearer", "mcp", "tok-123", "Bearer tok-123"},
+		{"rest empty env", "http", "", ""},
+		{"mcp empty env", "mcp", "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var auth []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				auth = append(auth, r.Header.Get("Authorization"))
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				if tc.kind == "mcp" {
+					_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok"}],"isError":false}}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			}))
+			t.Cleanup(srv.Close)
+			t.Setenv("AGENT_TOOL_AUTH_ECHO", tc.env)
+
+			f := newLoopFixture(t,
+				mockllm.Script{Text: "calling", ToolUses: []modeladapter.ToolUse{
+					{ID: "tu1", Name: "echo", Input: json.RawMessage(`{"text":"ping"}`)},
+				}},
+				mockllm.Script{Text: "done"},
+			)
+			f.appendUser(t, "use echo")
+			f.run(t, f.loop(Config{Tools: []ToolEntry{{
+				Name: "echo", Type: tc.kind, Endpoint: srv.URL, AuthEnv: "AGENT_TOOL_AUTH_ECHO",
+			}}}))
+
+			waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 2 })
+			mu.Lock()
+			defer mu.Unlock()
+			require.Equal(t, []string{tc.want}, auth)
+		})
+	}
+}
+
 // TestMCPToolPreservesLargeNumbers: tool arguments keep JSON number precision
 // through MCP dispatch (a map[string]any round-trip would lose integers above
 // 2^53 to float64), and the harness sessionId stays authoritative.
@@ -809,9 +860,10 @@ func TestAssistantAppendRetry(t *testing.T) {
 	}
 }
 
-// The consecutive-duplicate-user collapse must span the checkpoint prefix
-// boundary: a prefix ending in user "hi" collapses a replayed "hi".
-func TestReplayCollapsesDuplicateAcrossCheckpointPrefix(t *testing.T) {
+// The alias gate spans the checkpoint prefix boundary: a replayed duplicate
+// recorded in st.aliases collapses against the prefix; identical text WITHOUT
+// an alias is independent work and stays distinct.
+func TestReplayAliasGateAcrossCheckpointPrefix(t *testing.T) {
 	f := newLoopFixture(t)
 	for range 5 {
 		_, err := f.store.Append(context.Background(), testStreamKey, events.Event{
@@ -819,16 +871,201 @@ func TestReplayCollapsesDuplicateAcrossCheckpointPrefix(t *testing.T) {
 		})
 		require.NoError(t, err)
 	}
-	f.appendUser(t, "hi") // sequence 6, after convBase
+	dup := f.appendUser(t, "hi") // sequence 6, after convBase
 	l := f.loop(Config{})
 	st := &runState{
 		conv:     []modeladapter.Message{{Role: "user", Content: "hi"}},
 		convBase: 5,
+		aliases:  map[string]string{dup: "ev-prefix"},
 	}
 	msgs, err := l.replay(context.Background(), testStreamKey, st, 0)
 	require.NoError(t, err)
 	require.Equal(t, []modeladapter.Message{{Role: "user", Content: "hi"}}, msgs,
-		"the prefix's last user message collapses the identical replayed one")
+		"the aliased duplicate collapses across the prefix boundary")
+
+	// Without an alias the identical text is an independent task, not a dup.
+	msgs, err = l.replay(context.Background(), testStreamKey, &runState{
+		conv:     []modeladapter.Message{{Role: "user", Content: "hi"}},
+		convBase: 5,
+	}, 0)
+	require.NoError(t, err)
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "hi"},
+		{Role: "user", Content: "hi"},
+	}, msgs, "unaliased identical text stays distinct")
+}
+
+func (f *loopFixture) appendAssistant(t *testing.T, correlationID, text string) string {
+	t.Helper()
+	payload, err := json.Marshal(map[string]string{"message": text})
+	require.NoError(t, err)
+	id, err := f.store.Append(context.Background(), testStreamKey, events.Event{
+		Type: events.TypeAssistantMessage, Producer: producer, CorrelationID: correlationID,
+		Visibility: events.VisibilityUser, Payload: payload,
+	})
+	require.NoError(t, err)
+	return id
+}
+
+// A reply correlated to a PREFIX (pre-checkpoint) user message must attach at
+// the prefix position after recovery, not at the conversation tail.
+func TestReplayAttachesReplyToPrefixTrigger(t *testing.T) {
+	f := newLoopFixture(t)
+	for range 5 {
+		_, err := f.store.Append(context.Background(), testStreamKey, events.Event{
+			Type: events.TypeHarnessStarted, Producer: producer, Visibility: events.VisibilityInternal,
+		})
+		require.NoError(t, err)
+	}
+	f.appendUser(t, "B")                   // sequence 6, after convBase
+	f.appendAssistant(t, "ev-a", "late A") // sequence 7, correlated to the prefix trigger
+	l := f.loop(Config{})
+	st := &runState{
+		conv: []modeladapter.Message{
+			{Role: "user", Content: "A"},
+			{Role: "assistant", Content: "reply A"},
+		},
+		convBase:    5,
+		convThreads: map[string]int{"ev-a": 0},
+	}
+	msgs, err := l.replay(context.Background(), testStreamKey, st, 0)
+	require.NoError(t, err)
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "A"},
+		{Role: "assistant", Content: "reply A"},
+		{Role: "assistant", Content: "late A"},
+		{Role: "user", Content: "B"},
+	}, msgs, "the late reply attaches to the prefix trigger, ahead of the newer user message")
+}
+
+// Legacy checkpoints carry no trigger metadata: prefix-correlated replies
+// keep the historical tail placement (byte-identical degradation).
+func TestReplayPrefixWithoutTriggersKeepsTail(t *testing.T) {
+	f := newLoopFixture(t)
+	for range 5 {
+		_, err := f.store.Append(context.Background(), testStreamKey, events.Event{
+			Type: events.TypeHarnessStarted, Producer: producer, Visibility: events.VisibilityInternal,
+		})
+		require.NoError(t, err)
+	}
+	f.appendUser(t, "B")
+	f.appendAssistant(t, "ev-a", "late A")
+	l := f.loop(Config{})
+	st := &runState{
+		conv: []modeladapter.Message{
+			{Role: "user", Content: "A"},
+			{Role: "assistant", Content: "reply A"},
+		},
+		convBase: 5,
+	}
+	msgs, err := l.replay(context.Background(), testStreamKey, st, 0)
+	require.NoError(t, err)
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "A"},
+		{Role: "assistant", Content: "reply A"},
+		{Role: "user", Content: "B"},
+		{Role: "assistant", Content: "late A"},
+	}, msgs, "without trigger metadata the reply keeps the legacy tail placement")
+}
+
+// With no post-boundary correlated replies, regrouping the prefix must leave
+// the model context byte-identical (including standalone assistant entries).
+func TestReplayPrefixOrderUnchangedWithoutCorrelatedReplies(t *testing.T) {
+	f := newLoopFixture(t)
+	for range 5 {
+		_, err := f.store.Append(context.Background(), testStreamKey, events.Event{
+			Type: events.TypeHarnessStarted, Producer: producer, Visibility: events.VisibilityInternal,
+		})
+		require.NoError(t, err)
+	}
+	f.appendUser(t, "C") // sequence 6, no correlated replies after the boundary
+	l := f.loop(Config{})
+	st := &runState{
+		conv: []modeladapter.Message{
+			{Role: "user", Content: "A"},
+			{Role: "assistant", Content: "reply A"},
+			{Role: "assistant", Content: "orphan"},
+			{Role: "user", Content: "B"},
+		},
+		convBase:    5,
+		convThreads: map[string]int{"ev-a": 0, "ev-b": 3},
+	}
+	msgs, err := l.replay(context.Background(), testStreamKey, st, 0)
+	require.NoError(t, err)
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "A"},
+		{Role: "assistant", Content: "reply A"},
+		{Role: "assistant", Content: "orphan"},
+		{Role: "user", Content: "B"},
+		{Role: "user", Content: "C"},
+	}, msgs, "prefix order is unchanged when no reply correlates across the boundary")
+}
+
+// Trigger indices returned for checkpointing map to the COLLAPSED message
+// list: an aliased duplicate user message must not shift later indices.
+func TestReplaySeqTriggersFollowCollapse(t *testing.T) {
+	f := newLoopFixture(t)
+	id1 := f.appendUser(t, "hi")
+	id2 := f.appendUser(t, "hi") // aliased duplicate collapses
+	f.appendAssistant(t, id1, "r")
+	id3 := f.appendUser(t, "next")
+	l := f.loop(Config{})
+	// The scanned alias mapping, as processReads rebuilds it before driving.
+	st := &runState{aliases: map[string]string{id2: id1}}
+	msgs, seq, triggers, err := l.replaySeq(context.Background(), testStreamKey, st, 0)
+	require.NoError(t, err)
+	require.Equal(t, int64(4), seq)
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "hi"},
+		{Role: "assistant", Content: "r"},
+		{Role: "user", Content: "next"},
+	}, msgs)
+	require.Equal(t, []TriggerRef{{Index: 0, EventID: id1}, {Index: 2, EventID: id3}}, triggers,
+		"trigger indices map to the collapsed message list")
+}
+
+// A checkpoint taken before the pair's alias backfill retains BOTH user
+// messages; replay must suppress the aliased prefix entry by trigger ID (not
+// text) while the driven trigger keeps its joined reply.
+func TestReplaySuppressesAliasedPrefixTrigger(t *testing.T) {
+	f := newLoopFixture(t)
+	for range 5 {
+		_, err := f.store.Append(context.Background(), testStreamKey, events.Event{
+			Type: events.TypeHarnessStarted, Producer: producer, Visibility: events.VisibilityInternal,
+		})
+		require.NoError(t, err)
+	}
+	l := f.loop(Config{})
+	conv := []modeladapter.Message{
+		{Role: "user", Content: "hi"},
+		{Role: "assistant", Content: "r1"},
+		{Role: "user", Content: "hi"},
+	}
+	st := &runState{
+		conv:        conv,
+		convBase:    5,
+		convThreads: map[string]int{"ev-driven": 0, "ev-dup": 2},
+		aliases:     map[string]string{"ev-dup": "ev-driven"},
+	}
+	msgs, seq, triggers, err := l.replaySeq(context.Background(), testStreamKey, st, 0)
+	require.NoError(t, err)
+	require.Equal(t, int64(5), seq)
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "hi"},
+		{Role: "assistant", Content: "r1"},
+	}, msgs, "the aliased prefix duplicate drops out; the driven reply stays attached")
+	require.Equal(t, []TriggerRef{{Index: 0, EventID: "ev-driven"}}, triggers,
+		"the suppressed duplicate must not appear in checkpoint trigger metadata")
+
+	// Independent same-text messages (distinct IDs, no alias) keep both entries.
+	msgs, _, triggers, err = l.replaySeq(context.Background(), testStreamKey, &runState{
+		conv:        conv,
+		convBase:    5,
+		convThreads: map[string]int{"ev-a": 0, "ev-b": 2},
+	}, 0)
+	require.NoError(t, err)
+	require.Equal(t, conv, msgs, "unaliased same-text prefix messages stay distinct")
+	require.Equal(t, []TriggerRef{{Index: 0, EventID: "ev-a"}, {Index: 2, EventID: "ev-b"}}, triggers)
 }
 
 // TestReplayBoundedToTrigger: a turn's replay stops at its triggering message —
@@ -1248,4 +1485,464 @@ func TestRestartMidTurnCorrelation(t *testing.T) {
 	require.NotEqual(t, aID, msgs[0].CorrelationID)
 	require.Equal(t, "harness-assistant:uid-s1:2", msgs[0].IdempotencyKey)
 	require.Equal(t, int32(1), toolCalls.Load(), "answered tool must not be re-POSTed")
+}
+
+// failTurnCheckpoint fails one checkpoint write, simulating a crash after the
+// turn's reply landed but before its checkpoint was stored.
+type failTurnCheckpoint struct {
+	events.EventStore
+	failID string
+}
+
+func (s *failTurnCheckpoint) CreateCheckpoint(ctx context.Context, sessionID string, cp events.Checkpoint) error {
+	if cp.CheckpointID == s.failID {
+		return errors.New("store down")
+	}
+	return s.EventStore.CreateCheckpoint(ctx, sessionID, cp)
+}
+
+// TestRestartAttachesLateReplyAcrossCheckpoint crashes turn A after its
+// follow-up reply landed but before the turn-2 checkpoint, with user B
+// appended mid-turn and a turn-1 checkpoint on disk: after restart the late
+// reply (correlated to A) must sit at A's prefix position in B's model
+// context, not at the tail.
+func TestRestartAttachesLateReplyAcrossCheckpoint(t *testing.T) {
+	f := newLoopFixture(t,
+		mockllm.Script{Text: "working", ToolUses: []modeladapter.ToolUse{
+			{ID: "tu1", Name: "echo", Input: json.RawMessage(`{}`)},
+		}},
+		mockllm.Script{Text: "final A"},
+		mockllm.Script{Text: "reply B"},
+	)
+	toolSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(toolSrv.Close)
+
+	// Hold the follow-up model call so user B lands BEFORE the late reply.
+	release := make(chan struct{})
+	unblock := releaseOnce(release)
+	var calls atomic.Int32
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/messages" && calls.Add(1) == 2 {
+			<-release
+		}
+		f.llm.ServeHTTP(w, r)
+	}))
+	t.Cleanup(llmSrv.Close)
+	t.Cleanup(unblock) // LIFO: release before Close so Close never waits on a gated call
+	f.llmURL = llmSrv.URL
+
+	cfg := Config{
+		Harness: Limits{CheckpointEveryTurns: 1},
+		Tools:   []ToolEntry{{Name: "echo", Endpoint: toolSrv.URL}},
+	}
+	aID := f.appendUser(t, "message A")
+	l1 := f.loop(cfg)
+	l1.Store = &failTurnCheckpoint{EventStore: f.store, failID: harnessCheckpointID("uid-s1", 2)}
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	t.Cleanup(cancel1)
+	done1 := make(chan error, 1)
+	go func() { done1 <- l1.Run(ctx1) }()
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeToolCallResult)) == 1 })
+	bID := f.appendUser(t, "message B")
+	unblock()
+	select {
+	case err := <-done1:
+		require.Error(t, err, "the failed turn-2 checkpoint aborts the run")
+	case <-time.After(5 * time.Second):
+		t.Fatal("first run did not exit")
+	}
+	msgs := f.eventsOfType(t, events.TypeAssistantMessage)
+	require.Len(t, msgs, 2) // working + final A
+	require.Equal(t, aID, msgs[1].CorrelationID)
+
+	f.run(t, f.loop(cfg))
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 3 })
+	msgs = f.eventsOfType(t, events.TypeAssistantMessage)
+	require.Equal(t, "reply B", payloadString(t, msgs[2], "message"))
+	require.Equal(t, bID, msgs[2].CorrelationID)
+	require.Equal(t, "harness-assistant:uid-s1:3", msgs[2].IdempotencyKey)
+	reqs := f.llm.Requests()
+	require.Len(t, reqs, 3)
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "message A"},
+		{Role: "assistant", Content: "working"},
+		{Role: "assistant", Content: "final A"},
+		{Role: "user", Content: "message B"},
+	}, reqs[2].Messages, "the late reply correlated to A attaches at the prefix position, not the tail")
+}
+
+// failKeyPrefixStore fails every keyed append under prefix, simulating a
+// crash at a precise point in the turn's append sequence.
+type failKeyPrefixStore struct {
+	events.EventStore
+	prefix string
+}
+
+func (s *failKeyPrefixStore) AppendIfAbsent(ctx context.Context, sessionID, key string, ev events.Event) (string, error) {
+	if strings.HasPrefix(key, s.prefix) {
+		return "", errors.New("store down")
+	}
+	return s.EventStore.AppendIfAbsent(ctx, sessionID, key, ev)
+}
+
+// headerToolServer records Idempotency-Key headers and echoes the input text.
+func headerToolServer(t *testing.T) (string, func() []string) {
+	t.Helper()
+	var mu sync.Mutex
+	var keys []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		keys = append(keys, r.Header.Get("Idempotency-Key"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		data, err := json.Marshal(map[string]any{"echo": body["text"]})
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write(data)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), keys...)
+	}
+}
+
+// TestToolPlanEventShape: a tool-requesting turn appends tool.call.planned
+// BEFORE the assistant message, carrying the full turn outcome.
+func TestToolPlanEventShape(t *testing.T) {
+	url, _ := headerToolServer(t)
+	f := newLoopFixture(t,
+		mockllm.Script{Text: "calling", Thinking: "hmm", ToolUses: []modeladapter.ToolUse{
+			{ID: "tu1", Name: "echo", Input: json.RawMessage(`{"text":"ping","big":9007199254740993}`)},
+		}},
+		mockllm.Script{Text: "done"},
+	)
+	aID := f.appendUser(t, "use echo")
+	f.run(t, f.loop(Config{Tools: []ToolEntry{{Name: "echo", Endpoint: url}}}))
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 2 })
+
+	plans := f.eventsOfType(t, events.TypeToolCallPlanned)
+	require.Len(t, plans, 1)
+	require.Equal(t, "harness-tool-planned:uid-s1:1", plans[0].IdempotencyKey)
+	require.Equal(t, aID, plans[0].CorrelationID)
+	require.Equal(t, events.VisibilityInternal, plans[0].Visibility)
+	require.Equal(t, producer, plans[0].Producer)
+	require.Less(t, plans[0].Sequence, f.eventsOfType(t, events.TypeAssistantMessage)[0].Sequence,
+		"the plan must land before the assistant text marks the trigger answered")
+	require.Equal(t, "calling", payloadString(t, plans[0], "text"))
+	require.Equal(t, "hmm", payloadString(t, plans[0], "thinking"))
+	require.Contains(t, string(plans[0].Payload), `"id":"tu1"`)
+	require.Contains(t, string(plans[0].Payload), `"name":"echo"`)
+	require.Contains(t, string(plans[0].Payload), "9007199254740993", "tool input keeps number precision")
+}
+
+// TestRestartPreToolCrashResumesPlan closes the pre-tool window: the plan and
+// assistant text landed but no tool ran; the restart resumes the stored plan
+// (no second model call for the turn) and executes the tool exactly once.
+func TestRestartPreToolCrashResumesPlan(t *testing.T) {
+	url, keys := headerToolServer(t)
+	f := newLoopFixture(t,
+		mockllm.Script{Text: "calling", ToolUses: []modeladapter.ToolUse{
+			{ID: "tu1", Name: "echo", Input: json.RawMessage(`{"text":"a"}`)},
+		}},
+		mockllm.Script{Text: "done"},
+	)
+	cfg := Config{Tools: []ToolEntry{{Name: "echo", Endpoint: url}}}
+	aID := f.appendUser(t, "message A")
+
+	l1 := f.loop(cfg)
+	l1.Store = &failKeyPrefixStore{EventStore: f.store, prefix: "harness-tool-started:"}
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	t.Cleanup(cancel1)
+	done1 := make(chan error, 1)
+	go func() { done1 <- l1.Run(ctx1) }()
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 1 })
+	cancel1()
+	select {
+	case err := <-done1:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("first run did not exit")
+	}
+	plans := f.eventsOfType(t, events.TypeToolCallPlanned)
+	require.Len(t, plans, 1)
+	require.Equal(t, aID, plans[0].CorrelationID)
+	require.Empty(t, f.eventsOfType(t, events.TypeToolCallStarted))
+	require.Empty(t, f.eventsOfType(t, events.TypeToolCallResult))
+	require.Empty(t, keys(), "the tool must not have been POSTed before the crash")
+
+	f.run(t, f.loop(cfg))
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 2 })
+	require.Equal(t, "done", payloadString(t, f.eventsOfType(t, events.TypeAssistantMessage)[1], "message"))
+	reqs := f.llm.Requests()
+	require.Len(t, reqs, 2, "the stored plan resumes without a new model call for the turn")
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "message A"},
+		{Role: "assistant", Content: "calling"},
+		{Role: "user", Content: `Tool echo returned: {"echo":"a"}`},
+	}, reqs[1].Messages, "the replayed assistant text is not duplicated")
+	require.Len(t, f.eventsOfType(t, events.TypeToolCallResult), 1)
+	require.Equal(t, []string{"tu1"}, keys(), "the tool executes once, with its invocation identity")
+}
+
+// TestRestartPostPOSTCrashRePOSTs closes the post-POST window: the tool POST
+// succeeded but its result never landed; the restart re-POSTs with the same
+// Idempotency-Key and the result append dedupes by its per-tool key.
+func TestRestartPostPOSTCrashRePOSTs(t *testing.T) {
+	url, keys := headerToolServer(t)
+	f := newLoopFixture(t,
+		mockllm.Script{Text: "calling", ToolUses: []modeladapter.ToolUse{
+			{ID: "tu1", Name: "echo", Input: json.RawMessage(`{"text":"a"}`)},
+		}},
+		mockllm.Script{Text: "done"},
+	)
+	cfg := Config{Tools: []ToolEntry{{Name: "echo", Endpoint: url}}}
+	f.appendUser(t, "message A")
+
+	l1 := f.loop(cfg)
+	l1.Store = &failKeyPrefixStore{EventStore: f.store, prefix: "harness-tool-result:"}
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	t.Cleanup(cancel1)
+	done1 := make(chan error, 1)
+	go func() { done1 <- l1.Run(ctx1) }()
+	waitFor(t, func() bool { return len(keys()) == 1 })
+	cancel1()
+	select {
+	case err := <-done1:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("first run did not exit")
+	}
+	require.Len(t, f.eventsOfType(t, events.TypeToolCallStarted), 1)
+	require.Empty(t, f.eventsOfType(t, events.TypeToolCallResult))
+
+	f.run(t, f.loop(cfg))
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 2 })
+	require.Len(t, f.llm.Requests(), 2, "the stored plan resumes without a new model call")
+	results := f.eventsOfType(t, events.TypeToolCallResult)
+	require.Len(t, results, 1)
+	require.Equal(t, "harness-tool-result:uid-s1:1:tu1", results[0].IdempotencyKey)
+	require.Len(t, f.eventsOfType(t, events.TypeToolCallStarted), 1, "the started event dedupes by key")
+	require.Equal(t, []string{"tu1", "tu1"}, keys(), "the re-POST carries the same invocation identity")
+}
+
+// TestRestartPlanBeforeAssistantCrash: the plan landed but neither thinking
+// nor assistant text did; the restart reconstructs the full turn outcome.
+func TestRestartPlanBeforeAssistantCrash(t *testing.T) {
+	url, keys := headerToolServer(t)
+	f := newLoopFixture(t,
+		mockllm.Script{Text: "calling", Thinking: "hmm", ToolUses: []modeladapter.ToolUse{
+			{ID: "tu1", Name: "echo", Input: json.RawMessage(`{"text":"a"}`)},
+		}},
+		mockllm.Script{Text: "done"},
+	)
+	cfg := Config{Tools: []ToolEntry{{Name: "echo", Endpoint: url}}}
+	f.appendUser(t, "message A")
+
+	l1 := f.loop(cfg)
+	l1.Store = &failKeyPrefixStore{EventStore: f.store, prefix: "harness-thinking:"}
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	t.Cleanup(cancel1)
+	done1 := make(chan error, 1)
+	go func() { done1 <- l1.Run(ctx1) }()
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeToolCallPlanned)) == 1 })
+	cancel1()
+	select {
+	case err := <-done1:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("first run did not exit")
+	}
+	require.Empty(t, f.eventsOfType(t, events.TypeAssistantMessage))
+	require.Empty(t, f.eventsOfType(t, events.TypeAssistantThinkingCompleted))
+
+	f.run(t, f.loop(cfg))
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 2 })
+	msgs := f.eventsOfType(t, events.TypeAssistantMessage)
+	require.Equal(t, "calling", payloadString(t, msgs[0], "message"))
+	require.Equal(t, "harness-assistant:uid-s1:1", msgs[0].IdempotencyKey)
+	thinking := f.eventsOfType(t, events.TypeAssistantThinkingCompleted)
+	require.Len(t, thinking, 1)
+	require.Equal(t, "hmm", payloadString(t, thinking[0], "thinking"))
+	require.Equal(t, "harness-thinking:uid-s1:1", thinking[0].IdempotencyKey)
+	require.Len(t, f.llm.Requests(), 2, "the plan reconstructs the turn without a new model call")
+	require.Equal(t, []string{"tu1"}, keys())
+}
+
+// TestRestartAllResultsNoReplyNotRedriven preserves the documented caveat:
+// every planned tool result landed but the follow-up reply never did — the
+// trigger stays answered and recovery drives only the newer message.
+func TestRestartAllResultsNoReplyNotRedriven(t *testing.T) {
+	url, keys := headerToolServer(t)
+	f := newLoopFixture(t,
+		mockllm.Script{Text: "calling", ToolUses: []modeladapter.ToolUse{
+			{ID: "tu1", Name: "echo", Input: json.RawMessage(`{"text":"a"}`)},
+		}},
+		mockllm.Script{Text: "reply B"},
+	)
+	cfg := Config{Tools: []ToolEntry{{Name: "echo", Endpoint: url}}}
+	srv := httptest.NewServer(&failSecondLLM{inner: f.llm})
+	t.Cleanup(srv.Close)
+	f.llmURL = srv.URL
+	aID := f.appendUser(t, "message A")
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	t.Cleanup(cancel1)
+	done1 := make(chan error, 1)
+	go func() { done1 <- f.loop(cfg).Run(ctx1) }()
+	select {
+	case err := <-done1:
+		require.Error(t, err, "the failing follow-up call aborts the run")
+	case <-time.After(5 * time.Second):
+		t.Fatal("first run did not exit")
+	}
+	require.Len(t, f.eventsOfType(t, events.TypeToolCallResult), 1)
+	require.Len(t, f.eventsOfType(t, events.TypeAssistantMessage), 1)
+
+	bID := f.appendUser(t, "message B")
+	f.run(t, f.loop(cfg))
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 2 })
+	msgs := f.eventsOfType(t, events.TypeAssistantMessage)
+	require.Equal(t, "reply B", payloadString(t, msgs[1], "message"))
+	require.Equal(t, bID, msgs[1].CorrelationID)
+	require.NotEqual(t, aID, msgs[1].CorrelationID)
+	require.Equal(t, []string{"tu1"}, keys(), "the completed tool must not be re-POSTed")
+	reqs := f.llm.Requests()
+	require.Len(t, reqs, 2, "the answered trigger must not be re-driven")
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "message A"},
+		{Role: "assistant", Content: "calling"},
+		{Role: "user", Content: "message B"},
+	}, reqs[1].Messages)
+}
+
+// TestRestartMixedToolResults: one planned tool completed, another crashed
+// after its POST; the restart skips the completed tool (stored result feeds
+// the model) and re-POSTs only the pending one.
+func TestRestartMixedToolResults(t *testing.T) {
+	url, keys := headerToolServer(t)
+	f := newLoopFixture(t,
+		mockllm.Script{Text: "calling", ToolUses: []modeladapter.ToolUse{
+			{ID: "tu1", Name: "echo", Input: json.RawMessage(`{"text":"a"}`)},
+			{ID: "tu2", Name: "echo", Input: json.RawMessage(`{"text":"b"}`)},
+		}},
+		mockllm.Script{Text: "done"},
+	)
+	cfg := Config{Tools: []ToolEntry{{Name: "echo", Endpoint: url}}}
+	f.appendUser(t, "message A")
+
+	l1 := f.loop(cfg)
+	l1.Store = &failKeyPrefixStore{EventStore: f.store, prefix: "harness-tool-result:uid-s1:1:tu2"}
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	t.Cleanup(cancel1)
+	done1 := make(chan error, 1)
+	go func() { done1 <- l1.Run(ctx1) }()
+	waitFor(t, func() bool { return len(keys()) == 2 })
+	cancel1()
+	select {
+	case err := <-done1:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("first run did not exit")
+	}
+	results := f.eventsOfType(t, events.TypeToolCallResult)
+	require.Len(t, results, 1)
+	require.Equal(t, "harness-tool-result:uid-s1:1:tu1", results[0].IdempotencyKey)
+
+	f.run(t, f.loop(cfg))
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 2 })
+	require.Len(t, f.eventsOfType(t, events.TypeToolCallResult), 2)
+	require.Equal(t, []string{"tu1", "tu2", "tu2"}, keys(), "only the resultless tool is re-POSTed")
+	reqs := f.llm.Requests()
+	require.Len(t, reqs, 2)
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "message A"},
+		{Role: "assistant", Content: "calling"},
+		{Role: "user", Content: `Tool echo returned: {"echo":"a"}`},
+		{Role: "user", Content: `Tool echo returned: {"echo":"b"}`},
+	}, reqs[1].Messages, "the stored result feeds the model in plan order")
+}
+
+// TestMaxToolCallsAcrossResume: per-wake tool budget on the resume path —
+// skipped (already completed) tools do not count, newly executed ones do.
+func TestMaxToolCallsAcrossResume(t *testing.T) {
+	url, keys := headerToolServer(t)
+	f := newLoopFixture(t,
+		mockllm.Script{Text: "calling", ToolUses: []modeladapter.ToolUse{
+			{ID: "tu1", Name: "echo", Input: json.RawMessage(`{"text":"a"}`)},
+			{ID: "tu2", Name: "echo", Input: json.RawMessage(`{"text":"b"}`)},
+		}},
+		mockllm.Script{Text: "never reached"},
+	)
+	tools := []ToolEntry{{Name: "echo", Endpoint: url}}
+	f.appendUser(t, "message A")
+
+	// Wake one runs uncapped so both tools POST before the crash on tu2's
+	// result append; wake two resumes under a fresh per-wake cap of 1.
+	l1 := f.loop(Config{Tools: tools})
+	l1.Store = &failKeyPrefixStore{EventStore: f.store, prefix: "harness-tool-result:uid-s1:1:tu2"}
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	t.Cleanup(cancel1)
+	done1 := make(chan error, 1)
+	go func() { done1 <- l1.Run(ctx1) }()
+	waitFor(t, func() bool { return len(keys()) == 2 })
+	cancel1()
+	select {
+	case err := <-done1:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("first run did not exit")
+	}
+
+	done := f.run(t, f.loop(Config{Harness: Limits{MaxToolCalls: 1}, Tools: tools}))
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("second run did not exit at maxToolCalls")
+	}
+	require.Equal(t, agentv1alpha1.DesiredStateCompleted, f.session(t).Spec.DesiredState)
+	require.Len(t, f.eventsOfType(t, events.TypeToolCallResult), 2)
+	require.Equal(t, []string{"tu1", "tu2", "tu2"}, keys())
+	require.Len(t, f.llm.Requests(), 1, "the cap completes before a follow-up model call")
+	require.Len(t, f.eventsOfType(t, events.TypeAssistantMessage), 1)
+}
+
+// TestMCPToolIdempotencyKey: the MCP dispatch carries the same invocation
+// identity header as REST tools.
+func TestMCPToolIdempotencyKey(t *testing.T) {
+	var mu sync.Mutex
+	var keys []string
+	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		keys = append(keys, r.Header.Get("Idempotency-Key"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok"}],"isError":false}}`))
+	}))
+	t.Cleanup(mcpSrv.Close)
+
+	f := newLoopFixture(t,
+		mockllm.Script{Text: "calling", ToolUses: []modeladapter.ToolUse{
+			{ID: "tu1", Name: "echo", Input: json.RawMessage(`{"text":"ping"}`)},
+		}},
+		mockllm.Script{Text: "done"},
+	)
+	f.appendUser(t, "use echo")
+	f.run(t, f.loop(Config{Tools: []ToolEntry{{Name: "echo", Type: "mcp", Endpoint: mcpSrv.URL}}}))
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 2 })
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{"tu1"}, keys)
 }

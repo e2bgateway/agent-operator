@@ -56,12 +56,47 @@ Still open within the harness surface (reserved fields or future work):
   old controller routes Running tasks to runtime dispatch). Drain or account
   for in-flight sync waits before rollback; blind resubmission can repeat work
   the event store already accepted.
+- **Harness checkpoints across event-store rollback**: a harness conversation
+  checkpoint is dual-written to the legacy latest-wins slot and the keyed
+  history, but a later lifecycle anchor (`ckpt_<UID>_<phase>`) overwrites the
+  legacy slot. A HEAD harness recovers from the keyed history by prefix; a
+  pre-keyed (merge-base) harness reads only the legacy slot, so after an anchor
+  it finds a non-harness checkpoint and starts fresh. If retention already
+  pruned the events the keyed checkpoint covered, that fresh start cannot
+  reconstruct them. Preserving the harness checkpoint in the legacy slot would
+  require changing its latest-wins semantics (irreconcilable with anchors and
+  the byte-identical legacy contract), so this is a declared boundary: drain or
+  checkpoint in-flight harness sessions before rolling the event store/harness
+  back across the keyed-schema change. The same drain covers an upgrade retry:
+  the startup backfill copies the legacy latest into keyed history with
+  `ON CONFLICT DO NOTHING` (idempotent, so it cannot shadow a newer keyed write
+  with a re-inserted older row), so a base-era update to an existing checkpoint
+  ID in the legacy slot is not re-copied over the head-era keyed row — prefix
+  recovery would read the older keyed snapshot.
+- **Same-name session reuse deduplicates identical wakes**: create-session reuse
+  matches the task name and agent (not the task UID), and the harness pairs a
+  task wake with the session's initial wake by that name. A later same-name
+  task instance admitted to the still-running session with an identical prompt
+  can therefore alias to the earlier reply (idempotent-resubmission semantics)
+  rather than drive a fresh turn. A distinct task instance that needs fresh work
+  must use a distinct task/session name. UID-scoped pairing (recording the
+  creating task UID on the session) is the follow-up if per-instance freshness
+  is required.
+- **Short-page continuation across event-API upgrade**: a head event-API Read
+  can return a short page when the resolved-byte budget is reached, and head
+  consumers continue until an empty page. A pre-continuation consumer treats a
+  short page as end-of-history and can miss a wake or reply already in the
+  stream. Upgrade consumers with (or before) the event API, or drain in-flight
+  waits across the upgrade.
 
 ### Phase 4 — security enforcement
 
 - **Capability tokens + Event API authentication**: the Event API has no
   authentication today; the rendered `agent-event-api-ingress` NetworkPolicy
-  is the only boundary (see limitations below).
+  is the only boundary (see limitations below). Its harness peer admits the
+  self-assignable `app.kubernetes.io/name=agent-harness` label cluster-wide
+  (empty NamespaceSelector), so any Pod can self-admit; session-scoped
+  capability-token authentication replaces this coarse boundary in Phase 4.
 - **Credential projection enforcement**: `AgentEnvironment.spec.credentials`
   (provider projected|none, secretRefs with harness-only/tool-gateway-only
   targets) and `AgentTool.spec.capability.credentials` (accessRef + target)
@@ -114,7 +149,7 @@ additive.
 | `AgentSession.spec.execution.mode` / `.streamProtocol` | honored: mode=sync makes append-to-session tasks wait (bounded 60s, SyncWaiting condition) for the correlated assistant reply and return it in the task output (timeout → TaskFailed); asynchronous (default) is fire-and-forget; streamProtocol=sse (the only enum) selects the harness streaming protocol. Presence of `execution` opts into event-mode. The other sub-fields are honored: autoStart=false publishes Paused (session.paused) until first task activity; interruptible=false fails interrupt tasks terminally ("session is not interruptible"); resumable=false holds Paused until task activity in all configurations (explicit-resume wake disabled; pause or spec-change clears pre-pause activity) — wake-on-task still resumes |
 | `AgentSession.spec.retention` | `eventRetentionSeconds` enforced: per-pass `DeleteOlderThan` sweep on event-mode sessions (cadence clamp(retention/4, 10s, 5min), terminal short-circuits included; failure logs + 30s retry, never demotes the phase, status pointers never rewritten); legacy sessions never swept; `artifactRetentionSeconds` reserved (independent window, no artifact enumeration) |
 | `AgentSession.spec.callback` | implemented with limits: terminal-only POST (Cancelled/Completed/Expired; Failed is recoverable, excluded), events filter, bearer secretRef, 30s retry while CallbackFailed=True — at-least-once, receivers dedupe by sessionId+eventType (§3) |
-| `AgentSession.status.lastCheckpointID` | set by the session controller on Paused/terminal transitions (lifecycle checkpoint, deterministic `ckpt_<UID>_<phase>`, latest-wins); the harness shares the slot with conversation checkpoints (`harness_<UID>_<turn>`), recovery reads only `harness_` IDs |
+| `AgentSession.status.lastCheckpointID` | set by the session controller on Paused/terminal transitions (lifecycle checkpoint, deterministic `ckpt_<UID>_<phase>`, latest-wins legacy slot); harness conversation checkpoints (`harness_<UID>_<turn>`) live in a separate keyed history, recovery reads the latest `harness_` write by prefix |
 | `AgentSession` phase `Pausing` | counted by quota aggregation but the state machine pauses directly (no intermediate publish) |
 | `AgentTask.spec.priority` | recorded, not used for ordering (Phase 5) |
 | `AgentTask.spec.execution.interrupt` | appends `session.interrupted` + sets desiredState=Paused; the harness observes either signal mid-turn, cancels the in-flight model call and checkpoints (in-flight tool POSTs finish first); interrupting a Paused session is a no-op success; legacy sessions are refused; `execution.interruptible=false` sessions fail the interrupt task terminally |
@@ -227,47 +262,43 @@ Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
   latest-wins upsert; State carries `{phase, lastEventId, sessionName}` and
   Sequence the current `eventSequence`. A failed write is best-effort (30s
   requeue) and never demotes the phase. The harness writes conversation-state
-  checkpoints (`checkpointEveryTurns`, `harness_<UID>_<turn>`) into the same
-  latest-wins slot; recovery reads only `harness_` IDs (§11). An idle-pause
-  anchor written after a conversation checkpoint therefore supersedes it:
-  recovery falls back to event replay, and if retention has removed the
-  covered events the conversation is no longer recoverable. Separate
-  conversation/lifecycle checkpoint storage is a follow-up.
-- **Harness reads do not resolve offloaded payloads**: the production
-  LimitingStore offloads payloads/state over 32 KiB to `{"$ref","size"}`
-  stubs, and the Event API returns them unchanged (no resolution route).
-  Harness replay, checkpoint recovery and the sync-reply reader parse inline
-  payloads only, so an oversized prompt/reply/checkpoint state is silently
-  empty to them (a >32 KiB prompt drops out of the conversation; an oversized
-  checkpoint state fails the sequence cross-check and starts fresh; an
-  oversized sync reply reports an empty assistantMessage). A payload
-  resolution path for remote readers is a follow-up; keep payloads under the
-  inline limit until then.
-- **Harness HTTP tool auth is not projected**: `AgentTool.spec.http.authSecretRef`
-  is honored by the legacy runtime config but the harness ToolEntry carries no
-  auth field and `postTool` sends only Content-Type, so a backend requiring the
-  configured token rejects every harness call. Carrying the ref through the
-  harness contract and resolving it (with scoped secret-read RBAC) is a
-  follow-up under Phase 4 credential projection.
-- **Harness tool re-drive crash windows**: the no-re-POST guarantee covers
-  turns whose correlated reply/result already landed. A crash after the
-  assistant text is stored but before its tools run skips those tools on
-  restart; a crash after a tool POST succeeds but before its result is stored
-  may re-POST. Side-effecting tool endpoints need their own idempotency
-  protection; durable tool-plan/invocation identity is a follow-up
-  (architecture §11).
-- **Duplicate wake dispatch**: a create-session task's `task:<UID>` and the
-  controller's `initial:<UID>` enqueues both drive their own turn (replay
-  collapses only the text). With `maxTurns=1` the first wake consumes the
-  limit, so a sync create-session task can time out waiting for its own
-  correlated reply; dispatch dedup preserving the task correlation is a
-  follow-up.
-- **Harness config-hash covers the secret ref, not its value**: the Pod-roll
-  annotation hashes the rendered config, event-api URL and the model API-key
-  secret REF (name/key). Rotating the secret's value in place does not roll
-  the harness Pod — the running process keeps the old key until the Pod
-  restarts for another reason. Hashing content would need secret-read RBAC
-  (out of scope); ref changes (name/key) do roll.
+  checkpoints (`checkpointEveryTurns`, `harness_<UID>_<turn>`): every write
+  updates the legacy latest-wins slot AND a separate keyed history, and
+  recovery reads the latest keyed `harness_` write by prefix (§11). An
+  idle-pause anchor written after a conversation checkpoint therefore no longer
+  supersedes it — retention-deleted history stays recoverable from the keyed
+  checkpoint. The keyed history prunes superseded same-family rows on write
+  (family = ID minus its last `_` segment) with a 64-row per-session cap;
+  pruned offloaded objects are deleted best-effort, never one the legacy slot
+  still references.
+- **Offload resolution on read is best-effort**: the production LimitingStore
+  offloads payloads/state over 32 KiB to `{"$ref","size"}` stubs;
+  Read/Get/GetCheckpoint/GetLatestCheckpointByPrefix/Subscribe resolve
+  genuine stubs server-side, so harness replay, checkpoint recovery and
+  sync replies receive full payloads without ObjectStore access
+  (architecture §11). A dangling ref (retention race) or object-fetch
+  failure returns the raw stub with a warning, never a failed read —
+  harness recovery treats an unparseable stub as corrupt and starts fresh.
+- **Tool POSTs are at-least-once**: a crash after a tool POST succeeds but
+  before its result is stored re-POSTs on restart. The durable tool plan
+  resumes the turn without a new model call and every POST carries
+  `Idempotency-Key: <toolUseId>` (architecture §11), but side-effecting tool
+  endpoints must still dedupe on it themselves.
+- **Duplicate wake dispatch**: consecutive identical-text wakes
+  (`initial:<UID>` + `task:<UID>`) now dispatch ONE turn; duplicates get a
+  `user.message.aliased` event and sync waiters follow it to the driven
+  reply, even at `maxTurns=1` (architecture §11 Wake dedup). Residual race:
+  a duplicate appended only after the harness exited at its turn limit is
+  not aliased — the run is over, so its sync wait times out.
+- **Harness config-hash covers secret refs, not their values**: the Pod-roll
+  annotation hashes the rendered config, event-api URL, the model API-key
+  secret REF (name/key) and the per-tool auth secret refs. Rotating a secret's
+  value in place does not roll the harness Pod — env is static at container
+  start, so the running process keeps the old model key / tool tokens until
+  the Pod restarts for another reason. Hashing content would need secret-read
+  RBAC (out of scope); ref changes (name/key) do roll. A missing Secret or key
+  blocks Pod start (CreateContainerConfigError), surfacing the
+  misconfiguration.
 - **A lost best-effort activity touch delays wake-on-task**: wake-on-task
   compares lastActiveTime against the pause boundary (lastPauseTime), so
   pre-pause activity never wakes a held non-resumable session and post-pause

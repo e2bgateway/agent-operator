@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"testing"
 	"time"
 
@@ -30,6 +31,49 @@ import (
 // PostgreSQL when EVENTS_POSTGRES_DSN is set (postgres_test.go).
 func TestMemoryStoreContract(t *testing.T) {
 	testStoreContract(t, NewMemoryStore())
+}
+
+// TestMemoryKeyedPruning: the keyed history prunes superseded same-family rows
+// on write (family = ID minus its last "_" segment) and bounds total rows per
+// session with a cap safety net. The legacy slot is never pruned.
+func TestMemoryKeyedPruning(t *testing.T) {
+	s := NewMemoryStore()
+	ctx := context.Background()
+
+	// Same-family writes keep only the newest row.
+	for i := 1; i <= 50; i++ {
+		require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{
+			CheckpointID: "harness_uid_" + strconv.Itoa(i), Sequence: int64(i),
+		}))
+	}
+	st := s.sessions["s1"]
+	require.Len(t, st.keyed, 1, "superseded same-family rows are pruned")
+	require.Contains(t, st.keyed, "harness_uid_50")
+
+	// A different family is retained alongside (lifecycle anchor).
+	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "ckpt_uid_Running", Sequence: 99}))
+	require.Len(t, st.keyed, 2)
+	require.Equal(t, "ckpt_uid_Running", st.checkpoint.CheckpointID, "legacy slot untouched by pruning")
+
+	// A deeper family (extra "_" segment) is NOT pruned by the shallower write.
+	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "harness_uid_extra_1", Sequence: 1}))
+	require.NoError(t, s.CreateCheckpoint(ctx, "s1", Checkpoint{CheckpointID: "harness_uid_51", Sequence: 51}))
+	require.Contains(t, st.keyed, "harness_uid_extra_1", "deeper family survives a shallower-family write")
+	require.Contains(t, st.keyed, "harness_uid_51")
+	require.NotContains(t, st.keyed, "harness_uid_50")
+
+	// Cap safety net: many distinct families bound total rows per session.
+	s2 := NewMemoryStore()
+	for i := range maxKeyedCheckpointsPerSession + 20 {
+		require.NoError(t, s2.CreateCheckpoint(ctx, "s2", Checkpoint{
+			CheckpointID: "fam" + strconv.Itoa(i) + "_x", Sequence: int64(i),
+		}))
+	}
+	st2 := s2.sessions["s2"]
+	require.Len(t, st2.keyed, maxKeyedCheckpointsPerSession, "per-session row cap bounds growth")
+	// The newest write survives; the oldest are evicted.
+	require.Contains(t, st2.keyed, "fam"+strconv.Itoa(maxKeyedCheckpointsPerSession+19)+"_x")
+	require.NotContains(t, st2.keyed, "fam0_x")
 }
 
 // TestMemoryStoreReadSequenceBoundaries: Read locates the first sequence

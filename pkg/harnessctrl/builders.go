@@ -113,13 +113,7 @@ func BuildConfig(a *agentv1alpha1.ManagedAgent, tools []*agentv1alpha1.AgentTool
 		cfg.Harness.MaxToolCalls = *opts.MaxToolCalls
 	}
 	for _, t := range tools {
-		if t.Spec.Enabled != nil && !*t.Spec.Enabled {
-			continue
-		}
-		if len(opts.AllowedTools) > 0 && !slices.Contains(opts.AllowedTools, t.Name) {
-			continue
-		}
-		if slices.Contains(opts.DeniedTools, t.Name) {
+		if !toolIncluded(t, opts) {
 			continue
 		}
 		e := harness.ToolEntry{Name: t.Name, Type: t.Spec.Type}
@@ -141,14 +135,50 @@ func BuildConfig(a *agentv1alpha1.ManagedAgent, tools []*agentv1alpha1.AgentTool
 		} else if t.Spec.Builtin != nil {
 			e.InputSchema = toolserver.BuiltinSchemas[strings.ReplaceAll(t.Spec.Builtin.Name, "_", "-")]
 		}
+		if t.Spec.AuthSecretRef != nil {
+			e.AuthEnv = toolAuthEnvName(t.Name)
+		}
 		cfg.Tools = append(cfg.Tools, e)
 	}
 	return cfg, nil
 }
 
+// toolIncluded reports whether a resolved tool passes the enabled/allowed/
+// denied gates; BuildConfig and BuildPod must project the same set.
+func toolIncluded(t *agentv1alpha1.AgentTool, opts RenderOptions) bool {
+	if t.Spec.Enabled != nil && !*t.Spec.Enabled {
+		return false
+	}
+	if len(opts.AllowedTools) > 0 && !slices.Contains(opts.AllowedTools, t.Name) {
+		return false
+	}
+	return !slices.Contains(opts.DeniedTools, t.Name)
+}
+
+// toolAuthEnvName derives the per-tool secret env var from the AgentTool
+// name. RFC1123 names (lowercase alphanumerics, '-', '.') map injectively:
+// uppercasing plus '-'→'_' keeps the character classes disjoint.
+func toolAuthEnvName(name string) string {
+	return "AGENT_TOOL_AUTH_" + strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
+}
+
+// toolAuthRefs lists sorted name=secret/key pairs for included tools with an
+// authSecretRef, so configHash rolls the Pod on ref edits the file can't show.
+func toolAuthRefs(tools []*agentv1alpha1.AgentTool, opts RenderOptions) []string {
+	var refs []string
+	for _, t := range tools {
+		if r := t.Spec.AuthSecretRef; r != nil && toolIncluded(t, opts) {
+			refs = append(refs, t.Name+"="+r.Name+"/"+r.Key)
+		}
+	}
+	slices.Sort(refs)
+	return refs
+}
+
 // BuildPod renders the per-session harness Pod: one container running the
-// harness image against the mounted config, restartPolicy OnFailure.
-func BuildPod(s *agentv1alpha1.AgentSession, a *agentv1alpha1.ManagedAgent, image, eventAPIURL, peerLabelKey, peerLabelValue string) *corev1.Pod {
+// harness image against the mounted config, restartPolicy OnFailure. Tool
+// auth tokens project as secretKeyRef env (kubelet-resolved, no operator RBAC).
+func BuildPod(s *agentv1alpha1.AgentSession, a *agentv1alpha1.ManagedAgent, tools []*agentv1alpha1.AgentTool, opts RenderOptions, image, eventAPIURL, peerLabelKey, peerLabelValue string) *corev1.Pod {
 	name := HarnessName(s)
 	env := []corev1.EnvVar{
 		{Name: "EVENT_API_URL", Value: eventAPIURL},
@@ -163,6 +193,14 @@ func BuildPod(s *agentv1alpha1.AgentSession, a *agentv1alpha1.ManagedAgent, imag
 			Name:      "AGENT_MODEL_API_KEY",
 			ValueFrom: &corev1.EnvVarSource{SecretKeyRef: ref},
 		})
+	}
+	for _, t := range tools {
+		if ref := t.Spec.AuthSecretRef; ref != nil && toolIncluded(t, opts) {
+			env = append(env, corev1.EnvVar{
+				Name:      toolAuthEnvName(t.Name),
+				ValueFrom: &corev1.EnvVarSource{SecretKeyRef: ref},
+			})
+		}
 	}
 	return &corev1.Pod{
 		Name: name, Namespace: s.Namespace,

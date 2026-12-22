@@ -319,6 +319,59 @@ func TestAPICheckpointAndValidation(t *testing.T) {
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 }
 
+// TestAPICheckpointPrefixQuery: GET checkpoint?prefix= selects the keyed
+// history's latest-by-write-order matching checkpoint; an absent prefix keeps
+// the byte-identical legacy latest-wins response. A non-matching prefix is 404.
+func TestAPICheckpointPrefixQuery(t *testing.T) {
+	baseURL, _ := newTestAPI(t)
+	cpURL := baseURL + "/v1/sessions/s1/checkpoint?namespace=ns1"
+
+	// No checkpoint yet: both legacy and prefix queries are 404.
+	resp, err := http.Get(cpURL + "&prefix=harness_")
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	require.Equal(t, http.StatusNotFound, resp.StatusCode)
+
+	require.Equal(t, http.StatusCreated, postJSON(t, cpURL, `{"checkpointId":"harness_uid_1","sequence":5,"state":{"turns":1}}`).StatusCode)
+	require.Equal(t, http.StatusCreated, postJSON(t, cpURL, `{"checkpointId":"ckpt_uid_Running","sequence":99,"state":{"phase":"Running"}}`).StatusCode)
+
+	// Absent prefix: legacy latest-wins (the anchor), byte-identical contract.
+	resp, err = http.Get(cpURL)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var cp Checkpoint
+	decodeJSON(t, resp, &cp)
+	assert.Equal(t, "ckpt_uid_Running", cp.CheckpointID)
+
+	// prefix=harness_ returns the conversation checkpoint despite the newer anchor.
+	resp, err = http.Get(cpURL + "&prefix=harness_")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	decodeJSON(t, resp, &cp)
+	assert.Equal(t, "harness_uid_1", cp.CheckpointID)
+	assert.JSONEq(t, `{"turns":1}`, string(cp.State))
+
+	// prefix=ckpt_ returns the anchor.
+	resp, err = http.Get(cpURL + "&prefix=ckpt_")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	decodeJSON(t, resp, &cp)
+	assert.Equal(t, "ckpt_uid_Running", cp.CheckpointID)
+
+	// Empty prefix value matches any ID: overall latest keyed write (== legacy).
+	resp, err = http.Get(cpURL + "&prefix=")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	decodeJSON(t, resp, &cp)
+	assert.Equal(t, "ckpt_uid_Running", cp.CheckpointID)
+
+	// Non-matching prefix is 404.
+	resp, err = http.Get(cpURL + "&prefix=missing_")
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+}
+
 // TestAPIAppendValidation: invalid event bodies are rejected with 400.
 func TestAPIAppendValidation(t *testing.T) {
 	for _, tc := range []struct {
@@ -640,7 +693,9 @@ func TestAPIPathValidation(t *testing.T) {
 
 // Kept scenario test (redaction/offload integration flow): checkpoint state
 // goes through the same redaction/offload path as event payloads when the
-// handler sits on a LimitingStore; GET returns the stored form (stub) as-is.
+// handler sits on a LimitingStore; GET and the POST 201 advisory body return
+// the RESOLVED state (server-side resolution — remote consumers have no
+// ObjectStore access), while the stored form stays the stub.
 func TestAPICheckpointRedactionAndOffload(t *testing.T) {
 	objects := NewFilesystemObjectStore(t.TempDir())
 	store := NewLimitingStore(NewMemoryStore(), objects, 64)
@@ -661,27 +716,74 @@ func TestAPICheckpointRedactionAndOffload(t *testing.T) {
 	decodeJSON(t, resp, &cp)
 	assert.JSONEq(t, `{"token":"[REDACTED]","step":"done"}`, string(cp.State))
 
-	// Oversized state: offloaded; the stored form is a {"$ref","size"} stub.
+	// Oversized state: offloaded; the POST 201 advisory body resolves the stub
+	// (createCheckpoint calls GetCheckpoint).
 	bigState := `{"token":"supersecretvalue","data":"` + strings.Repeat("x", 100) + `"}`
+	wantResolved := `{"token":"[REDACTED]","data":"` + strings.Repeat("x", 100) + `"}`
 	resp = postJSON(t, cpURL, `{"checkpointId":"ckpt_big","sequence":2,"state":`+bigState+`}`)
 	require.Equal(t, http.StatusCreated, resp.StatusCode)
 	decodeJSON(t, resp, &cp)
-	var ref testPayloadRef
-	require.NoError(t, json.Unmarshal(cp.State, &ref))
-	assert.Equal(t, url.PathEscape("ns1/s1")+"/chk/ckpt_big", ref.Ref)
+	assert.JSONEq(t, wantResolved, string(cp.State))
 
 	resp, err = http.Get(cpURL)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	decodeJSON(t, resp, &cp)
-	assert.JSONEq(t, string(cp.State), `{"$ref":"`+ref.Ref+`","size":`+fmt.Sprint(ref.Size)+`}`)
+	assert.JSONEq(t, wantResolved, string(cp.State))
 
+	// The stored form stays the {"$ref","size"} stub; the object holds the
+	// redacted state under a fresh generation key.
+	stored, err := store.inner.GetCheckpoint(context.Background(), "ns1/s1")
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	var ref testPayloadRef
+	require.NoError(t, json.Unmarshal(stored.State, &ref))
+	assertCheckpointOffloadRef(t, ref, "ns1/s1", "ckpt_big")
 	raw, err := objects.Get(context.Background(), ref.Ref)
 	require.NoError(t, err)
-	assert.Len(t, raw, ref.Size)
 	assert.NotContains(t, string(raw), "supersecretvalue")
 	assert.Contains(t, string(raw), "[REDACTED]")
 	assert.Contains(t, string(raw), strings.Repeat("x", 100))
+	assert.Len(t, raw, ref.Size)
+}
+
+// TestAPIOffloadedEventReadsResolved: an oversized event payload is offloaded
+// on append, but GET events and GET single event return the resolved payload
+// server-side — remote HTTPStore/SDK consumers never see the stub.
+func TestAPIOffloadedEventReadsResolved(t *testing.T) {
+	objects := NewFilesystemObjectStore(t.TempDir())
+	store := NewLimitingStore(NewMemoryStore(), objects, 64)
+	srv := httptest.NewServer(NewHandler(store))
+	t.Cleanup(srv.Close)
+
+	body := `{"type":"tool.call.result","payload":{"token":"supersecretvalue","data":"` + strings.Repeat("x", 100) + `"}}`
+	resp := postJSON(t, srv.URL+"/v1/sessions/s1/events?namespace=ns1", body)
+	require.Equal(t, http.StatusCreated, resp.StatusCode)
+	var out struct {
+		EventID string `json:"eventId"`
+	}
+	decodeJSON(t, resp, &out)
+	require.NotEmpty(t, out.EventID)
+
+	wantResolved := `{"token":"[REDACTED]","data":"` + strings.Repeat("x", 100) + `"}`
+	evs := readEvents(t, srv.URL, "s1", "namespace=ns1")
+	require.Len(t, evs, 1)
+	assert.JSONEq(t, wantResolved, string(evs[0].Payload))
+	assert.True(t, evs[0].Redaction.Applied)
+
+	resp, err := http.Get(srv.URL + "/v1/sessions/s1/events/" + out.EventID + "?namespace=ns1")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var ev Event
+	decodeJSON(t, resp, &ev)
+	assert.JSONEq(t, wantResolved, string(ev.Payload))
+
+	// The stored form stays the stub.
+	stored, err := store.inner.Get(context.Background(), "ns1/s1", out.EventID)
+	require.NoError(t, err)
+	var ref testPayloadRef
+	require.NoError(t, json.Unmarshal(stored.Payload, &ref))
+	assert.NotEmpty(t, ref.Ref)
 }
 
 // Kept scenario test (timing behavior): the SSE stream emits ": ping" comment
@@ -1016,5 +1118,85 @@ func TestValidNamespaceAndSession(t *testing.T) {
 				assert.Equal(t, tc.WantValid, validSessionName(tc.Value), "session %q", tc.Value)
 			}
 		})
+	}
+}
+
+// shortPageStore caps Read pages, simulating the LimitingStore's byte-bounded
+// resolved pages: a short page is a budget cut, NOT end-of-stream.
+type shortPageStore struct {
+	*droppingStore
+	pageCap int
+}
+
+func (s *shortPageStore) Read(ctx context.Context, sessionID string, after int64, limit int) ([]Event, error) {
+	if limit <= 0 || limit > s.pageCap {
+		limit = s.pageCap
+	}
+	return s.droppingStore.Read(ctx, sessionID, after, limit)
+}
+
+// TestAPIStreamReplayDrainsShortPages: the SSE backlog replay must keep paging
+// until a truly EMPTY page — a byte-bounded short page must not end replay
+// early (Subscribe skips here, so only the replay loop can deliver 3..5).
+func TestAPIStreamReplayDrainsShortPages(t *testing.T) {
+	mem := NewMemoryStore()
+	store := &shortPageStore{
+		droppingStore: &droppingStore{MemoryStore: mem, drop: map[int64]bool{3: true, 4: true, 5: true}},
+		pageCap:       2,
+	}
+	srv := httptest.NewServer(NewHandler(store))
+	t.Cleanup(srv.Close)
+
+	ids := make([]string, 5)
+	for i := range ids {
+		id, seq := appendEvent(t, srv.URL, "s1", "ns1", fmt.Sprintf("m%d", i+1))
+		require.Equal(t, int64(i+1), seq)
+		ids[i] = id
+	}
+
+	resp, cancel := openStream(t, srv.URL, "s1", "namespace=ns1&afterSequence=0")
+	defer func() {
+		cancel()
+		_ = resp.Body.Close()
+	}()
+	frames := scanSSE(resp.Body)
+	for i, id := range ids {
+		assertSSEEvent(t, nextSSE(t, frames), int64(i+1), id)
+	}
+}
+
+// TestAPIStreamGapBackfillDrainsShortPages: the live-gap self-heal must also
+// page until empty — a byte-bounded short gap page must not drop the rest of
+// the gap before the live frame is emitted.
+func TestAPIStreamGapBackfillDrainsShortPages(t *testing.T) {
+	mem := NewMemoryStore()
+	drop := make(map[int64]bool)
+	for seq := int64(2); seq <= 6; seq++ {
+		drop[seq] = true
+	}
+	store := &shortPageStore{
+		droppingStore: &droppingStore{MemoryStore: mem, drop: drop},
+		pageCap:       2,
+	}
+	srv := httptest.NewServer(NewHandler(store))
+	t.Cleanup(srv.Close)
+
+	resp, cancel := openStream(t, srv.URL, "s1", "namespace=ns1&afterSequence=0")
+	defer func() {
+		cancel()
+		_ = resp.Body.Close()
+	}()
+	frames := scanSSE(resp.Body)
+
+	ids := make([]string, 7)
+	for i := range ids {
+		id, seq := appendEvent(t, srv.URL, "s1", "ns1", fmt.Sprintf("m%d", i+1))
+		require.Equal(t, int64(i+1), seq)
+		ids[i] = id
+	}
+	// Subscribe drops 2..6; the handler must backfill them via capped Read
+	// pages before emitting the live frame 7, in order and without duplicates.
+	for i, id := range ids {
+		assertSSEEvent(t, nextSSE(t, frames), int64(i+1), id)
 	}
 }

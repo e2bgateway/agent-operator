@@ -235,16 +235,31 @@ paths:
           $ref: "#/components/responses/InternalError"
     get:
       operationId: getCheckpoint
-      summary: Fetch the latest checkpoint
+      summary: Fetch the latest checkpoint (optionally by checkpointId prefix)
+      description: >-
+        Without prefix, returns the legacy latest-wins checkpoint. With prefix,
+        returns the most recently written checkpoint whose checkpointId starts
+        with that literal prefix (keyed history, ordered by write order rather
+        than checkpointId/sequence/createdAt) — e.g. prefix=harness_ selects
+        conversation checkpoints independent of lifecycle ckpt_ anchors.
+      parameters:
+        - name: prefix
+          in: query
+          required: false
+          description: >-
+            literal checkpointId prefix selecting the keyed history; absent
+            keeps the legacy latest-wins response. An empty value matches any ID.
+          schema:
+            type: string
       responses:
         "200":
-          description: latest checkpoint
+          description: latest checkpoint (or latest prefix match)
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Checkpoint"
         "404":
-          description: no checkpoint for session
+          description: no checkpoint for session (or no prefix match)
           content:
             application/json:
               schema:

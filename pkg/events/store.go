@@ -55,21 +55,40 @@ type EventStore interface {
 	// Get returns the event with eventID in the session, or ErrEventNotFound.
 	Get(ctx context.Context, sessionID, eventID string) (Event, error)
 	// CreateCheckpoint stores the session's latest checkpoint, replacing any
-	// previous one.
+	// previous one in the latest-wins slot, and records it in the keyed history
+	// queried by GetLatestCheckpointByPrefix (superseded same-family rows pruned).
 	CreateCheckpoint(ctx context.Context, sessionID string, checkpoint Checkpoint) error
 	// GetCheckpoint returns the latest checkpoint, or (nil, nil) if none exists.
 	GetCheckpoint(ctx context.Context, sessionID string) (*Checkpoint, error)
-	// Subscribe returns a buffered channel (64) of session events. Events
-	// after afterSequence that already exist are replayed first, then live
-	// events follow. A slow subscriber whose buffer is full has deliveries
-	// skipped (recover via Read); the channel is closed when ctx is done.
-	// Replay is also subject to the 64-buffer skip rule: a backlog larger
-	// than the buffer may be partially dropped, and consumers backfill via
-	// Read/afterSequence.
+	// GetLatestCheckpointByPrefix returns the most recently WRITTEN checkpoint
+	// whose CheckpointID starts with prefix (literal match), or (nil, nil) if
+	// none exists. Ordering is by write order, not CheckpointID/Sequence/CreatedAt.
+	GetLatestCheckpointByPrefix(ctx context.Context, sessionID, prefix string) (*Checkpoint, error)
+	// Subscribe returns a channel of session events backed by a bounded
+	// buffer (64). Events after afterSequence that already exist are replayed
+	// first, then live events follow. A slow subscriber whose buffer is full
+	// has deliveries skipped (recover via Read); the channel is closed when
+	// ctx is done. Replay is also subject to the 64-buffer skip rule: a
+	// backlog larger than the buffer may be partially dropped, and consumers
+	// backfill via Read/afterSequence.
 	Subscribe(ctx context.Context, sessionID string, afterSequence int64) (<-chan Event, error)
 	// DeleteOlderThan deletes events with Timestamp strictly older than
 	// cutoff and returns the count. Sequences are never reused or renumbered:
 	// Read skips the gaps, checkpoints are untouched, and deletion applies to
 	// all events regardless of visibility.
 	DeleteOlderThan(ctx context.Context, sessionID string, cutoff time.Time) (deleted int64, err error)
+}
+
+// maxKeyedCheckpointsPerSession bounds the keyed checkpoint history per session
+// (a safety net on top of same-family pruning): the oldest rows by write order
+// are evicted beyond the cap. The just-written row is never evicted.
+const maxKeyedCheckpointsPerSession = 64
+
+// keyedCheckpointWriter is the CreateCheckpoint variant implemented by the
+// memory and postgres adapters: it reports the keyed-history rows superseded
+// by the write (same-family prunes, cap evictions, the replaced same-ID
+// generation) so LimitingStore can clean their offloaded objects. Stores
+// without keyed pruning (e.g. a remote HTTPStore) fall back to CreateCheckpoint.
+type keyedCheckpointWriter interface {
+	createCheckpointWithPruning(ctx context.Context, sessionID string, checkpoint Checkpoint) (pruned []Checkpoint, err error)
 }

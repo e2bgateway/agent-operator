@@ -17,6 +17,7 @@ package harness
 import (
 	"context"
 	"encoding/json"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -59,10 +60,10 @@ func (f *loopFixture) runToCheckpoint(t *testing.T, cfg Config, turn int32) {
 
 func TestCheckpointEveryNTurns(t *testing.T) {
 	f := newLoopFixture(t, mockllm.Script{Text: "one"}, mockllm.Script{Text: "two"})
-	f.appendUser(t, "first")
+	firstID := f.appendUser(t, "first")
 	f.run(t, f.loop(Config{Harness: Limits{CheckpointEveryTurns: 1}}))
 	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 1 })
-	f.appendUser(t, "second")
+	secondID := f.appendUser(t, "second")
 	// The checkpoint write precedes its harness.checkpointed append: wait for
 	// the notification too, or the count assertion races the append.
 	waitFor(t, func() bool {
@@ -82,6 +83,8 @@ func TestCheckpointEveryNTurns(t *testing.T) {
 		{Role: "user", Content: "second"},
 		{Role: "assistant", Content: "two"},
 	}, cs.Messages)
+	require.Equal(t, []TriggerRef{{Index: 0, EventID: firstID}, {Index: 2, EventID: secondID}}, cs.Triggers,
+		"trigger metadata maps user messages to their triggering EventIDs")
 
 	ck := f.eventsOfType(t, events.TypeHarnessCheckpointed)
 	require.Len(t, ck, 2)
@@ -140,20 +143,40 @@ func TestRecoveryRestoresAndResumes(t *testing.T) {
 	}, reqs[1].Messages, "conversation restored from checkpoint despite deleted events")
 }
 
-func TestRecoveryLatestNotHarnessFreshStart(t *testing.T) {
-	f := newLoopFixture(t, mockllm.Script{Text: "one"}, mockllm.Script{Text: "two"})
-	f.appendUser(t, "first")
+// TestRecoveryIgnoresLifecycleAnchor: a lifecycle anchor written after the
+// harness checkpoint lands in the legacy latest-wins slot only; recovery reads
+// the keyed harness_ history, so the anchor cannot supersede the conversation
+// checkpoint. With retention having removed the covered events, the checkpoint
+// is the only copy of the history and recovery must still restore it.
+func TestRecoveryIgnoresLifecycleAnchor(t *testing.T) {
+	f := newLoopFixture(t, mockllm.Script{Text: "reply1"}, mockllm.Script{Text: "reply2"})
+	f.appendUser(t, "hello")
 	f.runToCheckpoint(t, Config{Harness: Limits{CheckpointEveryTurns: 1}}, 1)
 
-	// A lifecycle anchor written after the harness checkpoint supersedes it
-	// (latest-wins slot): recovery must fall back to a fresh start.
+	// Retention drops the conversation events; the checkpoint is the only copy.
+	_, err := f.store.DeleteOlderThan(context.Background(), testStreamKey, time.Now())
+	require.NoError(t, err)
+	require.Empty(t, f.eventsOfType(t, events.TypeUserMessage))
+
+	// A lifecycle anchor written afterwards supersedes the legacy slot only.
 	require.NoError(t, f.store.CreateCheckpoint(context.Background(), testStreamKey, events.Checkpoint{
 		CheckpointID: "ckpt_uid-s1_Running", Sequence: 99, State: json.RawMessage(`{"phase":"Running"}`),
 	}))
-	f.appendUser(t, "second")
-	f.run(t, f.loop(Config{}))
-	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 2 })
-	require.Empty(t, f.eventsOfType(t, events.TypeHarnessRecovered))
+	require.Equal(t, "ckpt_uid-s1_Running", f.checkpoint(t).CheckpointID, "legacy slot holds the anchor")
+
+	f.appendUser(t, "next")
+	f.run(t, f.loop(Config{})) // recovery enabled by default
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 1 })
+
+	rec := f.eventsOfType(t, events.TypeHarnessRecovered)
+	require.Len(t, rec, 1, "recovery restores from the keyed checkpoint despite the anchor")
+	reqs := f.llm.Requests()
+	require.Len(t, reqs, 2)
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "hello"},
+		{Role: "assistant", Content: "reply1"},
+		{Role: "user", Content: "next"},
+	}, reqs[1].Messages, "conversation restored from the keyed checkpoint despite deleted events + anchor")
 }
 
 func TestRecoveryDisabled(t *testing.T) {
@@ -184,6 +207,12 @@ func TestRecoveryCorruptCheckpointFreshStart(t *testing.T) {
 		{"null state", 1, json.RawMessage(`null`)},
 		{"mismatched sequence", 5, json.RawMessage(`{"messages":[{"role":"user","content":"hi"}],"turns":1,"sequence":1}`)},
 		{"turns without messages", 1, json.RawMessage(`{"messages":[],"turns":2,"sequence":1}`)},
+		{"trigger index out of range", 1, json.RawMessage(`{"messages":[{"role":"user","content":"hi"}],"turns":1,"sequence":1,"triggers":[{"index":1,"eventId":"e1"}]}`)},
+		{"negative trigger index", 1, json.RawMessage(`{"messages":[{"role":"user","content":"hi"}],"turns":1,"sequence":1,"triggers":[{"index":-1,"eventId":"e1"}]}`)},
+		{"trigger on assistant message", 1, json.RawMessage(`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"r"}],"turns":1,"sequence":1,"triggers":[{"index":1,"eventId":"e1"}]}`)},
+		{"empty trigger eventId", 1, json.RawMessage(`{"messages":[{"role":"user","content":"hi"}],"turns":1,"sequence":1,"triggers":[{"index":0,"eventId":""}]}`)},
+		{"duplicate trigger index", 1, json.RawMessage(`{"messages":[{"role":"user","content":"hi"}],"turns":1,"sequence":1,"triggers":[{"index":0,"eventId":"e1"},{"index":0,"eventId":"e2"}]}`)},
+		{"duplicate trigger eventId", 1, json.RawMessage(`{"messages":[{"role":"user","content":"hi"},{"role":"user","content":"yo"}],"turns":1,"sequence":1,"triggers":[{"index":0,"eventId":"e1"},{"index":1,"eventId":"e1"}]}`)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -325,6 +354,65 @@ func TestRecoverSkipsTerminalSession(t *testing.T) {
 	require.ErrorIs(t, err, errStopped)
 	require.Empty(t, f.eventsOfType(t, events.TypeHarnessRecovered), "terminal session records no recovery")
 	require.Less(t, time.Since(start), time.Second, "no backoff sleep for a terminal session")
+}
+
+// CheckpointEveryTurns=1 snapshots the create-session pair BEFORE the
+// post-turn alias backfill, so the checkpoint retains both user messages.
+// After restart the rebuilt alias must suppress the duplicate in the
+// recovered prefix: the next model request carries ONE user message for the pair.
+func TestRestartSuppressesAliasedPairFromCheckpoint(t *testing.T) {
+	f := newLoopFixture(t, mockllm.Script{Text: "r1"}, mockllm.Script{Text: "r2"})
+	gate := newGatedLLM(f.llm)
+	srv := httptest.NewServer(gate)
+	t.Cleanup(srv.Close)
+	t.Cleanup(gate.unblock) // LIFO: release before Close so Close never waits on a gated call
+	l := f.loop(Config{Harness: Limits{CheckpointEveryTurns: 1}})
+	l.Adapter = &modeladapter.Client{Endpoint: srv.URL, Model: "test-model"}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- l.Run(ctx) }()
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeHarnessStarted)) == 1 })
+	f.appendKeyedUser(t, "initial:uid-s1", "", "hello world")
+
+	waitFor(t, func() bool { return gate.arrived.Load() == 1 })
+	f.appendKeyedUser(t, "task:uid-t1", "t1", "hello world")
+	gate.unblock()
+	// The checkpoint lands inside the turn; the alias only in post-turn backfill.
+	waitFor(t, func() bool {
+		cp := f.checkpoint(t)
+		return cp != nil && cp.CheckpointID == harnessCheckpointID("uid-s1", 1) &&
+			len(f.eventsOfType(t, events.TypeUserMessageAliased)) == 1
+	})
+	cancel()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not exit after cancel")
+	}
+	f.setDesiredState(t, agentv1alpha1.DesiredStateRunning)
+
+	// The checkpoint retained both user messages of the pair (pre-backfill).
+	var cs conversationState
+	require.NoError(t, json.Unmarshal(f.checkpoint(t).State, &cs))
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "hello world"},
+		{Role: "assistant", Content: "r1"},
+		{Role: "user", Content: "hello world"},
+	}, cs.Messages)
+
+	t2 := f.appendKeyedUser(t, "task:uid-t2", "t2", "hello world")
+	f.run(t, f.loop(Config{Harness: Limits{MaxTurns: 2}}))
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 2 })
+	msgs := f.eventsOfType(t, events.TypeAssistantMessage)
+	require.Equal(t, t2, msgs[1].CorrelationID)
+	reqs := f.llm.Requests()
+	require.Len(t, reqs, 2)
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "hello world"},
+		{Role: "assistant", Content: "r1"},
+		{Role: "user", Content: "hello world"},
+	}, reqs[1].Messages, "the recovered prefix carries ONE user message for the aliased pair")
 }
 
 func TestRecoveryBackoffDelay(t *testing.T) {

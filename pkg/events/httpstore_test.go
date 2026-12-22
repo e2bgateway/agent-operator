@@ -192,6 +192,39 @@ func TestHTTPStoreSubscribeBackfillAfterCancel(t *testing.T) {
 	}
 }
 
+// TestHTTPStoreSubscribeNearCapResolvedPayload: a server-side-resolved
+// offloaded payload near the 8 MiB POST body budget plus the event envelope
+// exceeds maxRequestBodyBytes on the wire — the SSE scanner must carry the
+// frame (envelope headroom), and unary reads carry the same resolved payload.
+func TestHTTPStoreSubscribeNearCapResolvedPayload(t *testing.T) {
+	objects := NewFilesystemObjectStore(t.TempDir())
+	store := NewLimitingStore(NewMemoryStore(), objects, 1024)
+	srv := httptest.NewServer(NewHandler(store))
+	t.Cleanup(srv.Close)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	// len(`{"data":"` + n*'x' + `"}`) == n+11: a few bytes under the POST cap,
+	// so the resolved payload + envelope crosses the old 8 MiB scanner cap.
+	payload := json.RawMessage(`{"data":"` + strings.Repeat("x", maxRequestBodyBytes-40) + `"}`)
+	id, err := store.Append(ctx, "ns1/s1", Event{Type: TypeToolCallResult, Payload: payload})
+	require.NoError(t, err)
+
+	hs := NewHTTPStore(srv.URL)
+	ch, err := hs.Subscribe(ctx, "ns1/s1", 0)
+	require.NoError(t, err)
+	ev := recvEvent(t, ch)
+	assert.Equal(t, id, ev.EventID)
+	assert.Equal(t, string(payload), string(ev.Payload), "the near-cap resolved payload must survive SSE framing")
+
+	got, err := hs.Get(ctx, "ns1/s1", id)
+	require.NoError(t, err)
+	assert.Equal(t, string(payload), string(got.Payload))
+
+	cancel()
+	requireClosed(t, ch)
+}
+
 // TestHTTPStoreErrorMapping verifies sentinel mapping on the wire: 404 on a
 // single event becomes ErrEventNotFound and 409 on a duplicate caller-set
 // EventID becomes ErrDuplicateEventID.

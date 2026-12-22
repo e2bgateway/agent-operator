@@ -48,7 +48,9 @@ eventAPI:
 harness:
   image:
     repository: ghcr.io/e2bgateway/agent-harness
-    tag: dev
+    # Pinned to the repo VERSION (guarded by pkg/harnessctrl tests); a mutable
+    # :latest tag strands stale harness images under PullIfNotPresent.
+    tag: "0.2.0"
 
 toolserver:
   enabled: true

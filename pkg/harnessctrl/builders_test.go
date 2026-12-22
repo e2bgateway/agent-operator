@@ -202,7 +202,7 @@ func TestBuildConfigRendersStreaming(t *testing.T) {
 func TestBuildPodShape(t *testing.T) {
 	a := testAgent()
 	s := testSession()
-	pod := BuildPod(s, a, "agent-harness:test", "http://event-api:8082", "app.kubernetes.io/name", "agent-harness")
+	pod := BuildPod(s, a, nil, RenderOptions{}, "agent-harness:test", "http://event-api:8082", "app.kubernetes.io/name", "agent-harness")
 	assert.Equal(t, "sess-harness", pod.Name)
 	assert.Equal(t, corev1.RestartPolicyOnFailure, pod.Spec.RestartPolicy)
 	assert.Equal(t, "sess-harness", pod.Spec.ServiceAccountName)
@@ -234,7 +234,7 @@ func TestBuildPodAPIKeyEnv(t *testing.T) {
 		Name: "model-key",
 		Key:  "api-key",
 	}
-	pod := BuildPod(testSession(), a, "img", "url", "app.kubernetes.io/name", "agent-harness")
+	pod := BuildPod(testSession(), a, nil, RenderOptions{}, "img", "url", "app.kubernetes.io/name", "agent-harness")
 	var key *corev1.EnvVar
 	for i := range pod.Spec.Containers[0].Env {
 		if pod.Spec.Containers[0].Env[i].Name == "AGENT_MODEL_API_KEY" {
@@ -246,6 +246,68 @@ func TestBuildPodAPIKeyEnv(t *testing.T) {
 	require.NotNil(t, key.ValueFrom.SecretKeyRef)
 	assert.Equal(t, "model-key", key.ValueFrom.SecretKeyRef.Name)
 	assert.Equal(t, "api-key", key.ValueFrom.SecretKeyRef.Key)
+}
+
+// authSecretRef projects an env-var NAME into the config (never the token or
+// the secret ref); the name derives injectively from the RFC1123 tool name.
+func TestBuildConfigToolAuthEnv(t *testing.T) {
+	a := testAgent()
+	tools := []*agentv1alpha1.AgentTool{
+		{
+			Name: "web-search", Namespace: "default",
+			Spec: agentv1alpha1.AgentToolSpec{
+				Type: "http", HTTP: &agentv1alpha1.HTTPToolSpec{URL: "http://search:9000"},
+				AuthSecretRef: &corev1.SecretKeySelector{Name: "search-token", Key: "token"},
+			},
+		},
+		{
+			Name: "plain", Namespace: "default",
+			Spec: agentv1alpha1.AgentToolSpec{Type: "http", HTTP: &agentv1alpha1.HTTPToolSpec{URL: "http://plain:9000"}},
+		},
+	}
+	cfg, err := BuildConfig(a, tools, RenderOptions{})
+	require.NoError(t, err)
+	require.Len(t, cfg.Tools, 2)
+	assert.Equal(t, "AGENT_TOOL_AUTH_WEB_SEARCH", cfg.Tools[0].AuthEnv)
+	assert.Empty(t, cfg.Tools[1].AuthEnv)
+	data, err := yaml.Marshal(cfg)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), "authEnv: AGENT_TOOL_AUTH_WEB_SEARCH")
+	assert.NotContains(t, string(data), "search-token")
+	assert.NotContains(t, string(data), "authSecretRef")
+}
+
+// BuildPod projects one secretKeyRef env per included auth tool; disabled or
+// denied tools are skipped so their (possibly missing) secret cannot block
+// Pod start.
+func TestBuildPodToolAuthEnv(t *testing.T) {
+	a := testAgent()
+	disabled := false
+	ref := func(name string) *corev1.SecretKeySelector {
+		return &corev1.SecretKeySelector{Name: name, Key: "token"}
+	}
+	tools := []*agentv1alpha1.AgentTool{
+		{Name: "echo", Spec: agentv1alpha1.AgentToolSpec{Type: "http", HTTP: &agentv1alpha1.HTTPToolSpec{URL: "http://echo"}, AuthSecretRef: ref("echo-token")}},
+		{Name: "off", Spec: agentv1alpha1.AgentToolSpec{Type: "http", Enabled: &disabled, HTTP: &agentv1alpha1.HTTPToolSpec{URL: "http://off"}, AuthSecretRef: ref("off-token")}},
+		{Name: "denied", Spec: agentv1alpha1.AgentToolSpec{Type: "http", HTTP: &agentv1alpha1.HTTPToolSpec{URL: "http://denied"}, AuthSecretRef: ref("denied-token")}},
+		{Name: "plain", Spec: agentv1alpha1.AgentToolSpec{Type: "http", HTTP: &agentv1alpha1.HTTPToolSpec{URL: "http://plain"}}},
+	}
+	pod := BuildPod(testSession(), a, tools, RenderOptions{DeniedTools: []string{"denied"}}, "img", "url", "app.kubernetes.io/name", "agent-harness")
+	env := map[string]corev1.EnvVar{}
+	for _, e := range pod.Spec.Containers[0].Env {
+		env[e.Name] = e
+	}
+	e, ok := env["AGENT_TOOL_AUTH_ECHO"]
+	require.True(t, ok)
+	assert.Empty(t, e.Value, "the token must come from the secret, never a literal")
+	require.NotNil(t, e.ValueFrom)
+	require.NotNil(t, e.ValueFrom.SecretKeyRef)
+	assert.Equal(t, "echo-token", e.ValueFrom.SecretKeyRef.Name)
+	assert.Equal(t, "token", e.ValueFrom.SecretKeyRef.Key)
+	for _, name := range []string{"AGENT_TOOL_AUTH_OFF", "AGENT_TOOL_AUTH_DENIED", "AGENT_TOOL_AUTH_PLAIN"} {
+		_, has := env[name]
+		assert.False(t, has, name)
+	}
 }
 
 func TestBuildRoleGrantsUpdate(t *testing.T) {

@@ -111,7 +111,9 @@ func (l *Loop) interruptedAfter(ctx context.Context, streamKey string, after int
 				return true, after, nil
 			}
 		}
-		if len(evs) < replayPageSize {
+		// A short page may be a byte-bounded cut, not end-of-stream: only a
+		// truly empty page ends the scan.
+		if len(evs) == 0 {
 			return false, after, nil
 		}
 	}

@@ -97,8 +97,8 @@ type HTTPStore struct {
 	client  *http.Client
 
 	// UnaryTimeout bounds each unary call (Append/AppendIfAbsent/Read/Get/
-	// CreateCheckpoint/GetCheckpoint/DeleteOlderThan) independently of the
-	// caller's context.
+	// CreateCheckpoint/GetCheckpoint/GetLatestCheckpointByPrefix/DeleteOlderThan)
+	// independently of the caller's context.
 	// Defaults to DefaultUnaryTimeout; set <=0 to disable (caller ctx only).
 	// It does NOT apply to Subscribe, whose SSE stream is long-lived.
 	UnaryTimeout time.Duration
@@ -251,6 +251,32 @@ func (s *HTTPStore) GetCheckpoint(ctx context.Context, sessionID string) (*Check
 	}
 }
 
+// GetLatestCheckpointByPrefix implements EventStore over GET
+// checkpoint?prefix=<prefix>: the keyed history's latest-by-write-order match.
+// 404 maps to (nil, nil). An old server ignores ?prefix and returns the legacy
+// latest (callers guard the ID prefix, so a mismatch degrades to a fresh start).
+func (s *HTTPStore) GetLatestCheckpointByPrefix(ctx context.Context, sessionID, prefix string) (*Checkpoint, error) {
+	q := url.Values{}
+	q.Set("prefix", prefix)
+	code, data, err := s.do(ctx, http.MethodGet, s.sessionURL(sessionID, "checkpoint", q), nil)
+	if err != nil {
+		return nil, fmt.Errorf("get keyed checkpoint for session %q: %w", sessionID, err)
+	}
+	switch code {
+	case http.StatusOK:
+		var cp Checkpoint
+		if err := json.Unmarshal(data, &cp); err != nil {
+			return nil, fmt.Errorf("decode keyed checkpoint for session %q: %w", sessionID, err)
+		}
+		cp.SessionID = sessionID
+		return &cp, nil
+	case http.StatusNotFound:
+		return nil, nil
+	default:
+		return nil, fmt.Errorf("get keyed checkpoint for session %q: status %d: %s", sessionID, code, apiErrorMessage(data))
+	}
+}
+
 // DeleteOlderThan implements EventStore over DELETE events?before=<RFC3339>.
 // The cutoff is sent with nanosecond precision (still valid RFC3339) so the
 // strictly-older-than boundary survives the round trip.
@@ -373,6 +399,11 @@ func (s *HTTPStore) streamOnce(ctx context.Context, sessionID string, after int6
 	return last, gotFrame
 }
 
+// maxSSEFrameBytes bounds one SSE line: a server-side-resolved offloaded
+// payload can fill the 8 MiB POST body budget and the event envelope adds
+// overhead on top — 64 KiB headroom keeps near-cap frames scannable.
+const maxSSEFrameBytes = maxRequestBodyBytes + 64*1024
+
 // scanSSEFrames reads SSE frames from r and invokes fn(id, data) for each
 // complete frame. Per the SSE wire format: comment lines (":...") never
 // surface as frames — they are reported to onComment (when non-nil) as pure
@@ -382,7 +413,7 @@ func (s *HTTPStore) streamOnce(ctx context.Context, sessionID string, after int6
 // returns false.
 func scanSSEFrames(r io.Reader, fn func(id, data string) bool, onComment func() bool) {
 	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), maxRequestBodyBytes)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxSSEFrameBytes)
 	var id string
 	var data strings.Builder
 	hasData := false

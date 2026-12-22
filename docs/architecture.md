@@ -786,10 +786,10 @@ approval events), sandbox and harness events. `assistant.message` is
 produced by the task controller on runtimeRef task success when the runtime
 still resolves (§4) and by the platform harness (§11 Platform harness);
 the harness also produces assistant.thinking.started/completed,
-assistant.delta (streaming chunks), tool.call.* and harness.started.
-Approval events are not produced yet.
+assistant.delta (streaming chunks), tool.call.*, harness.started and
+user.message.aliased (wake dedup). Approval events are not produced yet.
 
-The eight-method `EventStore` contract (`store.go`):
+The nine-method `EventStore` contract (`store.go`):
 
 - `Append` / `AppendIfAbsent` — sequence monotonic per session from 1;
   a non-empty idempotencyKey makes Append idempotent too (a hit returns the
@@ -799,6 +799,12 @@ The eight-method `EventStore` contract (`store.go`):
   at 1000; skips sequence gaps left by retention deletes.
 - `Get` — `ErrEventNotFound` sentinel.
 - `CreateCheckpoint` / `GetCheckpoint` — latest-wins upsert; none → (nil, nil).
+  `CreateCheckpoint` also records the write in a keyed history (below).
+- `GetLatestCheckpointByPrefix(prefix)` — the most recently WRITTEN checkpoint
+  whose ID starts with prefix (literal match), by write order rather than
+  ID/Sequence/CreatedAt; none → (nil, nil). Separates harness conversation
+  checkpoints (`harness_`) from lifecycle anchors (`ckpt_`) so a later anchor
+  cannot shadow the conversation checkpoint.
 - `Subscribe(afterSequence)` — buffered channel (64), replay-then-live,
   skip-on-full (consumers backfill via Read), closed on ctx.Done.
 - `DeleteOlderThan(cutoff)` — retention: deletes events with Timestamp
@@ -815,12 +821,32 @@ against the same semantics.
   binary-search Read (sequences may gap after retention) and an eventID→index
   map gives O(1) Get; payloads cloned on write/read. The sequence counter
   survives deletes; idempotency keys of deleted events are dropped (matching
-  postgres, where the row's unique index frees the key). Dev/e2e default.
-  Lost on Pod restart.
+  postgres, where the row's unique index frees the key). A keyed checkpoint
+  map + per-session write counter mirrors the postgres keyed history (same
+  family pruning and 64-row cap). Dev/e2e default. Lost on Pod restart.
 - **postgres** (`postgres.go`, `lib/pq`) — durable. Schema auto-migrated
   (IF NOT EXISTS): `agent_events` (PK session_id+sequence, partial unique
-  idempotency index, unique event_id index), `agent_checkpoints` and
-  `agent_event_sequences` (per-session sequence high-water mark). Append
+  idempotency index, unique event_id index), `agent_checkpoints` (legacy
+  latest-wins slot, PK session_id), `agent_checkpoints_keyed` (additive keyed
+  history, PK session_id+checkpoint_id, BIGSERIAL `write_order` for
+  clock-immune ordering) and `agent_event_sequences` (per-session sequence
+  high-water mark). `CreateCheckpoint` upserts both checkpoint tables in ONE
+  transaction (per-session advisory lock); `GetCheckpoint` reads the legacy
+  slot unchanged, `GetLatestCheckpointByPrefix` reads keyed by `write_order`.
+  Each write prunes superseded same-family rows (family = ID minus its last
+  `_` segment) and caps rows per session (64, oldest evicted); the replaced
+  same-ID generation is reported as superseded too. `OpenPostgres`
+  idempotently backfills the legacy latest into keyed per session under the
+  same advisory lock, so a concurrent write cannot be shadowed by a
+  re-inserted older row and upgraded harness checkpoints survive recovery.
+  Rolling back across this schema change is a declared boundary: a pre-keyed
+  harness reads only the legacy slot, which a later lifecycle anchor overwrites,
+  so it starts fresh and cannot reconstruct retention-pruned history — drain
+  in-flight harness sessions first. The backfill's `ON CONFLICT DO NOTHING` also
+  leaves a base-era legacy update to an existing checkpoint ID un-copied over the
+  head-era keyed row on an upgrade retry, and a pre-continuation consumer treats
+  a budget-short Read page as end-of-history; both are upgrade/rollback ordering
+  boundaries (unimplemented-features §Phase 3). Append
   runs in a transaction with a per-session advisory lock serializing
   sequence assignment: seq = GREATEST(MAX(sequence), high-water)+1, and the
   high-water advances only on committed inserts — retention deletes never
@@ -865,9 +891,12 @@ keys (pure PathEscape output) and sibling keys are provably disjoint
 keyspaces. The object is a sibling file in the session directory — no
 directory at `<session>/<ID>` is ever created and a legacy flat file there
 cannot block the write) and stored as a `{"$ref","size"}` stub; checkpoint
-State takes the same path under a distinct `<session>/chk/<checkpointID>`
-namespace
-(caller-set EventID "chk" is rejected, so no event key prefix reaches it).
+State takes the same path under a distinct
+`<session>/chk/<checkpointID>%2f<nonce>` namespace (fresh nonce per offload:
+a reused CheckpointID writes a NEW generation key, so prune cleanup deletes
+only the superseded generation's object — never a concurrent same-ID
+restore's; caller-set EventID "chk" is rejected, so no event key prefix
+reaches it).
 Caller-set IDs with empty, `.` or `..` path segments are rejected too:
 PathEscape leaves them intact and the filesystem would collapse the key
 onto another object. Oversized payloads are always offloaded (no existence
@@ -882,8 +911,34 @@ alone. A checkpoint offload is refused while a pre-upgrade EventID-"chk"
 row is live (it owns the flat `<session>/chk` object) or the stored
 checkpoint is a genuine legacy stub — a flat-key `$ref`, size over the
 inline limit AND a backing object at the stored ref; an inline lookalike
-owns nothing and never vetoes. Checkpoints are latest-wins: superseded
-offloaded objects are left to store-level cleanup.
+owns nothing and never vetoes. The keyed history reports superseded rows on
+write (same-family prunes, cap evictions, the replaced same-ID generation);
+their offloaded objects are deleted best-effort by the EXACT generation key
+read from the superseded stub — never a re-derived ID key a concurrent
+same-ID restore may have rewritten — with an ownership check (never an object
+the legacy slot or the new row still references, never a legacy flat stub).
+The legacy latest-wins slot is kept.
+
+Reads resolve server-side: `Read`/`Get`/`GetCheckpoint`/
+`GetLatestCheckpointByPrefix`/`Subscribe` dereference genuine offload stubs via
+`objects.Get` (same classifier as
+retention — the event's own flat/sibling key, or the checkpoint's `chk/` key
+or a genuine legacy flat stub), so remote HTTPStore/SDK consumers receive
+full payloads without ObjectStore access; inline payloads and `$ref`
+lookalikes pass through unchanged. Resolution is best-effort: a dangling ref
+(retention race) or object-fetch failure returns the raw stub with a warning,
+never a failed read (harness recovery treats an unparseable stub as corrupt
+and starts fresh). Retention collection, orphan cleanup and the checkpoint
+ownership veto keep reading raw stubs from the inner store. `Read` bounds the
+aggregate resolved payload bytes per page (32 MiB — a 1000-event page of
+near-cap payloads must not OOM the 512 MiB event-api container): it returns
+the resolved prefix up to the budget, always resolving at least the first
+event so pagination progresses. A short page is a budget cut, NOT
+end-of-stream — pagination consumers (SSE replay and gap backfill, harness
+replay/scans, task sync scans, SDK `ReadPage`) page until a truly empty page.
+Both SSE client scanners (HTTPStore and SDK) allow 8 MiB + 64 KiB per line: a
+resolved payload near the POST body cap plus the event envelope must fit.
+
 `DeleteOlderThan` collects the `$ref` keys of doomed events via paged Read
 before delegating the delete (stubs validated against the offload invariant:
 the ref must fall under the event's own escaped key prefix plus the `%2f`
@@ -929,7 +984,7 @@ DELETE /v1/sessions/{session}/events          ?before=RFC3339 (required) → 200
 GET  /v1/sessions/{session}/events/{eventId}  one event | 404 (unfiltered)
 GET  /v1/sessions/{session}/stream            SSE (?afterSequence=&visibility=)
 POST /v1/sessions/{session}/checkpoint        latest-wins upsert → 201
-GET  /v1/sessions/{session}/checkpoint        latest | 404
+GET  /v1/sessions/{session}/checkpoint        latest | 404 (?prefix= keyed history)
 GET  /healthz
 ```
 
@@ -984,7 +1039,11 @@ boundary. Pods carrying the configured operator label
 in the configured peer namespace (the operator's own POD_NAMESPACE, which
 may differ from `--event-api-namespace`), plus platform-harness pods
 (`app.kubernetes.io/name=agent-harness`) in any session namespace, may reach
-the listen port/TCP. kind >= v0.24 enforces NetworkPolicies by default
+the listen port/TCP. The harness peer is a declared coarse boundary: the
+label is self-assignable and the peer's NamespaceSelector is empty, so any
+Pod cluster-wide carrying it is admitted — the NP is a network guardrail,
+not authentication; session-scoped capability tokens arrive in Phase 4.
+kind >= v0.24 enforces NetworkPolicies by default
 (kube-network-policies in kindnet); kubectl/client-go port-forward traverses
 the kubelet and is unaffected by this NP. External clients need port-forward
 until Phase 4.
@@ -1102,9 +1161,10 @@ latest-wins with the controller's lifecycle anchors, so `CheckpointReady` /
 ownership.
 Failure is best-effort and never demotes the phase; Events==nil/legacy skips
 it. The harness also writes conversation-state checkpoints (`harness_<UID>_<turn>`,
-`checkpointEveryTurns`) into the same latest-wins slot; harness recovery reads
-only `harness_` IDs, so a lifecycle anchor written afterwards supersedes the
-harness checkpoint and recovery falls back to a fresh start (§11).
+`checkpointEveryTurns`): every `CreateCheckpoint` updates the legacy slot AND
+the keyed history, but recovery reads the keyed `harness_` family
+(`GetLatestCheckpointByPrefix`), so a lifecycle anchor written afterwards no
+longer supersedes the conversation checkpoint (§11).
 
 Retention (`sweepRetention` in `session_lifecycle.go`): with
 `spec.retention.eventRetentionSeconds` set, every event-mode pass — including
@@ -1158,11 +1218,9 @@ enumeration).
   (whole input verbatim otherwise). The session controller also enqueues
   `input.initialMessage` as `user.message` (key `initial:<UID>`) at first
   Running, so both the `task:<UID>` and `initial:<UID>` messages exist;
-  the harness collapses consecutive identical user messages when it
-  replays the conversation. Each still drives its own turn (replay collapses
-  only the text): with `maxTurns=1` the first wake consumes the limit, so a
-  sync create-session task can time out waiting for its own correlated reply
-  — dispatch dedup that preserves the task correlation is a follow-up.
+  the harness dispatches this paired `initial:<UID>`/`task:<UID>` wake as ONE
+  turn and aliases the duplicate (§11 Wake dedup), so a sync create-session
+  task resolves its reply even at `maxTurns=1`.
 - `interrupt` appends `session.interrupted` (key `interrupt:<UID>`) and sets
   desiredState=Paused (conflict-retried); the harness observes either signal
   mid-turn and cancels the in-flight model call (§11). Gate: Running or Paused
@@ -1191,7 +1249,8 @@ Anthropic-compatible model endpoint (`modeladapter.Client`; `pkg/mockllm`
 is the test gateway).
 
 - **Config** (`LoadConfig`, YAML at `AGENT_CONFIG_PATH`): the pkg/agent
-  runtime config shape (systemPrompt, tools with name/endpoint/inputSchema)
+  runtime config shape (systemPrompt, tools with name/endpoint/inputSchema
+  and `authEnv`, the env-var name of the secret-projected bearer token)
   plus `model` (name/endpoint/provider/parameters — a bare model name string
   is also accepted) and `harness.maxTurns`/`maxDurationSeconds` (0 =
   unlimited), `harness.checkpointEveryTurns` and `harness.recovery`
@@ -1207,51 +1266,73 @@ is the test gateway).
   turn and on resume.
 - **Restart semantics**: every harness `assistant.message`/`tool.call.result`
   carries `correlationId` = the triggering user.message's eventId; catch-up
-  and backfill drive only user.messages with no correlated harness reply, so
-  a restart never re-drives completed turns or re-POSTs a tool whose result
-  (or correlated reply) already landed, and a message arriving mid-turn is
-  never misattributed to another turn's reply. The turn counter is seeded
-  from existing harness idempotency keys, so new turns never collide with
-  pre-restart keys. A `tool.call.result` marks its message answered even if
-  the turn crashed before the final model call — recovery does not re-drive,
-  and therefore never completes, a turn that crashed mid-tool after its
-  result landed (a normal pause/interrupt after a tool result has the same
-  effect: no final reply on resume). Two crash windows sit outside that
-  guard: a stop after the assistant text is stored but before its requested
-  tools run (the text marks the trigger answered, so restart skips the
-  tools), and a stop after a tool POST succeeds but before its
-  `tool.call.result` is stored (the trigger looks unanswered, so recovery
-  may re-POST). Side-effecting tool endpoints need their own idempotency
-  protection; durable invocation identity is a follow-up. Replay keeps
+  and backfill drive only UNANSWERED user.messages — answered means a
+  correlated reply or tool result landed AND every toolUse planned for the
+  trigger's turns has a stored `tool.call.result`. A restart never re-drives
+  completed turns, and a message arriving mid-turn is never misattributed to
+  another turn's reply. The turn counter is seeded from existing harness
+  idempotency keys (including `harness-tool-planned:`), so new turns never
+  collide with pre-restart keys. A `tool.call.result` marks its message
+  answered even if the turn crashed before the final model call — recovery
+  does not re-drive, and therefore never completes, a turn that crashed
+  mid-tool after all its planned results landed (a normal pause/interrupt
+  after a tool result has the same effect: no final reply on resume).
+  A tool-requesting turn appends `tool.call.planned` (internal, key
+  `harness-tool-planned:<UID>:<turn>`, correlationId = trigger) carrying the
+  full turn outcome (text/thinking/toolUses) before the assistant text, which
+  closes the pre-tool crash window: restart resumes the stored outcome
+  without a new model call, re-appends assistant/thinking (per-turn keys
+  dedupe), skips tools whose results already landed (the stored payload feeds
+  the model) and executes the rest. Each planned input carries a SHA-256
+  `inputHash` of its stored bytes: the production LimitingStore redacts
+  sensitive values before persistence, so a plan whose inputs were modified
+  (e.g. redacted) is REJECTED on recovery — the trigger re-drives with a
+  fresh model call instead of executing substituted arguments, and the audit
+  event stays redacted. Legacy plans without a checksum stay resumable. Result
+  reconstruction is verbatim: a `resultIsJSON` discriminator keeps raw JSON
+  (including a bare JSON string such as `"hello"`) quoted and decodes plain
+  text from its JSON string; legacy payloads without the discriminator keep
+  the old inference (a bare JSON string reconstructs unquoted). Error
+  strings reconstruct exactly. A started tool with no stored result is
+  re-POSTed — the post-POST window stays at-least-once —
+  but every tool POST (REST and MCP) carries `Idempotency-Key: <toolUseId>`,
+  a durable invocation identity endpoints can dedupe on; side-effecting
+  endpoints still need their own idempotency protection. `maxToolCalls` stays per wake: skipped resume
+  tools never count, newly executed ones count fresh. Replay keeps
   correlated replies attached to their triggering message even when a newer
   user message arrived mid-turn; a turn's replay is bounded at its triggering
   message, so a later unanswered user message (and its reply) is excluded from
   the current turn's context — it still gets its own turn — while checkpoint
-  snapshots replay the full stream unbounded. Across a checkpoint prefix boundary, replies
-  correlated to a PREFIX user message land at the tail (the prefix carries
-  no EventIDs to re-attach the thread).
+  snapshots replay the full stream unbounded. Checkpoints carry optional
+  trigger metadata (collapsed user-message index → triggering EventID);
+  recovery seeds the replay thread map from it, so replies correlated to a
+  prefix user message attach at the prefix position. Absent metadata (a
+  legacy checkpoint) keeps the tail placement; invalid metadata starts
+  fresh.
 - **Checkpoints + recovery** (`checkpoint.go`): every
   `harness.checkpointEveryTurns` model turns the loop snapshots the full
-  conversation (`[]modeladapter.Message` + turn count + covered sequence) via
-  `CreateCheckpoint` under `harness_<UID>_<turn>` and emits
+  conversation (`[]modeladapter.Message` + turn count + covered sequence +
+  optional trigger metadata) via `CreateCheckpoint` under
+  `harness_<UID>_<turn>` and emits
   `harness.checkpointed` (internal, key `harness-checkpointed:<UID>:<turn>`).
   On startup with `harness.recovery.enabled` (default true) it reads the
-  latest checkpoint: a `harness_` ID restores the conversation prefix, turn
-  counter and stream cursor (Subscribe resumes from `checkpoint.sequence`),
+  latest keyed `harness_` checkpoint (`GetLatestCheckpointByPrefix`), separate
+  from the session controller's lifecycle anchors (`ckpt_<UID>_<phase>`) in the
+  legacy latest-wins slot: a `harness_` ID restores the conversation prefix,
+  turn counter and stream cursor (Subscribe resumes from `checkpoint.sequence`),
   emits `harness.recovered` (internal, key
   `harness-recovered:<UID>:<checkpointSequence>:<attempt>`) and replays only
-  events after the checkpoint — so retention-deleted history survives. The
-  checkpoint slot is shared latest-wins with the session controller's
-  lifecycle anchors (`ckpt_<UID>_<phase>`): recovery reads only `harness_`
-  IDs, so an anchor written after a harness checkpoint supersedes it and
-  recovery falls back to a fresh start (if retention has since removed the
-  covered events, that conversation is no longer recoverable — separate
-  checkpoint storage is a follow-up); an unreadable or invalid checkpoint
-  state (bad JSON, negative turns/sequence, state/checkpoint sequence
-  mismatch, turns without messages) logs and starts fresh too — the slot is
-  client-writable, so corruption never wedges the session. A terminal
-  session skips recovery entirely (no backoff, no `harness.recovered`). Recovery
-  attempts are counted from `harness.recovered` events after the checkpoint's
+  events after the checkpoint — so retention-deleted history survives even when
+  a lifecycle anchor was written after the conversation checkpoint. Version
+  skew: a new harness against an old event-api that ignores `?prefix=` gets the
+  legacy latest (maybe an anchor); the `harness_` ID guard rejects it and
+  recovery fresh-starts — today's behavior, a safe degradation. An unreadable or
+  invalid checkpoint state (bad JSON, negative turns/sequence, state/checkpoint
+  sequence mismatch, turns without messages, invalid trigger metadata) logs
+  and starts fresh too — the slot is client-writable, so corruption never
+  wedges the session. A terminal session skips recovery entirely (no backoff,
+  no `harness.recovered`). Recovery attempts are counted from
+  `harness.recovered` events after the checkpoint's
   sequence (the current crash loop only): a healthy recovery followed by a
   new checkpoint resets the budget, and the checkpoint sequence in the
   recovered-event key keeps the new loop's events from deduping against the
@@ -1272,8 +1353,30 @@ is the test gateway).
   `harness-thinking:<UID>:<turn>`) when thinking is non-empty and
   `assistant.message` (user visibility, key `harness-assistant:<UID>:<turn>`,
   payload `{message, model}`, correlationId = the triggering user.message's
-  eventId) when text is non-empty. Appends retry with backoff; the
-  idempotency keys dedupe.
+  eventId) when text is non-empty. When the response requests tools, a
+  `tool.call.planned` event carrying the full outcome lands first (restart
+  semantics above). Appends retry with backoff; the idempotency keys dedupe.
+- **Wake dedup**: only the create-session duplicate pair aliases — the
+  session's `initial:<UID>` enqueue and its creating task's `task:<UID>` wake
+  with identical text, identified by the idempotency keys plus the task
+  wake's correlationId matching the session's `agent.managed.io/task` label.
+  Distinct tasks with identical text are independent work: each drives its
+  own turn and owns its reply. The pair dispatches ONE turn; a duplicate of
+  an already-answered trigger is never driven: the harness appends
+  `user.message.aliased` (internal, key
+  `harness-aliased:<UID>:<dupEventID>`, correlationId = the duplicate's
+  eventId, payload `{aliasOf: drivenEventID}`); the alias marks the duplicate
+  answered on restart and its key dedupes re-appends. Catch-up with both
+  unanswered drives the LAST message (the task correlation wins) and aliases
+  the earlier one — unless it holds a resumable stored tool
+  plan: that trigger drives so its remaining tools resume (restart semantics
+  above) and the fresh duplicate aliases to it. The backfill sweep also runs
+  at the turn-limit exit, so a `maxTurns=1` initial wake still aliases its
+  paired task append that landed mid-turn.
+  Sync waiters follow aliases (chains included, cycle-guarded) to the driven
+  trigger's first correlated reply — the legacy dispatch path never waits
+  here. A duplicate appended only after the harness exited at its limit is
+  not aliased (the run is over); its sync wait times out.
 - **Streaming**: with `harness.streaming.enabled` (default true) the session
   `streamProtocol` overrides the config default and the effective protocol
   must be `sse` (the only enum); the model call is `POST /v1/messages` with
@@ -1292,7 +1395,8 @@ is the test gateway).
 - **Tool loop**: `tool_use` blocks POST the configured tool endpoint
   (flattened input + `sessionId`, the runtime tool-call convention; the
   sessionId is assigned after the argument copy so model arguments cannot
-  reroute the call to another session). `mcp`-type tools dispatch as a
+  reroute the call to another session) with an `Idempotency-Key: <toolUseId>`
+  header for endpoint-side dedupe of re-POSTs. `mcp`-type tools dispatch as a
   JSON-RPC `tools/call` request instead, and a protocol error or `isError`
   result is reported as a tool failure. Events append
   `tool.call.started`/`tool.call.result` (internal, keys
@@ -1301,7 +1405,11 @@ is the test gateway).
   next user message; the model's own reply text stays in context ahead of
   the feedback. The result payload carries the full result/error plus a
   bounded `summary` (256 runes, `...`-truncated). Configured tools are
-  approval-free; approval events are not produced. Unknown tools and HTTP
+  approval-free; approval events are not produced. The `authEnv` bearer
+  follows the model-key transport rule: https only (loopback HTTP exempt for
+  local mocks); a plaintext endpoint is refused before sending (a tool
+  failure, never an unauthenticated fallback) and credentialed https→http
+  redirect hops are refused. Unknown tools and HTTP
   failures feed an error result back instead of aborting. The loop runs
   until the model replies without tools or a limit is hit. Within a turn
   the tool context is in-memory; across turns replay carries user/assistant
@@ -1365,18 +1473,26 @@ resourceNames and stay read-only) and ConfigMap `<session>-harness-config` (the
 harness Config rendered from the agent: systemPrompt, model
 name/endpoint/provider/parameters, tools, harness limits,
 `context.checkpointEveryTurns` and `recovery` enabled/maxAttempts/backoff; the
-API key is env-only via `AGENT_MODEL_API_KEY` from `model.apiKeySecretRef`). All
+API key is env-only via `AGENT_MODEL_API_KEY` from `model.apiKeySecretRef`, and
+each tool `authSecretRef` projects an `AGENT_TOOL_AUTH_<NAME>` secretKeyRef env
+(the config carries the env name as `authEnv`; the loop sends it as
+`Authorization: Bearer` on REST and MCP calls over https only, loopback HTTP
+exempt — kubelet resolves the secret, no operator secret-read RBAC)). All
 children carry a session controller ownerRef (cascade GC) and an
 `agent.managed.io/managed-by=harnessctrl` label; child cleanup is UID-checked
 and only removes marked children, so a same-named replacement's adopted
 children — and same-named children provisioned by other actors (the manual
 e2e harness) — survive. The Pod is create-only: an image change OR a config/env change
-(config-hash annotation over the rendered config, event-api URL and model key
-secret ref) rolls it via delete + recreate — ConfigMap updates alone never
-reach a running harness process. Pods created before the annotation existed
-carry an empty hash and roll once on the first reconcile after the upgrade
-(one-time). The hash covers the secret REF (name/key),
-not its value: rotating the API-key secret in place does not roll the Pod
+(config-hash annotation over the rendered config, event-api URL, model key
+secret ref and sorted tool-auth refs) rolls it via delete + recreate —
+ConfigMap updates alone never reach a running harness process. The ConfigMap
+is written only on the creation path (no Pod live): a quota-deferred roll keeps
+the file at the config the running Pod loaded, so a container restart reloads
+exactly what the `policy-state` annotation records; CM, Pod and policy-state
+advance together when the roll lands. Pods created
+before the annotation existed carry an empty hash and roll once on the first
+reconcile after the upgrade (one-time). The hash covers the secret REFs
+(name/key), not their values: rotating a secret in place does not roll the Pod
 (hashing content would need secret-read RBAC). Image:
 `spec.harness.image` or the operator `--harness-image` default (helm
 `harness.image`). The agent controller populates `status.harness`

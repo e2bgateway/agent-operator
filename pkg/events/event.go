@@ -38,6 +38,10 @@ const (
 	TypeSessionExpired     = "session.expired"
 
 	TypeUserMessage = "user.message"
+	// TypeUserMessageAliased marks a duplicate wake: correlationId is the
+	// duplicate's eventId, payload {aliasOf} the driven trigger whose reply
+	// answers it; internal visibility only.
+	TypeUserMessageAliased = "user.message.aliased"
 
 	TypeAssistantMessage = "assistant.message"
 	// TypeAssistantDelta is one progressive streaming chunk (payload carries
@@ -46,6 +50,10 @@ const (
 	TypeAssistantThinkingStarted   = "assistant.thinking.started"
 	TypeAssistantThinkingCompleted = "assistant.thinking.completed"
 
+	// TypeToolCallPlanned records a turn's full tool-requesting outcome
+	// (text/thinking/toolUses) before execution, so restart resumes it
+	// without a new model call; internal visibility only.
+	TypeToolCallPlanned          = "tool.call.planned"
 	TypeToolCallStarted          = "tool.call.started"
 	TypeToolCallApprovalRequired = "tool.call.approval_required"
 	TypeToolCallApproved         = "tool.call.approved"

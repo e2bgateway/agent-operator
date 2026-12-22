@@ -34,6 +34,9 @@ type ToolEntry struct {
 	Endpoint    string          `json:"endpoint,omitempty"`
 	Method      string          `json:"method,omitempty"`
 	InputSchema json.RawMessage `json:"inputSchema,omitempty"`
+	// AuthEnv names the env var holding the backend bearer token
+	// (secret-projected by the operator); the value never enters the file.
+	AuthEnv string `json:"authEnv,omitempty"`
 }
 
 // ModelConfig selects the model endpoint; APIKey is env-only
