@@ -71,7 +71,9 @@ type payloadRef struct {
 // ref returns the raw stub with a warning), so remote consumers need no
 // ObjectStore access; inline payloads pass through unchanged. Read bounds the
 // aggregate resolved bytes per page (maxResolvedPageBytes): a short page is a
-// budget cut, not end-of-stream — consumers page until empty. DeleteOlderThan
+// budget cut, not end-of-stream — consumers page until empty. Subscribe
+// buffers raw stubs and resolves one event at a time at delivery, so a stalled
+// consumer cannot retain many resolved payloads. DeleteOlderThan
 // removes offloaded objects with their deleted events; retention collection,
 // orphan cleanup, pruned-checkpoint cleanup and the checkpoint ownership veto
 // keep reading raw stubs from the inner store.
@@ -430,26 +432,39 @@ func (s *LimitingStore) GetLatestCheckpointByPrefix(ctx context.Context, session
 	return cp, nil
 }
 
-// Subscribe implements EventStore. Offloaded payloads are resolved per event
-// before delivery; the channel keeps the inner semantics (buffered 64,
-// skip-on-full, close on ctx.Done).
+// Subscribe implements EventStore. The buffer holds UNRESOLVED events (raw
+// stubs stay small); a delivery goroutine resolves one event at a time, so a
+// stalled consumer cannot retain many resolved payloads. Inner semantics are
+// kept: buffered 64, skip-on-full (consumers backfill via Read), close on
+// ctx.Done.
 func (s *LimitingStore) Subscribe(ctx context.Context, sessionID string, afterSequence int64) (<-chan Event, error) {
 	src, err := s.inner.Subscribe(ctx, sessionID, afterSequence)
 	if err != nil {
 		return nil, err
 	}
-	out := make(chan Event, subscriberBuffer)
+	stubs := make(chan Event, subscriberBuffer)
 	go func() {
-		defer close(out)
+		defer close(stubs)
 		for ev := range src {
-			if ref, ok := eventOffloadRef(sessionID, ev.EventID, ev.Payload); ok {
-				ev.Payload = s.resolveRef(ctx, sessionID, ref, ev.Payload)
-			}
 			// Non-blocking send: a full buffer skips this delivery
 			// (contract semantics); consumers backfill via Read.
 			select {
-			case out <- ev:
+			case stubs <- ev:
 			default:
+			}
+		}
+	}()
+	out := make(chan Event)
+	go func() {
+		defer close(out)
+		for ev := range stubs {
+			if ref, ok := eventOffloadRef(sessionID, ev.EventID, ev.Payload); ok {
+				ev.Payload = s.resolveRef(ctx, sessionID, ref, ev.Payload)
+			}
+			select {
+			case out <- ev:
+			case <-ctx.Done():
+				return
 			}
 		}
 	}()

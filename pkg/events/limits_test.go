@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -201,16 +202,23 @@ func appendersFor(s *LimitingStore) map[string]func(ctx context.Context, session
 	}
 }
 
-// recordingObjectStore records Put/Delete keys on top of a filesystem store.
+// recordingObjectStore records Put/Delete keys and counts Get calls
+// (payload resolutions) on top of a filesystem store.
 type recordingObjectStore struct {
 	*FilesystemObjectStore
 	puts    []string
 	deletes []string
+	gets    atomic.Int64
 }
 
 func (r *recordingObjectStore) Put(ctx context.Context, key string, data []byte) error {
 	r.puts = append(r.puts, key)
 	return r.FilesystemObjectStore.Put(ctx, key, data)
+}
+
+func (r *recordingObjectStore) Get(ctx context.Context, key string) ([]byte, error) {
+	r.gets.Add(1)
+	return r.FilesystemObjectStore.Get(ctx, key)
 }
 
 func (r *recordingObjectStore) Delete(ctx context.Context, key string) error {
@@ -1023,6 +1031,123 @@ func TestLimitingStoreResolveDanglingRefFallsBackToStub(t *testing.T) {
 	require.NoError(t, err)
 	ev := recvEvent(t, ch)
 	assert.Equal(t, string(stored.Payload), string(ev.Payload), "Subscribe must fall back to the raw stub")
+	cancel()
+	requireClosed(t, ch)
+}
+
+// TestLimitingStoreSubscribeResolvesAtDelivery: a stalled consumer must not
+// materialize buffered payloads — the buffer holds raw stubs and only the
+// delivery in flight is resolved; each event resolves exactly once, when the
+// consumer takes it.
+func TestLimitingStoreSubscribeResolvesAtDelivery(t *testing.T) {
+	objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
+	s := NewLimitingStore(NewMemoryStore(), objects, 64)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	ch, err := s.Subscribe(ctx, "s1", 0)
+	require.NoError(t, err)
+
+	const n = 20
+	for range n {
+		_, err := s.Append(ctx, "s1", Event{Type: TypeToolCallResult, Payload: largePayload()})
+		require.NoError(t, err)
+	}
+
+	// Stalled consumer: at most ONE payload (the delivery in flight) may be
+	// resolved; the other n-1 buffered events must stay raw stubs.
+	assert.LessOrEqual(t, objects.gets.Load(), int64(1), "buffered events must stay unresolved until delivery")
+
+	for i := range n {
+		ev := recvEvent(t, ch)
+		assert.Equal(t, int64(i+1), ev.Sequence)
+		assert.Contains(t, string(ev.Payload), strings.Repeat("x", 100), "delivery must resolve the payload")
+		assert.NotContains(t, string(ev.Payload), "$ref")
+	}
+	assert.Equal(t, int64(n), objects.gets.Load(), "each event resolves exactly once, at delivery")
+
+	cancel()
+	requireClosed(t, ch)
+}
+
+// TestLimitingStoreSubscribeSkipOnFullBackfill: with a stalled consumer the
+// skip-on-full buffer drops deliveries WITHOUT resolving them, and the skipped
+// tail stays recoverable through cursor-based Read backfill (resolved).
+func TestLimitingStoreSubscribeSkipOnFullBackfill(t *testing.T) {
+	objects := &recordingObjectStore{FilesystemObjectStore: NewFilesystemObjectStore(t.TempDir())}
+	s := NewLimitingStore(NewMemoryStore(), objects, 64)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	ch, err := s.Subscribe(ctx, "s1", 0)
+	require.NoError(t, err)
+
+	const n = subscriberBuffer + 8
+	for range n {
+		_, err := s.Append(ctx, "s1", Event{Type: TypeToolCallResult, Payload: largePayload()})
+		require.NoError(t, err)
+	}
+
+	// Full buffer, stalled consumer: skipped deliveries must not materialize
+	// payloads; only the delivery in flight may be resolved.
+	assert.LessOrEqual(t, objects.gets.Load(), int64(1), "skipped deliveries must not resolve payloads")
+
+	// Drain the surviving prefix until the buffer goes quiet.
+	var last int64
+drain:
+	for {
+		select {
+		case ev := <-ch:
+			require.Equal(t, last+1, ev.Sequence, "the surviving prefix is contiguous")
+			last = ev.Sequence
+			assert.Contains(t, string(ev.Payload), strings.Repeat("x", 100), "delivered events are resolved")
+		case <-time.After(200 * time.Millisecond):
+			break drain
+		}
+	}
+	require.Positive(t, last)
+	require.Less(t, last, int64(n), "skip-on-full must drop the overflow tail")
+
+	// Cursor-based backfill recovers every skipped delivery, resolved.
+	page, err := s.Read(ctx, "s1", last, 0)
+	require.NoError(t, err)
+	require.Len(t, page, n-int(last))
+	for i, ev := range page {
+		assert.Equal(t, last+int64(i)+1, ev.Sequence)
+		assert.Contains(t, string(ev.Payload), strings.Repeat("x", 100), "backfill must resolve the payload")
+	}
+
+	cancel()
+	requireClosed(t, ch)
+}
+
+// TestLimitingStoreSubscribeDanglingAtDelivery: an object deleted while its
+// stub sits buffered falls back to the raw stub at delivery time. The first
+// delivery stalls the resolver (no consumer), so the second event provably
+// waits unresolved while its object is deleted.
+func TestLimitingStoreSubscribeDanglingAtDelivery(t *testing.T) {
+	objects := NewFilesystemObjectStore(t.TempDir())
+	s := NewLimitingStore(NewMemoryStore(), objects, 64)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	ch, err := s.Subscribe(ctx, "s1", 0)
+	require.NoError(t, err)
+	_, err = s.Append(ctx, "s1", Event{Type: TypeToolCallResult, Payload: largePayload()})
+	require.NoError(t, err)
+	id2, err := s.Append(ctx, "s1", Event{Type: TypeToolCallResult, Payload: largePayload()})
+	require.NoError(t, err)
+
+	stored, err := s.inner.Get(ctx, "s1", id2)
+	require.NoError(t, err)
+	var ref testPayloadRef
+	require.NoError(t, json.Unmarshal(stored.Payload, &ref))
+	require.NoError(t, objects.Delete(ctx, ref.Ref))
+
+	ev1 := recvEvent(t, ch)
+	assert.Contains(t, string(ev1.Payload), strings.Repeat("x", 100), "the first delivery resolves normally")
+	ev2 := recvEvent(t, ch)
+	assert.Equal(t, string(stored.Payload), string(ev2.Payload), "a ref dangling at delivery must fall back to the raw stub")
 	cancel()
 	requireClosed(t, ch)
 }

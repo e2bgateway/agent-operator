@@ -64,13 +64,13 @@ type EventStore interface {
 	// whose CheckpointID starts with prefix (literal match), or (nil, nil) if
 	// none exists. Ordering is by write order, not CheckpointID/Sequence/CreatedAt.
 	GetLatestCheckpointByPrefix(ctx context.Context, sessionID, prefix string) (*Checkpoint, error)
-	// Subscribe returns a buffered channel (64) of session events. Events
-	// after afterSequence that already exist are replayed first, then live
-	// events follow. A slow subscriber whose buffer is full has deliveries
-	// skipped (recover via Read); the channel is closed when ctx is done.
-	// Replay is also subject to the 64-buffer skip rule: a backlog larger
-	// than the buffer may be partially dropped, and consumers backfill via
-	// Read/afterSequence.
+	// Subscribe returns a channel of session events backed by a bounded
+	// buffer (64). Events after afterSequence that already exist are replayed
+	// first, then live events follow. A slow subscriber whose buffer is full
+	// has deliveries skipped (recover via Read); the channel is closed when
+	// ctx is done. Replay is also subject to the 64-buffer skip rule: a
+	// backlog larger than the buffer may be partially dropped, and consumers
+	// backfill via Read/afterSequence.
 	Subscribe(ctx context.Context, sessionID string, afterSequence int64) (<-chan Event, error)
 	// DeleteOlderThan deletes events with Timestamp strictly older than
 	// cutoff and returns the count. Sequences are never reused or renumbered:
