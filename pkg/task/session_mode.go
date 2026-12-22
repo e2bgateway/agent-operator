@@ -305,11 +305,21 @@ func (r *AgentTaskReconciler) syncTrigger(ctx context.Context, t *agentv1alpha1.
 	}
 }
 
-// findSyncReply pages the stream after the trigger for the assistant.message
-// correlated to it (the harness replies with correlationId = user eventId).
-// FIRST match wins: a multi-turn tool loop may return intermediate turn text.
+// findSyncReply pages the stream after the trigger for the FIRST correlated
+// assistant.message; a user.message.aliased (wake dedup) redirects resolution
+// to the driven trigger's reply. Platform sync path only; legacy never waits.
 func (r *AgentTaskReconciler) findSyncReply(ctx context.Context, sess *agentv1alpha1.AgentSession, trigger events.Event) (*events.Event, string, error) {
-	after := trigger.Sequence
+	return r.findReplyFor(ctx, sess, trigger.EventID, trigger.Sequence, make(map[string]bool))
+}
+
+// findReplyFor resolves the first assistant.message correlated to target,
+// scanning from after. An alias for target restarts the scan from the stream
+// start (the driven reply may precede the duplicate); seen guards cycles.
+func (r *AgentTaskReconciler) findReplyFor(ctx context.Context, sess *agentv1alpha1.AgentSession, target string, after int64, seen map[string]bool) (*events.Event, string, error) {
+	if seen[target] {
+		return nil, "", nil
+	}
+	seen[target] = true
 	for {
 		evs, err := r.Events.Read(ctx, sessionStreamKey(sess), after, 1000)
 		if err != nil {
@@ -318,12 +328,24 @@ func (r *AgentTaskReconciler) findSyncReply(ctx context.Context, sess *agentv1al
 		for i := range evs {
 			ev := &evs[i]
 			after = ev.Sequence
-			if ev.Type == events.TypeAssistantMessage && ev.CorrelationID == trigger.EventID {
+			if ev.CorrelationID != target {
+				continue
+			}
+			switch ev.Type {
+			case events.TypeAssistantMessage:
 				var p struct {
 					Message string `json:"message"`
 				}
 				_ = json.Unmarshal(ev.Payload, &p)
 				return ev, p.Message, nil
+			case events.TypeUserMessageAliased:
+				var p struct {
+					AliasOf string `json:"aliasOf"`
+				}
+				_ = json.Unmarshal(ev.Payload, &p)
+				if p.AliasOf != "" {
+					return r.findReplyFor(ctx, sess, p.AliasOf, 0, seen)
+				}
 			}
 		}
 		if len(evs) < 1000 {

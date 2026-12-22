@@ -786,8 +786,8 @@ approval events), sandbox and harness events. `assistant.message` is
 produced by the task controller on runtimeRef task success when the runtime
 still resolves (§4) and by the platform harness (§11 Platform harness);
 the harness also produces assistant.thinking.started/completed,
-assistant.delta (streaming chunks), tool.call.* and harness.started.
-Approval events are not produced yet.
+assistant.delta (streaming chunks), tool.call.*, harness.started and
+user.message.aliased (wake dedup). Approval events are not produced yet.
 
 The nine-method `EventStore` contract (`store.go`):
 
@@ -1192,11 +1192,9 @@ enumeration).
   (whole input verbatim otherwise). The session controller also enqueues
   `input.initialMessage` as `user.message` (key `initial:<UID>`) at first
   Running, so both the `task:<UID>` and `initial:<UID>` messages exist;
-  the harness collapses consecutive identical user messages when it
-  replays the conversation. Each still drives its own turn (replay collapses
-  only the text): with `maxTurns=1` the first wake consumes the limit, so a
-  sync create-session task can time out waiting for its own correlated reply
-  — dispatch dedup that preserves the task correlation is a follow-up.
+  the harness dispatches consecutive identical-text wakes as ONE turn and
+  aliases the duplicates (§11 Wake dedup), so a sync create-session task
+  resolves its reply even at `maxTurns=1`.
 - `interrupt` appends `session.interrupted` (key `interrupt:<UID>`) and sets
   desiredState=Paused (conflict-retried); the harness observes either signal
   mid-turn and cancels the in-flight model call (§11). Gate: Running or Paused
@@ -1317,6 +1315,23 @@ is the test gateway).
   eventId) when text is non-empty. When the response requests tools, a
   `tool.call.planned` event carrying the full outcome lands first (restart
   semantics above). Appends retry with backoff; the idempotency keys dedupe.
+- **Wake dedup**: consecutive identical-text user messages (a create-session
+  task's `task:<UID>` and the controller's `initial:<UID>` enqueue the same
+  prompt) dispatch ONE turn. A duplicate of an already-answered trigger is
+  never driven: the harness appends `user.message.aliased` (internal, key
+  `harness-aliased:<UID>:<dupEventID>`, correlationId = the duplicate's
+  eventId, payload `{aliasOf: drivenEventID}`); the alias marks the duplicate
+  answered on restart and its key dedupes re-appends. Catch-up with both
+  unanswered drives the LAST message (the task correlation wins) and aliases
+  the earlier ones — unless an earlier member holds a resumable stored tool
+  plan: that trigger drives so its remaining tools resume (restart semantics
+  above) and the fresh duplicate aliases to it. The backfill sweep also runs
+  at the turn-limit exit, so a `maxTurns=1` initial wake still aliases a task
+  append that landed mid-turn.
+  Sync waiters follow aliases (chains included, cycle-guarded) to the driven
+  trigger's first correlated reply — the legacy dispatch path never waits
+  here. A duplicate appended only after the harness exited at its limit is
+  not aliased (the run is over); its sync wait times out.
 - **Streaming**: with `harness.streaming.enabled` (default true) the session
   `streamProtocol` overrides the config default and the effective protocol
   must be `sse` (the only enum); the model call is `POST /v1/messages` with

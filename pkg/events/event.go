@@ -38,6 +38,10 @@ const (
 	TypeSessionExpired     = "session.expired"
 
 	TypeUserMessage = "user.message"
+	// TypeUserMessageAliased marks a duplicate wake: correlationId is the
+	// duplicate's eventId, payload {aliasOf} the driven trigger whose reply
+	// answers it; internal visibility only.
+	TypeUserMessageAliased = "user.message.aliased"
 
 	TypeAssistantMessage = "assistant.message"
 	// TypeAssistantDelta is one progressive streaming chunk (payload carries

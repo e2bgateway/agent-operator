@@ -251,12 +251,12 @@ Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
   resumes the turn without a new model call and every POST carries
   `Idempotency-Key: <toolUseId>` (architecture §11), but side-effecting tool
   endpoints must still dedupe on it themselves.
-- **Duplicate wake dispatch**: a create-session task's `task:<UID>` and the
-  controller's `initial:<UID>` enqueues both drive their own turn (replay
-  collapses only the text). With `maxTurns=1` the first wake consumes the
-  limit, so a sync create-session task can time out waiting for its own
-  correlated reply; dispatch dedup preserving the task correlation is a
-  follow-up.
+- **Duplicate wake dispatch**: consecutive identical-text wakes
+  (`initial:<UID>` + `task:<UID>`) now dispatch ONE turn; duplicates get a
+  `user.message.aliased` event and sync waiters follow it to the driven
+  reply, even at `maxTurns=1` (architecture §11 Wake dedup). Residual race:
+  a duplicate appended only after the harness exited at its turn limit is
+  not aliased — the run is over, so its sync wait times out.
 - **Harness config-hash covers secret refs, not their values**: the Pod-roll
   annotation hashes the rendered config, event-api URL, the model API-key
   secret REF (name/key) and the per-tool auth secret refs. Rotating a secret's

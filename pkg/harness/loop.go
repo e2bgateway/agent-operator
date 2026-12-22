@@ -113,6 +113,11 @@ type runState struct {
 	resultIDs   map[string]map[string]bool
 	toolResults map[string]string
 	plans       map[string]turnPlan
+	// Wake-dedup state: the last driven trigger and its text, plus scanned
+	// alias mappings (duplicate eventId → driven eventId).
+	lastTrigger string
+	lastText    string
+	aliases     map[string]string
 }
 
 // markLanded records a correlated assistant reply or tool result.
@@ -255,6 +260,13 @@ func (l *Loop) run(ctx context.Context) error {
 				}
 			}
 			if l.limitsHit(st) || l.expired(st) {
+				// Sweep duplicates that landed during the catch-up turn before
+				// the limit exit: aliasing consumes no turn, so a maxTurns=1
+				// initial wake still resolves a sync task appended mid-turn.
+				if err := l.processReads(ctx, sess, streamKey, st, st.lastSeq); err != nil &&
+					!errors.Is(err, errBudgetExhausted) && ctx.Err() == nil {
+					return err
+				}
 				return l.completeSession(ctx, sess)
 			}
 		}
@@ -299,6 +311,21 @@ func (l *Loop) run(ctx context.Context) error {
 			if ev.Type != events.TypeUserMessage {
 				continue
 			}
+			if text := messageText(ev.Payload); text != "" && text == st.lastText &&
+				st.lastTrigger != "" && st.answered(st.lastTrigger) {
+				// Duplicate wake: alias it to the answered trigger instead of
+				// driving a second turn (sync waiters follow the alias).
+				if err := l.appendAlias(ctx, sess, streamKey, st, ev.EventID, st.lastTrigger); err != nil {
+					if errors.Is(err, errBudgetExhausted) {
+						return l.completeSession(ctx, sess)
+					}
+					if ctx.Err() != nil {
+						return nil
+					}
+					return err
+				}
+				continue
+			}
 			if err := l.turn(ctx, sess, streamKey, st, ev.EventID, ev.Sequence); err != nil {
 				if errors.Is(err, errTurnPaused) {
 					// Resume re-runs catch-up: the interrupted message is
@@ -311,10 +338,10 @@ func (l *Loop) run(ctx context.Context) error {
 				}
 				return err
 			}
-			if l.limitsHit(st) || l.expired(st) {
-				return l.completeSession(ctx, sess)
-			}
-			// Backfill deliveries skipped while the turn was running.
+			st.lastTrigger, st.lastText = ev.EventID, messageText(ev.Payload)
+			// Backfill deliveries skipped while the turn was running BEFORE
+			// the limit exit: duplicates alias even at maxTurns so sync
+			// waiters still resolve; new turns stay limit-gated inside.
 			if err := l.processReads(ctx, sess, streamKey, st, st.lastSeq); err != nil {
 				if errors.Is(err, errTurnPaused) {
 					caughtUp = false
@@ -384,13 +411,13 @@ func (l *Loop) checkState(ctx context.Context, sess *agentv1alpha1.AgentSession)
 	return stateContinue, nil
 }
 
-// processReads drives UNANSWERED user.message events: answered = a correlated
-// reply/result landed AND every planned toolUse has a stored result (§11).
-// Turn counter seeds from harness keys.
+// processReads drives UNANSWERED user.messages: answered = a correlated
+// reply/result/alias landed AND every planned toolUse has a stored result
+// (§11). Identical-text runs dispatch one turn; scanning runs even at limits.
 func (l *Loop) processReads(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState, after int64) error {
 	var pending []events.Event
 	for {
-		if l.limitsHit(st) || l.expired(st) || ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return nil
 		}
 		evs, err := l.Store.Read(ctx, streamKey, after, replayPageSize)
@@ -416,6 +443,9 @@ func (l *Loop) processReads(ctx context.Context, sess *agentv1alpha1.AgentSessio
 						recordResult(st, ev)
 					case events.TypeToolCallPlanned:
 						recordPlan(st, ev)
+					case events.TypeUserMessageAliased:
+						st.markLanded(ev.CorrelationID)
+						recordAlias(st, ev)
 					}
 				}
 			}
@@ -427,9 +457,41 @@ func (l *Loop) processReads(ctx context.Context, sess *agentv1alpha1.AgentSessio
 			break
 		}
 	}
-	for _, ev := range pending {
+	for i := 0; i < len(pending); i++ {
+		ev := pending[i]
+		text := messageText(ev.Payload)
+		// Consecutive identical-text run (the replaySeq collapse rule): one
+		// turn per run, the other members alias to the driven trigger.
+		j := i
+		for text != "" && j+1 < len(pending) && messageText(pending[j+1].Payload) == text {
+			j++
+		}
+		if j > i {
+			if err := l.dispatchRun(ctx, sess, streamKey, st, pending[i:j+1]); err != nil {
+				if errors.Is(err, errTurnPaused) {
+					return err
+				}
+				if errors.Is(err, errBudgetExhausted) || ctx.Err() != nil {
+					return nil // the caller's expired check completes gracefully
+				}
+				return err
+			}
+			i = j
+			continue
+		}
 		if st.answered(ev.EventID) {
+			st.lastTrigger, st.lastText = ev.EventID, text
 			continue // the turn's reply and every planned tool result landed
+		}
+		if text != "" && text == st.lastText && st.lastTrigger != "" && st.answered(st.lastTrigger) {
+			// Duplicate of the last driven trigger (backfill after a live turn).
+			if err := l.appendAlias(ctx, sess, streamKey, st, ev.EventID, st.lastTrigger); err != nil {
+				if errors.Is(err, errBudgetExhausted) {
+					return nil // the caller's expired check completes gracefully
+				}
+				return err
+			}
+			continue
 		}
 		if l.limitsHit(st) || l.expired(st) || ctx.Err() != nil {
 			return nil
@@ -443,8 +505,95 @@ func (l *Loop) processReads(ctx context.Context, sess *agentv1alpha1.AgentSessio
 			}
 			return err
 		}
+		st.lastTrigger, st.lastText = ev.EventID, text
 	}
 	return nil
+}
+
+// dispatchRun drives one identical-text run: the driver is the last member
+// with a real answer, else a resumable stored-plan holder, else an in-run
+// alias target, else the LAST. Other unanswered members alias to it.
+func (l *Loop) dispatchRun(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState, run []events.Event) error {
+	driver := run[len(run)-1]
+	realAnswered := false
+	for _, m := range run {
+		if st.answered(m.EventID) && st.aliases[m.EventID] == "" {
+			driver, realAnswered = m, true
+		}
+	}
+	if !realAnswered {
+		// A resumable stored plan outranks a fresh duplicate: drive-last would
+		// orphan the crashed trigger's remaining tools (T7 crash window).
+		planned := false
+		for _, m := range run {
+			if p, ok := st.plans[m.EventID]; ok && p.turn == st.turns && !st.answered(m.EventID) {
+				driver, planned = m, true
+			}
+		}
+		if !planned {
+			inRun := make(map[string]events.Event, len(run))
+			for _, m := range run {
+				inRun[m.EventID] = m
+			}
+			for _, m := range run {
+				if t, ok := inRun[st.aliases[m.EventID]]; ok {
+					driver = t
+				}
+			}
+		}
+	}
+	for _, m := range run {
+		if m.EventID == driver.EventID || st.answered(m.EventID) {
+			continue
+		}
+		if err := l.appendAlias(ctx, sess, streamKey, st, m.EventID, driver.EventID); err != nil {
+			return err
+		}
+	}
+	st.lastTrigger, st.lastText = driver.EventID, messageText(run[0].Payload)
+	if st.answered(driver.EventID) {
+		return nil
+	}
+	if l.limitsHit(st) || l.expired(st) || ctx.Err() != nil {
+		return nil
+	}
+	return l.turn(ctx, sess, streamKey, st, driver.EventID, driver.Sequence)
+}
+
+// appendAlias records a duplicate wake: correlationId = the duplicate's
+// eventId, payload {aliasOf} = the driven trigger whose reply answers it.
+// The per-duplicate key dedupes across restarts.
+func (l *Loop) appendAlias(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState, dupID, drivenID string) error {
+	if err := l.appendWithRetry(ctx, sess, streamKey, "harness-aliased:"+string(sess.UID)+":"+dupID, events.Event{
+		Type:          events.TypeUserMessageAliased,
+		Producer:      producer,
+		CorrelationID: dupID,
+		Visibility:    events.VisibilityInternal,
+		Payload:       l.payload(map[string]string{"aliasOf": drivenID}),
+	}, false); err != nil {
+		return err
+	}
+	st.markLanded(dupID)
+	if st.aliases == nil {
+		st.aliases = make(map[string]string)
+	}
+	st.aliases[dupID] = drivenID
+	return nil
+}
+
+// recordAlias stores a scanned user.message.aliased mapping for the
+// drive-last decision on restart.
+func recordAlias(st *runState, ev events.Event) {
+	var p struct {
+		AliasOf string `json:"aliasOf"`
+	}
+	if err := json.Unmarshal(ev.Payload, &p); err != nil || p.AliasOf == "" {
+		return
+	}
+	if st.aliases == nil {
+		st.aliases = make(map[string]string)
+	}
+	st.aliases[ev.CorrelationID] = p.AliasOf
 }
 
 // turnFromKey extracts the turn number from a turn-bearing harness idempotency
