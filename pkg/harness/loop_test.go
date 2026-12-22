@@ -1024,6 +1024,50 @@ func TestReplaySeqTriggersFollowCollapse(t *testing.T) {
 		"trigger indices map to the collapsed message list")
 }
 
+// A checkpoint taken before the pair's alias backfill retains BOTH user
+// messages; replay must suppress the aliased prefix entry by trigger ID (not
+// text) while the driven trigger keeps its joined reply.
+func TestReplaySuppressesAliasedPrefixTrigger(t *testing.T) {
+	f := newLoopFixture(t)
+	for range 5 {
+		_, err := f.store.Append(context.Background(), testStreamKey, events.Event{
+			Type: events.TypeHarnessStarted, Producer: producer, Visibility: events.VisibilityInternal,
+		})
+		require.NoError(t, err)
+	}
+	l := f.loop(Config{})
+	conv := []modeladapter.Message{
+		{Role: "user", Content: "hi"},
+		{Role: "assistant", Content: "r1"},
+		{Role: "user", Content: "hi"},
+	}
+	st := &runState{
+		conv:        conv,
+		convBase:    5,
+		convThreads: map[string]int{"ev-driven": 0, "ev-dup": 2},
+		aliases:     map[string]string{"ev-dup": "ev-driven"},
+	}
+	msgs, seq, triggers, err := l.replaySeq(context.Background(), testStreamKey, st, 0)
+	require.NoError(t, err)
+	require.Equal(t, int64(5), seq)
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "hi"},
+		{Role: "assistant", Content: "r1"},
+	}, msgs, "the aliased prefix duplicate drops out; the driven reply stays attached")
+	require.Equal(t, []TriggerRef{{Index: 0, EventID: "ev-driven"}}, triggers,
+		"the suppressed duplicate must not appear in checkpoint trigger metadata")
+
+	// Independent same-text messages (distinct IDs, no alias) keep both entries.
+	msgs, _, triggers, err = l.replaySeq(context.Background(), testStreamKey, &runState{
+		conv:        conv,
+		convBase:    5,
+		convThreads: map[string]int{"ev-a": 0, "ev-b": 2},
+	}, 0)
+	require.NoError(t, err)
+	require.Equal(t, conv, msgs, "unaliased same-text prefix messages stay distinct")
+	require.Equal(t, []TriggerRef{{Index: 0, EventID: "ev-a"}, {Index: 2, EventID: "ev-b"}}, triggers)
+}
+
 // TestReplayBoundedToTrigger: a turn's replay stops at its triggering message —
 // a later unanswered user message is excluded from the current turn's context
 // (it still gets its own turn), while the recovered prefix is preserved.

@@ -17,6 +17,7 @@ package harness
 import (
 	"context"
 	"encoding/json"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -353,6 +354,65 @@ func TestRecoverSkipsTerminalSession(t *testing.T) {
 	require.ErrorIs(t, err, errStopped)
 	require.Empty(t, f.eventsOfType(t, events.TypeHarnessRecovered), "terminal session records no recovery")
 	require.Less(t, time.Since(start), time.Second, "no backoff sleep for a terminal session")
+}
+
+// CheckpointEveryTurns=1 snapshots the create-session pair BEFORE the
+// post-turn alias backfill, so the checkpoint retains both user messages.
+// After restart the rebuilt alias must suppress the duplicate in the
+// recovered prefix: the next model request carries ONE user message for the pair.
+func TestRestartSuppressesAliasedPairFromCheckpoint(t *testing.T) {
+	f := newLoopFixture(t, mockllm.Script{Text: "r1"}, mockllm.Script{Text: "r2"})
+	gate := newGatedLLM(f.llm)
+	srv := httptest.NewServer(gate)
+	t.Cleanup(srv.Close)
+	t.Cleanup(gate.unblock) // LIFO: release before Close so Close never waits on a gated call
+	l := f.loop(Config{Harness: Limits{CheckpointEveryTurns: 1}})
+	l.Adapter = &modeladapter.Client{Endpoint: srv.URL, Model: "test-model"}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- l.Run(ctx) }()
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeHarnessStarted)) == 1 })
+	f.appendKeyedUser(t, "initial:uid-s1", "", "hello world")
+
+	waitFor(t, func() bool { return gate.arrived.Load() == 1 })
+	f.appendKeyedUser(t, "task:uid-t1", "t1", "hello world")
+	gate.unblock()
+	// The checkpoint lands inside the turn; the alias only in post-turn backfill.
+	waitFor(t, func() bool {
+		cp := f.checkpoint(t)
+		return cp != nil && cp.CheckpointID == harnessCheckpointID("uid-s1", 1) &&
+			len(f.eventsOfType(t, events.TypeUserMessageAliased)) == 1
+	})
+	cancel()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not exit after cancel")
+	}
+	f.setDesiredState(t, agentv1alpha1.DesiredStateRunning)
+
+	// The checkpoint retained both user messages of the pair (pre-backfill).
+	var cs conversationState
+	require.NoError(t, json.Unmarshal(f.checkpoint(t).State, &cs))
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "hello world"},
+		{Role: "assistant", Content: "r1"},
+		{Role: "user", Content: "hello world"},
+	}, cs.Messages)
+
+	t2 := f.appendKeyedUser(t, "task:uid-t2", "t2", "hello world")
+	f.run(t, f.loop(Config{Harness: Limits{MaxTurns: 2}}))
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 2 })
+	msgs := f.eventsOfType(t, events.TypeAssistantMessage)
+	require.Equal(t, t2, msgs[1].CorrelationID)
+	reqs := f.llm.Requests()
+	require.Len(t, reqs, 2)
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "hello world"},
+		{Role: "assistant", Content: "r1"},
+		{Role: "user", Content: "hello world"},
+	}, reqs[1].Messages, "the recovered prefix carries ONE user message for the aliased pair")
 }
 
 func TestRecoveryBackoffDelay(t *testing.T) {

@@ -870,7 +870,7 @@ func (l *Loop) replay(ctx context.Context, streamKey string, st *runState, upTo 
 // replayed) and returns the highest sequence covered plus the trigger mapping
 // of the collapsed list. upTo > 0 bounds context to the trigger message; 0 is unbounded.
 func (l *Loop) replaySeq(ctx context.Context, streamKey string, st *runState, upTo int64) ([]modeladapter.Message, int64, []TriggerRef, error) {
-	entries, threads := prefixEntries(st.conv, st.convThreads)
+	entries, threads := prefixEntries(st.conv, st.convThreads, st.aliases)
 	excluded := make(map[string]bool)
 	after := st.convBase
 	maxSeq := st.convBase
@@ -937,8 +937,8 @@ func (l *Loop) replaySeq(ctx context.Context, streamKey string, st *runState, up
 
 // prefixEntries regroups the flat recovered prefix into replay entries (a
 // user message leads an entry; assistants join a user-led entry or stand
-// alone) and remaps trigger indices from message positions to entry positions.
-func prefixEntries(conv []modeladapter.Message, convThreads map[string]int) ([][]modeladapter.Message, map[string]int) {
+// alone), drops entries led by aliased triggers and remaps trigger indices.
+func prefixEntries(conv []modeladapter.Message, convThreads map[string]int, aliases map[string]string) ([][]modeladapter.Message, map[string]int) {
 	var entries [][]modeladapter.Message
 	entryOf := make(map[int]int)
 	flat := 0
@@ -952,13 +952,37 @@ func prefixEntries(conv []modeladapter.Message, convThreads map[string]int) ([][
 		}
 		flat++
 	}
+	// A checkpoint taken before the pair's alias backfill retains both user
+	// messages; suppress the aliased duplicate by trigger ID, never by text.
+	suppressed := make(map[int]bool)
 	threads := make(map[string]int, len(convThreads))
 	for id, idx := range convThreads {
-		if ei, ok := entryOf[idx]; ok {
-			threads[id] = ei
+		ei, ok := entryOf[idx]
+		if !ok {
+			continue
 		}
+		if aliases[id] != "" {
+			suppressed[ei] = true
+			continue
+		}
+		threads[id] = ei
 	}
-	return entries, threads
+	if len(suppressed) == 0 {
+		return entries, threads
+	}
+	remap := make(map[int]int, len(entries))
+	kept := make([][]modeladapter.Message, 0, len(entries))
+	for i, e := range entries {
+		if suppressed[i] {
+			continue
+		}
+		remap[i] = len(kept)
+		kept = append(kept, e)
+	}
+	for id, ei := range threads {
+		threads[id] = remap[ei]
+	}
+	return kept, threads
 }
 
 // messageText extracts text from a {"message":...} or {"prompt":...} payload.
