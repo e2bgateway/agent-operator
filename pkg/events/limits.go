@@ -66,7 +66,9 @@ type payloadRef struct {
 // removes parent files. Read/Get/GetCheckpoint/GetLatestCheckpointByPrefix/
 // Subscribe resolve genuine offload stubs server-side (best-effort: a dangling
 // ref returns the raw stub with a warning), so remote consumers need no
-// ObjectStore access; inline payloads pass through unchanged. DeleteOlderThan
+// ObjectStore access; inline payloads pass through unchanged. Read bounds the
+// aggregate resolved bytes per page (maxResolvedPageBytes): a short page is a
+// budget cut, not end-of-stream — consumers page until empty. DeleteOlderThan
 // removes offloaded objects with their deleted events; retention collection,
 // orphan cleanup, pruned-checkpoint cleanup and the checkpoint ownership veto
 // keep reading raw stubs from the inner store.
@@ -211,17 +213,32 @@ func (s *LimitingStore) DeleteOlderThan(ctx context.Context, sessionID string, c
 	return deleted, nil
 }
 
+// maxResolvedPageBytes bounds the aggregate resolved payload bytes per Read
+// page (the event-api container has 512 MiB). The first event always resolves
+// so pagination progresses; consumers must page until an EMPTY page.
+const maxResolvedPageBytes = 32 << 20
+
 // Read implements EventStore. Genuine offload stubs are resolved server-side
-// per event; inline payloads and lookalikes pass through unchanged.
+// per event, bounded by maxResolvedPageBytes per page: a short page is a
+// budget cut, NOT end-of-stream. Inline payloads and lookalikes pass through.
 func (s *LimitingStore) Read(ctx context.Context, sessionID string, afterSequence int64, limit int) ([]Event, error) {
 	page, err := s.inner.Read(ctx, sessionID, afterSequence, limit)
 	if err != nil {
 		return nil, err
 	}
+	var resolved int
 	for i := range page {
-		if ref, ok := eventOffloadRef(sessionID, page[i].EventID, page[i].Payload); ok {
-			page[i].Payload = s.resolveRef(ctx, sessionID, ref, page[i].Payload)
+		ref, ok := eventOffloadRef(sessionID, page[i].EventID, page[i].Payload)
+		if !ok {
+			continue
 		}
+		// Stop before an offload that would exceed the budget, but always
+		// resolve the page's first event so pagination keeps progressing.
+		if i > 0 && resolved+ref.Size > maxResolvedPageBytes {
+			return page[:i], nil
+		}
+		page[i].Payload = s.resolveRef(ctx, sessionID, ref, page[i].Payload)
+		resolved += len(page[i].Payload)
 	}
 	return page, nil
 }

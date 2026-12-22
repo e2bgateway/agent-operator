@@ -2092,3 +2092,70 @@ func TestLimitingStoreCheckpointVetoRequiresGenuineStub(t *testing.T) {
 		})
 	}
 }
+
+// TestLimitingStoreReadBoundsResolvedPageBytes: a page whose resolved payloads
+// exceed the aggregate byte budget returns a bounded prefix (never GBs of
+// materialized payloads), and paging past the prefix drains the remaining
+// events — a short page is NOT end-of-stream.
+func TestLimitingStoreReadBoundsResolvedPageBytes(t *testing.T) {
+	objects := NewFilesystemObjectStore(t.TempDir())
+	s := NewLimitingStore(NewMemoryStore(), objects, 64)
+	ctx := context.Background()
+
+	// 6 x 6 MiB offloaded payloads: 5 fit the 32 MiB budget, the 6th does not.
+	big := json.RawMessage(`{"data":"` + strings.Repeat("x", 6<<20) + `"}`)
+	var ids []string
+	for range 6 {
+		id, err := s.Append(ctx, "s1", Event{Type: TypeToolCallResult, Payload: big})
+		require.NoError(t, err)
+		ids = append(ids, id)
+	}
+	inline := json.RawMessage(`{"text":"tail"}`)
+	tailID, err := s.Append(ctx, "s1", Event{Type: TypeUserMessage, Payload: inline})
+	require.NoError(t, err)
+
+	page, err := s.Read(ctx, "s1", 0, 0)
+	require.NoError(t, err)
+	require.Len(t, page, 5, "a page exceeding the byte budget must return a bounded prefix")
+	var total int
+	for _, ev := range page {
+		assert.NotContains(t, string(ev.Payload), "$ref", "the prefix must be fully resolved")
+		total += len(ev.Payload)
+	}
+	assert.LessOrEqual(t, total, 32<<20, "aggregate resolved bytes must stay within the budget")
+
+	rest, err := s.Read(ctx, "s1", page[len(page)-1].Sequence, 0)
+	require.NoError(t, err)
+	require.Len(t, rest, 2, "paging past the bounded prefix must drain the remaining events")
+	assert.Equal(t, ids[5], rest[0].EventID)
+	assert.NotContains(t, string(rest[0].Payload), "$ref")
+	assert.Equal(t, tailID, rest[1].EventID)
+	assert.Equal(t, string(inline), string(rest[1].Payload), "inline payloads pass through unchanged")
+
+	empty, err := s.Read(ctx, "s1", rest[len(rest)-1].Sequence, 0)
+	require.NoError(t, err)
+	assert.Empty(t, empty, "only a truly empty page is end-of-stream")
+}
+
+// TestLimitingStoreReadResolvesOversizedFirstEvent: a single event larger than
+// the whole page budget still resolves — the budget must never return an empty
+// page over a non-empty inner page, or pagination could not progress.
+func TestLimitingStoreReadResolvesOversizedFirstEvent(t *testing.T) {
+	objects := NewFilesystemObjectStore(t.TempDir())
+	s := NewLimitingStore(NewMemoryStore(), objects, 64)
+	ctx := context.Background()
+
+	huge := json.RawMessage(`{"data":"` + strings.Repeat("x", 33<<20) + `"}`)
+	id, err := s.Append(ctx, "s1", Event{Type: TypeToolCallResult, Payload: huge})
+	require.NoError(t, err)
+
+	page, err := s.Read(ctx, "s1", 0, 0)
+	require.NoError(t, err)
+	require.Len(t, page, 1, "the first event always resolves so pagination progresses")
+	assert.Equal(t, id, page[0].EventID)
+	assert.NotContains(t, string(page[0].Payload), "$ref")
+
+	empty, err := s.Read(ctx, "s1", page[0].Sequence, 0)
+	require.NoError(t, err)
+	assert.Empty(t, empty)
+}

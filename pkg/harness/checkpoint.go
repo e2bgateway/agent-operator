@@ -240,9 +240,8 @@ func (l *Loop) recoveryAttempts(ctx context.Context, streamKey string, since int
 				n++
 			}
 		}
-		if len(evs) < replayPageSize {
-			break
-		}
+		// No short-page break: a byte-bounded page is not end-of-stream;
+		// the empty-page check above ends the scan.
 	}
 	return n, nil
 }

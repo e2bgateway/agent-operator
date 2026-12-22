@@ -1121,3 +1121,83 @@ func TestValidNamespaceAndSession(t *testing.T) {
 		})
 	}
 }
+
+// shortPageStore caps Read pages, simulating the LimitingStore's byte-bounded
+// resolved pages: a short page is a budget cut, NOT end-of-stream.
+type shortPageStore struct {
+	*droppingStore
+	pageCap int
+}
+
+func (s *shortPageStore) Read(ctx context.Context, sessionID string, after int64, limit int) ([]Event, error) {
+	if limit <= 0 || limit > s.pageCap {
+		limit = s.pageCap
+	}
+	return s.droppingStore.Read(ctx, sessionID, after, limit)
+}
+
+// TestAPIStreamReplayDrainsShortPages: the SSE backlog replay must keep paging
+// until a truly EMPTY page — a byte-bounded short page must not end replay
+// early (Subscribe skips here, so only the replay loop can deliver 3..5).
+func TestAPIStreamReplayDrainsShortPages(t *testing.T) {
+	mem := NewMemoryStore()
+	store := &shortPageStore{
+		droppingStore: &droppingStore{MemoryStore: mem, drop: map[int64]bool{3: true, 4: true, 5: true}},
+		pageCap:       2,
+	}
+	srv := httptest.NewServer(NewHandler(store))
+	t.Cleanup(srv.Close)
+
+	ids := make([]string, 5)
+	for i := range ids {
+		id, seq := appendEvent(t, srv.URL, "s1", "ns1", fmt.Sprintf("m%d", i+1))
+		require.Equal(t, int64(i+1), seq)
+		ids[i] = id
+	}
+
+	resp, cancel := openStream(t, srv.URL, "s1", "namespace=ns1&afterSequence=0")
+	defer func() {
+		cancel()
+		_ = resp.Body.Close()
+	}()
+	frames := scanSSE(resp.Body)
+	for i, id := range ids {
+		assertSSEEvent(t, nextSSE(t, frames), int64(i+1), id)
+	}
+}
+
+// TestAPIStreamGapBackfillDrainsShortPages: the live-gap self-heal must also
+// page until empty — a byte-bounded short gap page must not drop the rest of
+// the gap before the live frame is emitted.
+func TestAPIStreamGapBackfillDrainsShortPages(t *testing.T) {
+	mem := NewMemoryStore()
+	drop := make(map[int64]bool)
+	for seq := int64(2); seq <= 6; seq++ {
+		drop[seq] = true
+	}
+	store := &shortPageStore{
+		droppingStore: &droppingStore{MemoryStore: mem, drop: drop},
+		pageCap:       2,
+	}
+	srv := httptest.NewServer(NewHandler(store))
+	t.Cleanup(srv.Close)
+
+	resp, cancel := openStream(t, srv.URL, "s1", "namespace=ns1&afterSequence=0")
+	defer func() {
+		cancel()
+		_ = resp.Body.Close()
+	}()
+	frames := scanSSE(resp.Body)
+
+	ids := make([]string, 7)
+	for i := range ids {
+		id, seq := appendEvent(t, srv.URL, "s1", "ns1", fmt.Sprintf("m%d", i+1))
+		require.Equal(t, int64(i+1), seq)
+		ids[i] = id
+	}
+	// Subscribe drops 2..6; the handler must backfill them via capped Read
+	// pages before emitting the live frame 7, in order and without duplicates.
+	for i, id := range ids {
+		assertSSEEvent(t, nextSSE(t, frames), int64(i+1), id)
+	}
+}

@@ -668,3 +668,49 @@ func TestValidationErrorsSurface(t *testing.T) {
 	require.Contains(t, err.Error(), "400")
 	require.Contains(t, err.Error(), "segment")
 }
+
+// TestStreamEventsNearCapResolvedPayload: a server-side-resolved payload near
+// the 8 MiB POST body budget plus the event envelope exceeds 8 MiB on the
+// wire — the SSE scanner must carry the frame (envelope headroom, same sizing
+// as HTTPStore), and the unary read path carries the same payload uncapped.
+func TestStreamEventsNearCapResolvedPayload(t *testing.T) {
+	payload := json.RawMessage(`{"data":"` + strings.Repeat("x", (8<<20)-40) + `"}`)
+	ev := Event{EventID: "evt_big", SessionID: "s1", Sequence: 1, Type: "tool.call.result", Payload: payload}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/sessions/{session}/events", func(w http.ResponseWriter, _ *http.Request) {
+		writeTestJSON(w, http.StatusOK, map[string]any{"events": []Event{ev}})
+	})
+	mux.HandleFunc("GET /v1/sessions/{session}/stream", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		data, _ := json.Marshal(ev)
+		_, _ = fmt.Fprintf(w, "id: 1\ndata: %s\n\n", data)
+		flusher.Flush()
+		<-r.Context().Done() // keep the stream open until the client leaves
+	})
+	srv := newFakeEventAPI(t, mux)
+	c := NewClientFromInterfaces(fake.NewSimpleClientset(), srv.URL)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	evCh, errCh := c.StreamEvents(ctx, "default", "s1", 0)
+	select {
+	case got := <-evCh:
+		require.Equal(t, "evt_big", got.EventID)
+		require.Equal(t, string(payload), string(got.Payload), "the near-cap resolved payload must survive SSE framing")
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the near-cap streamed event")
+	}
+
+	evs, err := c.ReadEvents(ctx, "default", "s1", 0, 100)
+	require.NoError(t, err)
+	require.Len(t, evs, 1)
+	require.Equal(t, string(payload), string(evs[0].Payload), "unary reads must carry the resolved payload uncapped")
+
+	cancel()
+	for range evCh {
+	}
+	for range errCh {
+	}
+}

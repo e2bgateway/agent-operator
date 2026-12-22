@@ -41,8 +41,10 @@ const (
 	// streamBuffer sizes the StreamEvents channels; deliveries to a full
 	// event buffer are skipped (backfill via ReadEvents).
 	streamBuffer = 64
-	// maxFrameBytes caps a single SSE frame.
-	maxFrameBytes = 8 << 20
+	// maxFrameBytes caps a single SSE frame: a server-side-resolved payload
+	// can fill the 8 MiB POST body budget and the event envelope adds overhead
+	// — 64 KiB headroom keeps near-cap frames scannable (same as HTTPStore).
+	maxFrameBytes = 8<<20 + 64<<10
 	// SSE reconnect backoff: 250ms base, doubling per consecutive failure,
 	// capped at 5s, with half-jitter; a connection that delivered any frame
 	// (data or heartbeat comment) resets the delay.
@@ -101,7 +103,8 @@ func (c *Client) ReadEvents(ctx context.Context, ns, session string, afterSequen
 }
 
 // ReadPage reads one page and exposes nextAfterSequence for pagination
-// past fully-filtered pages. ReadEvents stays unchanged.
+// past fully-filtered pages. A short page may be a server-side byte-budget
+// cut, not end-of-stream: page until an empty page. ReadEvents stays unchanged.
 func (c *Client) ReadPage(ctx context.Context, ns, session string, afterSequence int64, limit int, opts ...ReadOption) (EventPage, error) {
 	var o readOptions
 	for _, opt := range opts {

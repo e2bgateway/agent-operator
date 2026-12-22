@@ -299,7 +299,9 @@ func (r *AgentTaskReconciler) syncTrigger(ctx context.Context, t *agentv1alpha1.
 				return ev, nil
 			}
 		}
-		if len(evs) < 1000 {
+		// A short page may be a byte-bounded cut, not end-of-stream: only a
+		// truly empty page ends the scan.
+		if len(evs) == 0 {
 			return nil, nil
 		}
 	}
@@ -348,7 +350,9 @@ func (r *AgentTaskReconciler) findReplyFor(ctx context.Context, sess *agentv1alp
 				}
 			}
 		}
-		if len(evs) < 1000 {
+		// A short page may be a byte-bounded cut, not end-of-stream: only a
+		// truly empty page ends the scan.
+		if len(evs) == 0 {
 			return nil, "", nil
 		}
 	}

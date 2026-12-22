@@ -453,9 +453,8 @@ func (l *Loop) processReads(ctx context.Context, sess *agentv1alpha1.AgentSessio
 				pending = append(pending, ev)
 			}
 		}
-		if len(evs) < replayPageSize {
-			break
-		}
+		// No short-page break: a byte-bounded page is not end-of-stream;
+		// the empty-page check above ends the scan.
 	}
 	for i := 0; i < len(pending); i++ {
 		ev := pending[i]
@@ -888,9 +887,8 @@ func (l *Loop) replaySeq(ctx context.Context, streamKey string, st *runState, up
 				}
 			}
 		}
-		if len(evs) < replayPageSize {
-			break
-		}
+		// No short-page break: a byte-bounded page is not end-of-stream;
+		// the empty-page check above ends the replay.
 	}
 	entryID := make(map[int]string, len(threads))
 	for id, idx := range threads {

@@ -913,9 +913,15 @@ lookalikes pass through unchanged. Resolution is best-effort: a dangling ref
 (retention race) or object-fetch failure returns the raw stub with a warning,
 never a failed read (harness recovery treats an unparseable stub as corrupt
 and starts fresh). Retention collection, orphan cleanup and the checkpoint
-ownership veto keep reading raw stubs from the inner store. The SSE client
-scanner allows 8 MiB + 64 KiB per line: a resolved payload near the POST body
-cap plus the event envelope must fit.
+ownership veto keep reading raw stubs from the inner store. `Read` bounds the
+aggregate resolved payload bytes per page (32 MiB — a 1000-event page of
+near-cap payloads must not OOM the 512 MiB event-api container): it returns
+the resolved prefix up to the budget, always resolving at least the first
+event so pagination progresses. A short page is a budget cut, NOT
+end-of-stream — pagination consumers (SSE replay and gap backfill, harness
+replay/scans, task sync scans, SDK `ReadPage`) page until a truly empty page.
+Both SSE client scanners (HTTPStore and SDK) allow 8 MiB + 64 KiB per line: a
+resolved payload near the POST body cap plus the event envelope must fit.
 
 `DeleteOlderThan` collects the `$ref` keys of doomed events via paged Read
 before delegating the delete (stubs validated against the offload invariant:
