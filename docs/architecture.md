@@ -1017,7 +1017,11 @@ boundary. Pods carrying the configured operator label
 in the configured peer namespace (the operator's own POD_NAMESPACE, which
 may differ from `--event-api-namespace`), plus platform-harness pods
 (`app.kubernetes.io/name=agent-harness`) in any session namespace, may reach
-the listen port/TCP. kind >= v0.24 enforces NetworkPolicies by default
+the listen port/TCP. The harness peer is a declared coarse boundary: the
+label is self-assignable and the peer's NamespaceSelector is empty, so any
+Pod cluster-wide carrying it is admitted — the NP is a network guardrail,
+not authentication; session-scoped capability tokens arrive in Phase 4.
+kind >= v0.24 enforces NetworkPolicies by default
 (kube-network-policies in kindnet); kubectl/client-go port-forward traverses
 the kubelet and is unaffected by this NP. External clients need port-forward
 until Phase 4.
@@ -1257,23 +1261,31 @@ is the test gateway).
   closes the pre-tool crash window: restart resumes the stored outcome
   without a new model call, re-appends assistant/thinking (per-turn keys
   dedupe), skips tools whose results already landed (the stored payload feeds
-  the model) and executes the rest. A started tool with no stored result is
-  re-POSTed — the post-POST window stays at-least-once — but every tool POST
-  (REST and MCP) carries `Idempotency-Key: <toolUseId>`, a durable invocation
-  identity endpoints can dedupe on; side-effecting endpoints still need their
-  own idempotency protection. `maxToolCalls` stays per wake: skipped resume
+  the model) and executes the rest. Result reconstruction is verbatim except
+  a bare JSON-string result (e.g. a tool returning `"hello"`): the stored
+  form is ambiguous between raw JSON and escaped text, so it reconstructs
+  unquoted, diverging from the live feedback; JSON-object results (the
+  convention) and error strings reconstruct exactly. A started tool with no
+  stored result is re-POSTed — the post-POST window stays at-least-once —
+  but every tool POST (REST and MCP) carries `Idempotency-Key: <toolUseId>`,
+  a durable invocation identity endpoints can dedupe on; side-effecting
+  endpoints still need their own idempotency protection. `maxToolCalls` stays per wake: skipped resume
   tools never count, newly executed ones count fresh. Replay keeps
   correlated replies attached to their triggering message even when a newer
   user message arrived mid-turn; a turn's replay is bounded at its triggering
   message, so a later unanswered user message (and its reply) is excluded from
   the current turn's context — it still gets its own turn — while checkpoint
-  snapshots replay the full stream unbounded. Across a checkpoint prefix boundary, replies
-  correlated to a PREFIX user message land at the tail (the prefix carries
-  no EventIDs to re-attach the thread).
+  snapshots replay the full stream unbounded. Checkpoints carry optional
+  trigger metadata (collapsed user-message index → triggering EventID);
+  recovery seeds the replay thread map from it, so replies correlated to a
+  prefix user message attach at the prefix position. Absent metadata (a
+  legacy checkpoint) keeps the tail placement; invalid metadata starts
+  fresh.
 - **Checkpoints + recovery** (`checkpoint.go`): every
   `harness.checkpointEveryTurns` model turns the loop snapshots the full
-  conversation (`[]modeladapter.Message` + turn count + covered sequence) via
-  `CreateCheckpoint` under `harness_<UID>_<turn>` and emits
+  conversation (`[]modeladapter.Message` + turn count + covered sequence +
+  optional trigger metadata) via `CreateCheckpoint` under
+  `harness_<UID>_<turn>` and emits
   `harness.checkpointed` (internal, key `harness-checkpointed:<UID>:<turn>`).
   On startup with `harness.recovery.enabled` (default true) it reads the
   latest keyed `harness_` checkpoint (`GetLatestCheckpointByPrefix`), separate
@@ -1288,10 +1300,11 @@ is the test gateway).
   legacy latest (maybe an anchor); the `harness_` ID guard rejects it and
   recovery fresh-starts — today's behavior, a safe degradation. An unreadable or
   invalid checkpoint state (bad JSON, negative turns/sequence, state/checkpoint
-  sequence mismatch, turns without messages) logs and starts fresh too — the
-  slot is client-writable, so corruption never wedges the session. A terminal
-  session skips recovery entirely (no backoff, no `harness.recovered`). Recovery
-  attempts are counted from `harness.recovered` events after the checkpoint's
+  sequence mismatch, turns without messages, invalid trigger metadata) logs
+  and starts fresh too — the slot is client-writable, so corruption never
+  wedges the session. A terminal session skips recovery entirely (no backoff,
+  no `harness.recovered`). Recovery attempts are counted from
+  `harness.recovered` events after the checkpoint's
   sequence (the current crash loop only): a healthy recovery followed by a
   new checkpoint resets the budget, and the checkpoint sequence in the
   recovered-event key keeps the new loop's events from deduping against the

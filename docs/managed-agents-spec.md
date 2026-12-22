@@ -209,7 +209,10 @@ The selection semantics are carried by additive fields:
 
 `spec.image` is optional since Phase 3: a spec-level CEL rule requires at
 least one of non-empty image or harness (`image: ""` without harness is
-rejected). Legacy image-only objects validate and render unchanged.
+rejected). The narrowing is intentional: an empty image without a harness
+is pathological (the operator has no workload to run), so the rule is
+deliberately stricter than plain image-optionality. Legacy image-only
+objects validate and render unchanged.
 Removing `spec.image` from an image+harness agent deletes the orphaned
 runtime StatefulSet/Services/PVC; harness config and revisions stay.
 
@@ -333,9 +336,11 @@ Binding rules (each pinned by envtest):
   cadence in the terminal short-circuit (gated on the terminal append
   landing, which anchors the stream) and on Paused steady-state
   re-publishes. Best-effort: failure never demotes the phase;
-  Events==nil/legacy skips it. The harness shares the latest-wins slot with
-  conversation-state checkpoints (`checkpointEveryTurns`,
-  `harness_<UID>_<turn>`); recovery reads only `harness_` IDs (architecture §11).
+  Events==nil/legacy skips it. Harness conversation-state checkpoints
+  (`checkpointEveryTurns`, `harness_<UID>_<turn>`) also update the legacy
+  slot but live in a separate keyed history; recovery reads the latest
+  keyed `harness_` write by prefix, so a later lifecycle anchor never
+  supersedes it (architecture §11).
 - **Watches**: ManagedAgent/AgentEnvironment changes map to referencing
   event-mode sessions, so reference loss is observed immediately;
   AgentRuntime changes re-reconcile sessions whose runtimeRef names the
@@ -360,14 +365,17 @@ Source: `pkg/events` (model `event.go`, contract `store.go`, adapters
   produced on runtimeRef task success when the runtime still resolves
   (§3, best-effort post-success) and by the platform harness
   (`pkg/harness`), which also produces assistant.thinking.started/completed,
-  assistant.delta (streaming chunks), tool.call.started/result and
-  harness.started (internal).
-- **Contract**: eight methods — Append, AppendIfAbsent, Read, Get,
-  CreateCheckpoint, GetCheckpoint, Subscribe, DeleteOlderThan. Sequences
-  monotonic per session from 1; a non-empty idempotencyKey makes Append
+  assistant.delta (streaming chunks), tool.call.planned/started/result,
+  user.message.aliased (wake dedup) and harness.started (internal).
+- **Contract**: nine methods — Append, AppendIfAbsent, Read, Get,
+  CreateCheckpoint, GetCheckpoint, GetLatestCheckpointByPrefix, Subscribe,
+  DeleteOlderThan. Sequences monotonic per session from 1; a non-empty
+  idempotencyKey makes Append
   idempotent too (hit → existing EventID); caller-set EventID reuse →
   ErrDuplicateEventID; Read defaults 100 / caps 1000; Get → ErrEventNotFound;
-  checkpoints latest-wins, absent → (nil,nil); Subscribe buffered 64,
+  checkpoints latest-wins, absent → (nil,nil); CreateCheckpoint also records
+  a keyed history read by GetLatestCheckpointByPrefix (most recently WRITTEN
+  ID with the literal prefix, by write order); Subscribe buffered 64,
   replay-then-live, skip-on-full (backfill via Read/afterSequence), closed on
   ctx.Done. DeleteOlderThan(cutoff) deletes events with Timestamp strictly
   older than cutoff (visibility-agnostic) and returns the count; sequences
@@ -413,7 +421,10 @@ Source: `pkg/events` (model `event.go`, contract `store.go`, adapters
   present) owns the flat `<session>/chk` object — inline lookalikes never
   veto; filesystem adapter writes atomically (temp+rename), never removes
   parent files, and validates keys against traversal. Checkpoint State
-  takes the same path.
+  takes the same path. Reads resolve genuine stubs server-side
+  (Read/Get/GetCheckpoint/GetLatestCheckpointByPrefix/Subscribe); a dangling
+  ref or object-fetch failure returns the raw stub with a warning, never a
+  failed read (architecture §11).
 - **Stream keys**: `<k8s-namespace>/<sessionID>` where sessionID is
   `sess_<UID>` (assigned on first publish). Controllers compose the
   namespace (`sessionStreamKey`); HTTPStore splits on the first `/` into

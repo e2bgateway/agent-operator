@@ -61,7 +61,10 @@ Still open within the harness surface (reserved fields or future work):
 
 - **Capability tokens + Event API authentication**: the Event API has no
   authentication today; the rendered `agent-event-api-ingress` NetworkPolicy
-  is the only boundary (see limitations below).
+  is the only boundary (see limitations below). Its harness peer admits the
+  self-assignable `app.kubernetes.io/name=agent-harness` label cluster-wide
+  (empty NamespaceSelector), so any Pod can self-admit; session-scoped
+  capability-token authentication replaces this coarse boundary in Phase 4.
 - **Credential projection enforcement**: `AgentEnvironment.spec.credentials`
   (provider projected|none, secretRefs with harness-only/tool-gateway-only
   targets) and `AgentTool.spec.capability.credentials` (accessRef + target)
@@ -236,16 +239,14 @@ Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
   (family = ID minus its last `_` segment) with a 64-row per-session cap;
   pruned offloaded objects are deleted best-effort, never one the legacy slot
   still references.
-- **Harness reads do not resolve offloaded payloads**: the production
-  LimitingStore offloads payloads/state over 32 KiB to `{"$ref","size"}`
-  stubs, and the Event API returns them unchanged (no resolution route).
-  Harness replay, checkpoint recovery and the sync-reply reader parse inline
-  payloads only, so an oversized prompt/reply/checkpoint state is silently
-  empty to them (a >32 KiB prompt drops out of the conversation; an oversized
-  checkpoint state fails the sequence cross-check and starts fresh; an
-  oversized sync reply reports an empty assistantMessage). A payload
-  resolution path for remote readers is a follow-up; keep payloads under the
-  inline limit until then.
+- **Offload resolution on read is best-effort**: the production LimitingStore
+  offloads payloads/state over 32 KiB to `{"$ref","size"}` stubs;
+  Read/Get/GetCheckpoint/GetLatestCheckpointByPrefix/Subscribe resolve
+  genuine stubs server-side, so harness replay, checkpoint recovery and
+  sync replies receive full payloads without ObjectStore access
+  (architecture §11). A dangling ref (retention race) or object-fetch
+  failure returns the raw stub with a warning, never a failed read —
+  harness recovery treats an unparseable stub as corrupt and starts fresh.
 - **Tool POSTs are at-least-once**: a crash after a tool POST succeeds but
   before its result is stored re-POSTs on restart. The durable tool plan
   resumes the turn without a new model call and every POST carries
