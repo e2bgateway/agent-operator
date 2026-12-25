@@ -175,10 +175,11 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 		if err := r.Client.Get(ctx, types.NamespacedName{Name: hs.Ref.Name, Namespace: s.Namespace}, &ah); err != nil {
 			if apierrors.IsNotFound(err) {
 				// Missing target: defer provisioning; keep any running Pod on
-				// its last good config. The watch re-reconciles on creation.
+				// its last good config, but still report failures and enforce
+				// policy against it. The watch re-reconciles on creation.
 				log.FromContext(ctx).Error(err, "AgentHarness not found; deferring harness provisioning",
 					"agentHarness", hs.Ref.Name, "session", s.Name)
-				return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+				return r.deferMissingRef(ctx, s, a)
 			}
 			return ctrl.Result{}, err
 		}
@@ -192,21 +193,9 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 		return ctrl.Result{}, nil // no image configured; HarnessReady=False surfaces it
 	}
 
-	var opts RenderOptions
-	var harnessPol *agentv1alpha1.HarnessPolicy
-	if a.Spec.PolicyRef != nil {
-		var pol agentv1alpha1.AgentPolicy
-		if err := r.Client.Get(ctx, types.NamespacedName{Name: a.Spec.PolicyRef.Name, Namespace: s.Namespace}, &pol); err == nil {
-			opts.AllowedTools = pol.Spec.AllowedTools
-			opts.DeniedTools = pol.Spec.DeniedTools
-			if h := pol.Spec.Harness; h != nil {
-				harnessPol = h
-				opts.MaxTurns = h.MaxTurns
-				opts.MaxToolCalls = h.MaxToolCalls
-			}
-		} else if !apierrors.IsNotFound(err) {
-			return ctrl.Result{}, err
-		}
+	opts, harnessPol, err := r.policyOptions(ctx, s, a)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 	if harnessPol != nil && !governance.HarnessImageAllowed(image, harnessPol.AllowedImages) {
 		// PolicyRejected: no Pod; drop one left from a prior image/policy.
@@ -389,6 +378,79 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 		}
 	}
 	return ctrl.Result{}, r.clearQuotaCondition(ctx, s)
+}
+
+// policyOptions resolves the agent's AgentPolicy into render options and
+// its harness section; a missing policy leaves the options unrestricted.
+func (r *Reconciler) policyOptions(ctx context.Context, s *agentv1alpha1.AgentSession, a *agentv1alpha1.ManagedAgent) (RenderOptions, *agentv1alpha1.HarnessPolicy, error) {
+	var opts RenderOptions
+	if a.Spec.PolicyRef == nil {
+		return opts, nil, nil
+	}
+	var pol agentv1alpha1.AgentPolicy
+	if err := r.Client.Get(ctx, types.NamespacedName{Name: a.Spec.PolicyRef.Name, Namespace: s.Namespace}, &pol); err != nil {
+		if apierrors.IsNotFound(err) {
+			return opts, nil, nil
+		}
+		return opts, nil, err
+	}
+	opts.AllowedTools = pol.Spec.AllowedTools
+	opts.DeniedTools = pol.Spec.DeniedTools
+	var harnessPol *agentv1alpha1.HarnessPolicy
+	if h := pol.Spec.Harness; h != nil {
+		harnessPol = h
+		opts.MaxTurns = h.MaxTurns
+		opts.MaxToolCalls = h.MaxToolCalls
+	}
+	return opts, harnessPol, nil
+}
+
+// deferMissingRef keeps a running Pod on its last good config while
+// harness.ref is unresolved, but still reports crashes and enforces policy
+// against the LIVE workload: a now-disallowed image or an invalidated
+// loaded policy-state drops the Pod (mirroring PolicyRejected); a neutral
+// policy edit refreshes the hash in place. Requeue until the ref returns.
+func (r *Reconciler) deferMissingRef(ctx context.Context, s *agentv1alpha1.AgentSession, a *agentv1alpha1.ManagedAgent) (ctrl.Result, error) {
+	requeue := ctrl.Result{RequeueAfter: 10 * time.Second}
+	var live corev1.Pod
+	nn := types.NamespacedName{Name: HarnessName(s), Namespace: s.Namespace}
+	if err := r.Client.Get(ctx, nn, &live); err != nil {
+		if apierrors.IsNotFound(err) {
+			return requeue, nil // nothing running: nothing to enforce
+		}
+		return ctrl.Result{}, err
+	}
+	if err := r.syncHarnessFailed(ctx, s, &live); err != nil {
+		return ctrl.Result{}, err
+	}
+	opts, harnessPol, err := r.policyOptions(ctx, s, a)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	polHash := policyHash(opts)
+	imageDisallowed := harnessPol != nil && len(live.Spec.Containers) > 0 &&
+		!governance.HarnessImageAllowed(live.Spec.Containers[0].Image, harnessPol.AllowedImages)
+	if imageDisallowed || (live.Annotations[policyHashAnnotation] != polHash && !loadedPolicySatisfied(&live, opts)) {
+		// Policy-invalid execution must stop; deletion is quota-safe (frees a
+		// slot) and no recreate happens until the ref resolves.
+		if err := r.deletePod(ctx, types.NamespacedName{Name: s.Name, Namespace: s.Namespace}, s.UID); err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := r.syncHarnessFailed(ctx, s, nil); err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := r.clearQuotaCondition(ctx, s); err != nil {
+			return ctrl.Result{}, err
+		}
+		return requeue, nil
+	}
+	if live.Annotations[policyHashAnnotation] != "" && live.Annotations[policyHashAnnotation] != polHash {
+		// Neutral policy edit: the loaded config still obeys the policy.
+		if err := r.refreshPolicyHash(ctx, &live, polHash); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	return requeue, nil
 }
 
 // reconcileConfigMap creates or repairs the managed config ConfigMap. Call
