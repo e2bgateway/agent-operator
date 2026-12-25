@@ -93,7 +93,11 @@ func (s *server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		if args == nil {
 			args = map[string]any{}
 		}
-		args["sessionId"] = "mcp"
+		// Honor the caller's session (the harness sends its own sessionId);
+		// absent, empty or non-string keeps the legacy shared "mcp" workspace.
+		if sid, ok := args["sessionId"].(string); !ok || sid == "" {
+			args["sessionId"] = "mcp"
+		}
 		body, _ := json.Marshal(args)
 		inner := httptest.NewRequest(http.MethodPost, "/tools/"+hyphen, bytes.NewReader(body))
 		// Propagate the client's context so a disconnect cancels running tools.

@@ -140,3 +140,36 @@ func TestMCPJSONRPC(t *testing.T) {
 		})
 	}
 }
+
+// MCP tools/call honors the caller's sessionId (the harness sends its own);
+// absent/empty keeps the legacy shared "mcp" workspace; invalid ids fail.
+func TestMCPSessionScoping(t *testing.T) {
+	ws := t.TempDir()
+	srv := httptest.NewServer(NewServer(ws, NewConfigStore(filepath.Join(ws, "none.yaml")), Options{}))
+	t.Cleanup(srv.Close)
+
+	call := func(args string) (int, map[string]any) {
+		t.Helper()
+		return mcpPost(t, srv, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bash","arguments":`+args+`}}`)
+	}
+	// Two sessions write into distinct workspace dirs.
+	for _, sid := range []string{"sess-a", "sess-b"} {
+		code, out := call(`{"command":"echo hi > marker.txt","sessionId":"` + sid + `"}`)
+		require.Equal(t, 200, code)
+		require.Equal(t, false, out["result"].(map[string]any)["isError"], out)
+		require.FileExists(t, filepath.Join(ws, sid, "marker.txt"))
+	}
+	// Absent sessionId keeps the legacy shared "mcp" dir.
+	code, out := call(`{"command":"echo hi > marker.txt"}`)
+	require.Equal(t, 200, code)
+	require.Equal(t, false, out["result"].(map[string]any)["isError"], out)
+	require.FileExists(t, filepath.Join(ws, "mcp", "marker.txt"))
+	// Empty string also falls back to "mcp".
+	code, out = call(`{"command":"echo hi","sessionId":""}`)
+	require.Equal(t, 200, code)
+	require.Equal(t, false, out["result"].(map[string]any)["isError"], out)
+	// Invalid sessionId is refused by the dispatch path (isError result).
+	code, out = call(`{"command":"echo hi","sessionId":"../escape"}`)
+	require.Equal(t, 200, code)
+	require.Equal(t, true, out["result"].(map[string]any)["isError"], out)
+}

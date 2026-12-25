@@ -44,12 +44,6 @@ Still open within the harness surface (reserved fields or future work):
   forwarded verbatim; Opus 4.7+/Sonnet 5/Fable 5 reject it with a diagnosable
   400 (request_id + body snippet in the error). Leave it unset for those
   models; model-aware filtering is a follow-up.
-- **MCP bridge shared workspace**: toolserver's MCP bridge pins
-  `sessionId="mcp"` (pkg/toolserver/mcp.go), so harness MCP tool calls from
-  different sessions converge on one shared workspace while their tool events
-  stay session-scoped. The REST tool path is session-scoped (the harness owns
-  `sessionId`); making the MCP bridge honor the caller's session is a toolserver
-  follow-up (the bridge behavior predates the harness).
 - **Sync waits across operator rollback**: a sync task in `SyncWaiting` is
   completed only by the new controller's wait fast path. Rolling the operator
   back to a pre-sync build leaves such tasks Running without a consumer (the
@@ -352,6 +346,10 @@ completed-history summary below. Still open:
   (`HarnessFailed` condition → phase Failed, Pod-state detection);
   `execution.mode=sync` bounded correlated-reply wait; kind e2e
   `TestHarnessSession` + `TestHarnessOperator` (architecture §11).
+- **MCP bridge session scoping**: the toolserver's MCP bridge honors the
+  caller's `sessionId` (pkg/toolserver/mcp.go), so harness MCP tool calls
+  are session-scoped like the REST path; an absent or empty `sessionId`
+  falls back to the shared `mcp` workspace (legacy behavior).
 - **Phase 0/1 minors (10/10)**: CI bundle drift gate; example
   newline; CheckSessionQuota merged into CheckSessionAdmission (+1 concurrent
   slot semantics pinned); NP-delete ownerRef verification; ConditionReady
