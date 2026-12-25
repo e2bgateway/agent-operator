@@ -115,8 +115,9 @@ pkg/
                    calls, limits/pause/completion) + runtime config loader
   harnessctrl/     per-session harness Pod + identity + config reconciler
                    (spec.harness; session ownerRef cascade)
-  modeladapter/    Anthropic-compatible messages client (parameters,
-                   tool_use) for the harness
+  modeladapter/    model clients behind the Adapter seam (Anthropic
+                   messages default, OpenAI chat-completions via
+                   model.provider) for the harness
   mockruntime/     in-process reference runtime for tests
   mocka2a/         in-process A2A v0.3 JSON-RPC mock for tests
   mockagentscope/  in-process agentscope Agent API SSE mock for tests
@@ -648,8 +649,9 @@ Shared per-namespace service (`agent-toolserver:8090`) exposing the 10-tool
 builtin catalog over REST (`GET /tools`, `POST /tools/<name>`) and MCP
 Streamable-HTTP (`POST /mcp`, JSON-RPC 2.0, protocol 2025-06-18). Sessions
 isolate workspace directories (SafePath containment, symlink-escape checks),
-not security principals; session-less calls share a `default` directory, MCP
-`tools/call` runs in the shared `mcp` session.
+not security principals; session-less calls share a `default` directory. MCP
+`tools/call` honors the caller's `sessionId` argument (the harness sends its
+own); absent, empty or non-string falls back to the shared `mcp` workspace.
 
 Policy hot reload (`config.go` ConfigStore): the operator-rendered ConfigMap
 is re-read on mtime change. Fail-closed: an existing config file is an
@@ -1248,8 +1250,9 @@ platform harness (below) consumes these events and completes a session via
 The harness is the platform-managed agent loop: one `Loop.Run` per session
 (`Namespace` + `SessionName`), talking to the event store (`events.EventStore`,
 in practice `HTTPStore`), the Kubernetes API (in-cluster client) and an
-Anthropic-compatible model endpoint (`modeladapter.Client`; `pkg/mockllm`
-is the test gateway).
+model endpoint through the `modeladapter.Adapter` seam — `model.provider`
+selects Anthropic messages (default/empty) or OpenAI chat-completions
+(`pkg/mockllm` is the test gateway).
 
 - **Config** (`LoadConfig`, YAML at `AGENT_CONFIG_PATH`): the pkg/agent
   runtime config shape (systemPrompt, tools with name/endpoint/inputSchema
@@ -1356,9 +1359,12 @@ is the test gateway).
   `harness-thinking:<UID>:<turn>`) when thinking is non-empty and
   `assistant.message` (user visibility, key `harness-assistant:<UID>:<turn>`,
   payload `{message, model}`, correlationId = the triggering user.message's
-  eventId) when text is non-empty. When the response requests tools, a
-  `tool.call.planned` event carrying the full outcome lands first (restart
-  semantics above). Appends retry with backoff; the idempotency keys dedupe.
+  eventId) when text is non-empty. Thinking is emitted as events but never
+  replayed into model context — no signature is persisted (declared
+  limitation, `docs/unimplemented-features.md` §3). When the response
+  requests tools, a `tool.call.planned` event carrying the full outcome
+  lands first (restart semantics above). Appends retry with backoff; the
+  idempotency keys dedupe.
 - **Wake dedup**: only the create-session duplicate pair aliases — the
   session's `initial:<UID>` enqueue and its creating task's `task:<UID>` wake
   with identical text, identified by the idempotency keys plus the task
@@ -1415,9 +1421,15 @@ is the test gateway).
   redirect hops are refused. Unknown tools and HTTP
   failures feed an error result back instead of aborting. The loop runs
   until the model replies without tools or a limit is hit. Within a turn
-  the tool context is in-memory; across turns replay carries user/assistant
-  text only — full `tool_use`/`tool_result` block fidelity is a follow-up
-  (adapter Message extension).
+  the tool context is in-memory; across turns replay reconstructs assistant
+  `tool_use` blocks from `tool.call.planned` and user `tool_result` blocks
+  from `tool.call.result`, in thread order. `Message` carries structured
+  `Blocks` with a text fallback (`Content`); checkpoints round-trip blocks
+  and degrade gracefully both directions (block-free state replays as text,
+  feedback-only resume state degrades to a text-linked block). A
+  `tool_result` block rides only behind a matching `tool_use`; with a
+  rejected or absent plan (e.g. retention-pruned) the feedback stays plain
+  text.
 - **Limits and completion**: `maxTurns`, `maxToolCalls` (per wake; at the
   cap remaining tool calls of the turn are dropped) and `maxDurationSeconds`
   (active processing time only — paused time never counts; the remaining
@@ -1502,7 +1514,8 @@ reconcile after the upgrade (one-time). The hash covers the secret REFs
 {ready,version} + `HarnessReady`: ready needs a configured image (inline,
 ref-resolved or operator default), a resolvable `harness.ref` target when
 set (NotFound → `HarnessRefNotFound` regardless of image/default, mirroring
-the provisioning deferral; transient Get errors never flap the condition),
+the provisioning deferral; transient Get errors skip that diagnosis but the
+condition can still fall to `ImageNotConfigured` until the next reconcile),
 the event store enabled, and policy allowedImages to admit the resolved
 image (`EventAPIDisabled` / `HarnessRefNotFound` / `ImageNotConfigured` /
 `PolicyRejected` otherwise).
@@ -1511,12 +1524,16 @@ image (`EventAPIDisabled` / `HarnessRefNotFound` / `ImageNotConfigured` /
 harness definition carrying the inline harness shape minus `ref`. The
 merged spec feeds image selection and config rendering: inline fields win
 field by field, nested context/recovery/streaming subfields too; the merge
-never mutates the cached agent (config renders from a DeepCopy). A missing
-target defers provisioning (log + 10s requeue) and keeps any running Pod on
-its last good config; an AgentHarness watch re-reconciles the referencing
-agents' sessions on target creation/edits, so a target edit rolls the Pod
-like an inline change and refreshes HarnessReady. AgentHarness status is
-not written yet (`observedGeneration` reserved).
+never mutates the cached agent (config renders from a DeepCopy). Inline
+`context.compaction` defaults to `automatic` (CRD defaulting), so an inline
+context object overrides the ref's compaction even when the user left it
+unset — to inherit the ref's value, omit the inline context object or set
+compaction explicitly. A missing target defers provisioning (log + 10s
+requeue) and keeps any running Pod on its last good config; an AgentHarness
+watch re-reconciles the referencing agents' sessions on target
+creation/edits, so a target edit rolls the Pod like an inline change and
+refreshes HarnessReady. AgentHarness status is not written yet
+(`observedGeneration` reserved).
 
 Governance gates the harness workload: `hard.harnessPods` counts active Pods
 labeled `app.kubernetes.io/name=agent-harness` (Succeeded/Failed excluded) and

@@ -48,8 +48,10 @@ func (r *ManagedAgentReconciler) reconcileHarnessStatus(ctx context.Context, a *
 				version = ah.Spec.Version
 			}
 		} else if apierrors.IsNotFound(err) {
-			// Provisioning defers on a missing target regardless of image or
-			// default; readiness mirrors it. Transient errors never flap.
+			// NotFound sets HarnessRefNotFound regardless of image/default,
+			// mirroring the provisioning deferral. Transient errors skip it
+			// but may fall to ImageNotConfigured below until the next
+			// reconcile (self-heals).
 			ready, reason, msg = false, "HarnessRefNotFound", "spec.harness.ref target "+a.Spec.Harness.Ref.Name+" not found"
 		}
 	}

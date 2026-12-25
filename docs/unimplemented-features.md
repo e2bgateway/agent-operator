@@ -262,6 +262,14 @@ Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
   reply, even at `maxTurns=1` (architecture §11 Wake dedup). Residual race:
   a duplicate appended only after the harness exited at its turn limit is
   not aliased — the run is over, so its sync wait times out.
+- **Harness does not replay thinking blocks**: thinking is emitted as events
+  but no signature is persisted — replayed assistant messages carry
+  text/tool_use only and the adapter sends no thinking parameter. On
+  thinking-on models (Opus 4.7+/Sonnet 5/Fable 5, thinking ON by default) the
+  API requires thinking blocks echoed unchanged for same-model tool-use
+  continuation. Before pointing the harness at such models, preserve
+  thinking blocks (type + signature) in `Message.Blocks` and replay them, or
+  restrict to thinking-off models. Follow-up (architecture §11).
 - **Harness config-hash covers secret refs, not their values**: the Pod-roll
   annotation hashes the rendered config, event-api URL, the model API-key
   secret REF (name/key) and the per-tool auth secret refs. Rotating a secret's

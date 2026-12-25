@@ -71,6 +71,32 @@ func TestOpenAIStatusErrorRequestID(t *testing.T) {
 	require.ErrorContains(t, err, "req_openai42")
 }
 
+// Empty tool arguments normalize to {} on both call paths, matching the
+// request-side openAIMessages normalization.
+func TestOpenAIEmptyToolArguments(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Accept") == "text/event-stream" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tu1\",\"function\":{\"name\":\"ping\",\"arguments\":\"\"}}]}}]}\n\ndata: [DONE]\n\n")
+			return
+		}
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"","tool_calls":[{"id":"tu1","function":{"name":"ping","arguments":""}}]}}]}`)
+	}))
+	t.Cleanup(srv.Close)
+	c := &OpenAIClient{Endpoint: srv.URL, Model: "gpt-test"}
+	req := Request{Messages: []Message{{Role: "user", Content: "hi"}}}
+
+	resp, err := c.Complete(context.Background(), req)
+	require.NoError(t, err)
+	require.Len(t, resp.ToolUses, 1)
+	require.JSONEq(t, `{}`, string(resp.ToolUses[0].Input))
+
+	resp, err = c.CompleteStream(context.Background(), req, nil)
+	require.NoError(t, err)
+	require.Len(t, resp.ToolUses, 1)
+	require.JSONEq(t, `{}`, string(resp.ToolUses[0].Input))
+}
+
 // A stream that ends without data: [DONE] is truncated, not a response.
 func TestOpenAIStreamEOFBeforeDone(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

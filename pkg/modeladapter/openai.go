@@ -86,7 +86,11 @@ func (c *OpenAIClient) Complete(ctx context.Context, req Request) (Response, err
 	if len(out.Choices) > 0 {
 		r.Text = out.Choices[0].Message.Content
 		for _, tc := range out.Choices[0].Message.ToolCalls {
-			r.ToolUses = append(r.ToolUses, ToolUse{ID: tc.ID, Name: tc.Function.Name, Input: json.RawMessage(tc.Function.Arguments)})
+			args := tc.Function.Arguments
+			if args == "" {
+				args = "{}" // mirror the stream/request-side empty-arguments normalization
+			}
+			r.ToolUses = append(r.ToolUses, ToolUse{ID: tc.ID, Name: tc.Function.Name, Input: json.RawMessage(args)})
 		}
 	}
 	return r, nil
