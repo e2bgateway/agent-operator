@@ -175,7 +175,7 @@ labels and the environment label are mirrored inline). `pkg/task` imports
 
 ## 3. API surface (agent.managed.io/v1alpha1)
 
-Nine CRDs. "Reserved" fields validate and are snapshotted but have no
+Ten CRDs. "Reserved" fields validate and are snapshotted but have no
 controller behavior yet — the full list is in
 [unimplemented-features.md](unimplemented-features.md).
 
@@ -1498,9 +1498,12 @@ reconcile after the upgrade (one-time). The hash covers the secret REFs
 `spec.harness.image` or the operator `--harness-image` default (helm
 `harness.image`). The agent controller populates `status.harness`
 {ready,version} + `HarnessReady`: ready needs a configured image (inline,
-ref-resolved or operator default), the event store enabled, and policy
-allowedImages to admit the resolved image (`EventAPIDisabled` /
-`HarnessRefNotFound` / `ImageNotConfigured` / `PolicyRejected` otherwise).
+ref-resolved or operator default), a resolvable `harness.ref` target when
+set (NotFound → `HarnessRefNotFound` regardless of image/default, mirroring
+the provisioning deferral; transient Get errors never flap the condition),
+the event store enabled, and policy allowedImages to admit the resolved
+image (`EventAPIDisabled` / `HarnessRefNotFound` / `ImageNotConfigured` /
+`PolicyRejected` otherwise).
 
 `spec.harness.ref` resolves a same-namespace `AgentHarness` — a reusable
 harness definition carrying the inline harness shape minus `ref`. The

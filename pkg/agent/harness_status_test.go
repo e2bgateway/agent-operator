@@ -16,6 +16,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -23,7 +24,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 )
@@ -88,7 +91,9 @@ func TestReconcileHarnessStatusClearsOnRemoval(t *testing.T) {
 }
 
 // harness.ref resolves the AgentHarness image/version for readiness; inline
-// fields win, and a missing target with no operator default is diagnosed.
+// fields win. A NotFound target is HarnessRefNotFound regardless of inline
+// image/operator default (provisioning defers too); transient Get errors
+// never flap the condition.
 func TestReconcileHarnessStatusRef(t *testing.T) {
 	ah := &agentv1alpha1.AgentHarness{
 		Name: "base", Namespace: "default",
@@ -99,6 +104,7 @@ func TestReconcileHarnessStatusRef(t *testing.T) {
 		spec       *agentv1alpha1.HarnessSpec
 		image      string
 		withRef    bool
+		getErr     error
 		wantReady  bool
 		wantReason string
 		wantVer    string
@@ -119,9 +125,19 @@ func TestReconcileHarnessStatusRef(t *testing.T) {
 			}, wantReason: "HarnessRefNotFound",
 		},
 		{
-			name: "missing ref falls back to operator default", spec: &agentv1alpha1.HarnessSpec{
+			name: "missing ref with operator default still not ready", spec: &agentv1alpha1.HarnessSpec{
 				Ref: &corev1.LocalObjectReference{Name: "absent"},
-			}, image: "h:dev", wantReady: true, wantReason: "Ready",
+			}, image: "h:dev", wantReason: "HarnessRefNotFound",
+		},
+		{
+			name: "missing ref with inline image still not ready", spec: &agentv1alpha1.HarnessSpec{
+				Ref: &corev1.LocalObjectReference{Name: "absent"}, Image: "h:inline",
+			}, wantReason: "HarnessRefNotFound",
+		},
+		{
+			name: "transient Get error does not flap", spec: &agentv1alpha1.HarnessSpec{
+				Ref: &corev1.LocalObjectReference{Name: "base"}, Image: "h:inline",
+			}, getErr: errors.New("api server unavailable"), wantReady: true, wantReason: "Ready",
 		},
 	}
 	for _, tc := range cases {
@@ -130,6 +146,16 @@ func TestReconcileHarnessStatusRef(t *testing.T) {
 			b := fake.NewClientBuilder().WithScheme(s)
 			if tc.withRef {
 				b = b.WithObjects(ah)
+			}
+			if tc.getErr != nil {
+				b = b.WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*agentv1alpha1.AgentHarness); ok {
+							return tc.getErr
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				})
 			}
 			r := &ManagedAgentReconciler{Client: b.Build(), HarnessImage: tc.image, EventAPIEnabled: true}
 			a := &agentv1alpha1.ManagedAgent{

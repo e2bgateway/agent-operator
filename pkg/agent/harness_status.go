@@ -17,6 +17,7 @@ package agent
 import (
 	"context"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -46,7 +47,9 @@ func (r *ManagedAgentReconciler) reconcileHarnessStatus(ctx context.Context, a *
 			if version == "" {
 				version = ah.Spec.Version
 			}
-		} else if image == "" && r.HarnessImage == "" {
+		} else if apierrors.IsNotFound(err) {
+			// Provisioning defers on a missing target regardless of image or
+			// default; readiness mirrors it. Transient errors never flap.
 			ready, reason, msg = false, "HarnessRefNotFound", "spec.harness.ref target "+a.Spec.Harness.Ref.Name+" not found"
 		}
 	}
