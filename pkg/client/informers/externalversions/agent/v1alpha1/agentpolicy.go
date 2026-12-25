@@ -116,7 +116,7 @@ func NewAgentPolicyInformerWithOptions(client versioned.Interface, namespace str
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
 func NewTypedAgentPolicyInformerWithOptions(client versioned.Interface, namespace string, options internalinterfaces.InformerOptions) AgentPolicyIndexInformer {
-	gvr := schema.GroupVersionResource{Group: "agent.managed.io", Version: "v1alpha1", Resource: "agentpolicys"}
+	gvr := schema.GroupVersionResource{Group: "agent.managed.io", Version: "v1alpha1", Resource: "agentpolicies"}
 	identifier := options.InformerName.WithResource(gvr)
 	tweakListOptions := options.TweakListOptions
 	return cache.NewTypedSharedIndexInformer[*apisagentv1alpha1.AgentPolicy](cache.NewSharedIndexInformerWithOptions(

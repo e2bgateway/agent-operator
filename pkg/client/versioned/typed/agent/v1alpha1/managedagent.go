@@ -43,6 +43,7 @@ type ManagedAgentInterface interface {
 	// Add a +genclient:noStatus comment above the type to avoid generating UpdateStatus().
 	UpdateStatus(ctx context.Context, managedAgent *agentv1alpha1.ManagedAgent, opts v1.UpdateOptions) (*agentv1alpha1.ManagedAgent, error)
 	Delete(ctx context.Context, name string, opts v1.DeleteOptions) error
+	DeleteWithResult(ctx context.Context, name string, opts v1.DeleteOptions) (v1.APIResult, error)
 	DeleteCollection(ctx context.Context, opts v1.DeleteOptions, listOpts v1.ListOptions) error
 	Get(ctx context.Context, name string, opts v1.GetOptions) (*agentv1alpha1.ManagedAgent, error)
 	List(ctx context.Context, opts v1.ListOptions) (*agentv1alpha1.ManagedAgentList, error)
