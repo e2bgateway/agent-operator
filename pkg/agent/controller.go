@@ -56,6 +56,7 @@ type ManagedAgentReconciler struct {
 // +kubebuilder:rbac:groups=agent.managed.io,resources=agentrevisions,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=agent.managed.io,resources=agentrevisions/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=agent.managed.io,resources=agentpolicies,verbs=get;list;watch
+// +kubebuilder:rbac:groups=agent.managed.io,resources=agentharnesses,verbs=get;list;watch
 // +kubebuilder:rbac:groups=agent.managed.io,resources=agentruntimes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services;configmaps;persistentvolumeclaims,verbs=get;list;watch;create;update;patch;delete
@@ -267,7 +268,7 @@ func (r *ManagedAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionToolNotFound)
 	meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionQuotaExceeded)
 	meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionSandboxCRDNotInstalled)
-	r.reconcileHarnessStatus(&a, resolvedPol)
+	r.reconcileHarnessStatus(ctx, &a, resolvedPol)
 
 	// Re-resolve the runtime after the re-Get (cheap Get) so the condition
 	// reflects live state, then gate the Ready phase on it.
@@ -436,6 +437,22 @@ func (r *ManagedAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				var reqs []reconcile.Request
 				for _, a := range agents.Items {
 					if a.Spec.PolicyRef != nil && a.Spec.PolicyRef.Name == obj.GetName() {
+						reqs = append(reqs, reconcile.Request{
+							Name: a.Name, Namespace: a.Namespace})
+					}
+				}
+				return reqs
+			})).
+		// AgentHarness edits re-evaluate the resolved harness image/version.
+		Watches(&agentv1alpha1.AgentHarness{}, handler.EnqueueRequestsFromMapFunc(
+			func(ctx context.Context, obj client.Object) []reconcile.Request {
+				var agents agentv1alpha1.ManagedAgentList
+				if err := r.Client.List(ctx, &agents, client.InNamespace(obj.GetNamespace())); err != nil {
+					return nil
+				}
+				var reqs []reconcile.Request
+				for _, a := range agents.Items {
+					if a.Spec.Harness != nil && a.Spec.Harness.Ref != nil && a.Spec.Harness.Ref.Name == obj.GetName() {
 						reqs = append(reqs, reconcile.Request{
 							Name: a.Name, Namespace: a.Namespace})
 					}

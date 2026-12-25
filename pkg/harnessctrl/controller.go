@@ -40,6 +40,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/yaml"
 
@@ -113,6 +114,7 @@ type Reconciler struct {
 // +kubebuilder:rbac:groups=agent.managed.io,resources=managedagents,verbs=get;list;watch
 // +kubebuilder:rbac:groups=agent.managed.io,resources=agenttools,verbs=get;list;watch
 // +kubebuilder:rbac:groups=agent.managed.io,resources=agentpolicies,verbs=get;list;watch
+// +kubebuilder:rbac:groups=agent.managed.io,resources=agentharnesses,verbs=get;list;watch
 // +kubebuilder:rbac:groups=agent.managed.io,resources=agentquotas,verbs=get;list;watch
 // +kubebuilder:rbac:groups=agent.managed.io,resources=agenttasks,verbs=get;list;watch
 // +kubebuilder:rbac:groups=agent.managed.io,resources=agentsessions/status,verbs=get;update;patch
@@ -167,7 +169,22 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 // if absent. The Pod is create-only (its spec is largely immutable); image
 // and config/env changes roll it via delete + recreate on the Owns(Pod) watch.
 func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSession, a *agentv1alpha1.ManagedAgent) (ctrl.Result, error) {
-	image := a.Spec.Harness.Image
+	hs := a.Spec.Harness
+	if hs.Ref != nil {
+		var ah agentv1alpha1.AgentHarness
+		if err := r.Client.Get(ctx, types.NamespacedName{Name: hs.Ref.Name, Namespace: s.Namespace}, &ah); err != nil {
+			if apierrors.IsNotFound(err) {
+				// Missing target: defer provisioning; keep any running Pod on
+				// its last good config. The watch re-reconciles on creation.
+				log.FromContext(ctx).Error(err, "AgentHarness not found; deferring harness provisioning",
+					"agentHarness", hs.Ref.Name, "session", s.Name)
+				return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+			}
+			return ctrl.Result{}, err
+		}
+		hs = resolveHarness(hs, &ah.Spec)
+	}
+	image := hs.Image
 	if image == "" {
 		image = r.DefaultImage
 	}
@@ -248,7 +265,10 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 		}
 		tools = append(tools, &t)
 	}
-	cfg, err := BuildConfig(a, tools, opts)
+	// Render from the merged spec without mutating the cached agent.
+	ac := a.DeepCopy()
+	ac.Spec.Harness = hs
+	cfg, err := BuildConfig(ac, tools, opts)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -658,6 +678,21 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 				var reqs []reconcile.Request
 				for _, a := range agents.Items {
 					if a.Spec.PolicyRef != nil && a.Spec.PolicyRef.Name == obj.GetName() {
+						reqs = append(reqs, r.sessionsForAgent(ctx, a.Namespace, a.Name)...)
+					}
+				}
+				return reqs
+			})).
+		// AgentHarness edits re-render the referencing agents' configs.
+		Watches(&agentv1alpha1.AgentHarness{}, handler.EnqueueRequestsFromMapFunc(
+			func(ctx context.Context, obj client.Object) []reconcile.Request {
+				var agents agentv1alpha1.ManagedAgentList
+				if err := r.Client.List(ctx, &agents, client.InNamespace(obj.GetNamespace())); err != nil {
+					return nil
+				}
+				var reqs []reconcile.Request
+				for _, a := range agents.Items {
+					if a.Spec.Harness != nil && a.Spec.Harness.Ref != nil && a.Spec.Harness.Ref.Name == obj.GetName() {
 						reqs = append(reqs, r.sessionsForAgent(ctx, a.Namespace, a.Name)...)
 					}
 				}

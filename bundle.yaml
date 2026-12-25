@@ -358,6 +358,138 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.23.0
+  name: agentharnesses.agent.managed.io
+spec:
+  group: agent.managed.io
+  names:
+    kind: AgentHarness
+    listKind: AgentHarnessList
+    plural: agentharnesses
+    singular: agentharness
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.image
+      name: Image
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec defines the desired harness definition.
+            properties:
+              context:
+                description: context configures checkpointing and compaction.
+                properties:
+                  checkpointEveryTurns:
+                    description: checkpointEveryTurns sets the checkpoint cadence
+                      in model turns.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  compaction:
+                    default: automatic
+                    description: compaction selects the context compaction strategy.
+                    enum:
+                    - automatic
+                    - manual
+                    - "off"
+                    type: string
+                type: object
+              image:
+                description: image is the harness container image.
+                type: string
+              maxDurationSeconds:
+                description: maxDurationSeconds bounds active processing time per
+                  run.
+                format: int64
+                minimum: 1
+                type: integer
+              maxTurns:
+                description: maxTurns bounds model turns per harness run.
+                format: int32
+                minimum: 1
+                type: integer
+              recovery:
+                description: recovery configures restart-from-checkpoint behavior.
+                properties:
+                  backoff:
+                    default: exponential
+                    description: backoff selects the retry backoff curve.
+                    enum:
+                    - exponential
+                    - linear
+                    type: string
+                  enabled:
+                    default: true
+                    description: enabled gates checkpoint-based recovery after harness
+                      failure.
+                    type: boolean
+                  maxAttempts:
+                    default: 5
+                    description: maxAttempts bounds recovery retries.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                type: object
+              streaming:
+                description: streaming configures progressive output events.
+                properties:
+                  enabled:
+                    default: true
+                    description: enabled gates streaming output.
+                    type: boolean
+                  protocol:
+                    default: sse
+                    description: protocol selects the stream protocol.
+                    enum:
+                    - sse
+                    type: string
+                type: object
+              version:
+                description: version records the harness version.
+                type: string
+            type: object
+          status:
+            description: status reports the observed harness definition state.
+            properties:
+              observedGeneration:
+                description: observedGeneration is the spec generation last observed.
+                format: int64
+                type: integer
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
   name: agentpolicies.agent.managed.io
 spec:
   group: agent.managed.io
@@ -2375,8 +2507,8 @@ spec:
                     type: object
                   ref:
                     description: |-
-                      ref references a reusable AgentHarness (reserved; the AgentHarness CRD
-                      arrives in a later phase). Inline fields below are the phase-1 path.
+                      ref references a reusable AgentHarness; inline fields below override it
+                      field by field.
                     properties:
                       name:
                         default: ""
@@ -2893,6 +3025,14 @@ rules:
   - get
   - patch
   - update
+- apiGroups:
+  - agent.managed.io
+  resources:
+  - agentharnesses
+  verbs:
+  - get
+  - list
+  - watch
 - apiGroups:
   - agents.x-k8s.io
   resources:

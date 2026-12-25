@@ -26,6 +26,14 @@ type AgentEnvironmentListerExpansion interface{}
 // AgentEnvironmentNamespaceLister.
 type AgentEnvironmentNamespaceListerExpansion interface{}
 
+// AgentHarnessListerExpansion allows custom methods to be added to
+// AgentHarnessLister.
+type AgentHarnessListerExpansion interface{}
+
+// AgentHarnessNamespaceListerExpansion allows custom methods to be added to
+// AgentHarnessNamespaceLister.
+type AgentHarnessNamespaceListerExpansion interface{}
+
 // AgentPolicyListerExpansion allows custom methods to be added to
 // AgentPolicyLister.
 type AgentPolicyListerExpansion interface{}

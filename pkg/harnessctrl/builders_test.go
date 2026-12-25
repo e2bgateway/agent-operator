@@ -344,3 +344,98 @@ func TestBuildRoleGrantsUpdate(t *testing.T) {
 	assert.Equal(t, []string{"sess"}, sessions.ResourceNames)
 	assert.Equal(t, []string{"sess"}, status.ResourceNames)
 }
+
+func TestResolveHarness(t *testing.T) {
+	ref := &agentv1alpha1.AgentHarnessSpec{
+		Image:              "h:ref",
+		Version:            "ref-v1",
+		MaxTurns:           new(int32(9)),
+		MaxDurationSeconds: new(int64(120)),
+		Context: &agentv1alpha1.HarnessContext{
+			Compaction:           "manual",
+			CheckpointEveryTurns: new(int32(4)),
+		},
+		Recovery: &agentv1alpha1.HarnessRecovery{
+			Enabled:     new(false),
+			MaxAttempts: new(int32(2)),
+			Backoff:     "linear",
+		},
+		Streaming: &agentv1alpha1.HarnessStreaming{
+			Enabled:  new(false),
+			Protocol: "sse",
+		},
+	}
+
+	t.Run("nil ref returns an inline copy", func(t *testing.T) {
+		inline := &agentv1alpha1.HarnessSpec{Image: "h:inline"}
+		out := resolveHarness(inline, nil)
+		assert.Equal(t, inline, out)
+		assert.NotSame(t, inline, out)
+	})
+
+	t.Run("empty inline takes ref values", func(t *testing.T) {
+		out := resolveHarness(&agentv1alpha1.HarnessSpec{}, ref)
+		assert.Equal(t, "h:ref", out.Image)
+		assert.Equal(t, "ref-v1", out.Version)
+		require.NotNil(t, out.MaxTurns)
+		assert.Equal(t, int32(9), *out.MaxTurns)
+		require.NotNil(t, out.MaxDurationSeconds)
+		assert.Equal(t, int64(120), *out.MaxDurationSeconds)
+		require.NotNil(t, out.Context)
+		assert.Equal(t, "manual", out.Context.Compaction)
+		require.NotNil(t, out.Context.CheckpointEveryTurns)
+		assert.Equal(t, int32(4), *out.Context.CheckpointEveryTurns)
+		require.NotNil(t, out.Recovery)
+		require.NotNil(t, out.Recovery.Enabled)
+		assert.False(t, *out.Recovery.Enabled)
+		require.NotNil(t, out.Recovery.MaxAttempts)
+		assert.Equal(t, int32(2), *out.Recovery.MaxAttempts)
+		assert.Equal(t, "linear", out.Recovery.Backoff)
+		require.NotNil(t, out.Streaming)
+		require.NotNil(t, out.Streaming.Enabled)
+		assert.False(t, *out.Streaming.Enabled)
+		assert.Equal(t, "sse", out.Streaming.Protocol)
+	})
+
+	t.Run("inline wins field by field incl. nested", func(t *testing.T) {
+		inline := &agentv1alpha1.HarnessSpec{
+			Image:              "h:inline",
+			Version:            "inline-v1",
+			MaxTurns:           new(int32(3)),
+			MaxDurationSeconds: new(int64(60)),
+			Context: &agentv1alpha1.HarnessContext{
+				Compaction:           "off",
+				CheckpointEveryTurns: new(int32(1)),
+			},
+			Recovery: &agentv1alpha1.HarnessRecovery{
+				Enabled:     new(true),
+				MaxAttempts: new(int32(7)),
+				Backoff:     "exponential",
+			},
+			Streaming: &agentv1alpha1.HarnessStreaming{Enabled: new(true), Protocol: "sse"},
+		}
+		out := resolveHarness(inline, ref)
+		assert.Equal(t, inline, out)
+	})
+
+	t.Run("nested context merge keeps both sides", func(t *testing.T) {
+		inline := &agentv1alpha1.HarnessSpec{
+			Context: &agentv1alpha1.HarnessContext{CheckpointEveryTurns: new(int32(2))},
+		}
+		out := resolveHarness(inline, ref)
+		require.NotNil(t, out.Context)
+		assert.Equal(t, "manual", out.Context.Compaction) // ref fills the gap
+		require.NotNil(t, out.Context.CheckpointEveryTurns)
+		assert.Equal(t, int32(2), *out.Context.CheckpointEveryTurns) // inline wins
+	})
+
+	t.Run("inputs are never mutated", func(t *testing.T) {
+		inline := &agentv1alpha1.HarnessSpec{
+			Context: &agentv1alpha1.HarnessContext{CheckpointEveryTurns: new(int32(2))},
+		}
+		inlineBefore, refBefore := inline.DeepCopy(), ref.DeepCopy()
+		_ = resolveHarness(inline, ref)
+		assert.Equal(t, inlineBefore, inline)
+		assert.Equal(t, refBefore, ref)
+	})
+}

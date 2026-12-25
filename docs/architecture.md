@@ -181,7 +181,7 @@ controller behavior yet — the full list is in
 
 | Kind | Purpose | Key status |
 | --- | --- | --- |
-| ManagedAgent | agent workload definition (image, model, tools, sandbox, storage, policyRef, environmentRef, sessionDefaults, runtimeRef, harness inline image/limits + context/recovery/streaming; harness context.compaction, systemPromptRef/quotaRef reserved) | phase, readyReplicas, currentRevision, conditions (incl. RuntimeReady, HarnessReady), harness summary; environment/endpoints summaries reserved |
+| ManagedAgent | agent workload definition (image, model, tools, sandbox, storage, policyRef, environmentRef, sessionDefaults, runtimeRef, harness inline image/limits + context (compaction + checkpoints)/recovery/streaming + harness.ref → AgentHarness; systemPromptRef/quotaRef reserved) | phase, readyReplicas, currentRevision, conditions (incl. RuntimeReady, HarnessReady), harness summary; environment/endpoints summaries reserved |
 | AgentRuntime | reusable runtime description: protocol (legacy-http/a2a/agentscope/custom), pod port or external endpoint (exactly one), per-protocol options, timeoutSeconds | conditions (Ready), observedGeneration |
 | AgentTool | tool registry entry: http / mcp / shell / builtin; enabled, approvalPolicy; version/capability/execution/audit recorded (capability/execution/audit not yet enforced) | ready, InvalidSpec condition; builtin policies rendered to toolserver config |
 | AgentTask | one-shot task: input (opaque RawExtension), retry, timeout, callback, environmentRef, execution (legacy / append-to-session / create-session, interrupt) | phase (Pending/Running/Succeeded/Failed/Timeout), attempts, output, usage, event pointers as output for session modes, conditions (QuotaExceeded/SessionNotRunning/EnvironmentNotReady/…) |
@@ -190,6 +190,7 @@ controller behavior yet — the full list is in
 | AgentRevision | immutable spec snapshot `<agent>-rev-<n>` (full ManagedAgentSpec JSON — new spec fields are covered automatically) | hash-deduplicated, pruned to revisionHistoryLimit |
 | AgentPolicy | selector + allowedTools whitelist + deniedTools + CIDR egress rules + harness caps (allowedImages/maxTurns/maxToolCalls enforced); allowedEgressDomains/session/credentials/approvals recorded | appliedAgents; NetworkPolicies rendered |
 | AgentQuota | namespace budgets named `default`: agents/concurrentTasks/tokensPerDay/gpu/sessions/concurrentSessions/harnessPods enforced; sandboxes/toolCallsPerHour/eventsPerSession/storageBytes/estimatedCostPerDay recorded | usage accounting (30s aggregation) |
+| AgentHarness | reusable harness definition: image/version/maxTurns/maxDurationSeconds + context/recovery/streaming (the inline `spec.harness` shape minus `ref`); resolved by `ManagedAgent.spec.harness.ref`, inline fields override field by field | observedGeneration reserved (no controller writes status yet) |
 
 API conventions are enforced by kube-api-linter (`.golangci-kal.yml`, 15/17
 prom-op linters). Documented exemptions: `nobools` (AgentToolSpec.Enabled
@@ -689,7 +690,7 @@ Two paths, one source of truth:
 
 - **kustomize** (`config/default`, `bundle.yaml`): development and GitOps.
   `config/kind-e2e` overlays the toolserver PVC to RWO for kind local-path.
-- **helm** (`helm/agent-operator`): `crds/` (9 CRDs) and ClusterRole rules
+- **helm** (`helm/agent-operator`): `crds/` (10 CRDs) and ClusterRole rules
   are synced from `config/` by `hack/helm-sync.sh` (`make helm-sync`);
   CI fails on drift (`make manifests` + config diff, `git add -N helm/` +
   diff over `helm/` and `bundle.yaml`). Helm installs CRDs but never upgrades
@@ -1496,9 +1497,21 @@ reconcile after the upgrade (one-time). The hash covers the secret REFs
 (hashing content would need secret-read RBAC). Image:
 `spec.harness.image` or the operator `--harness-image` default (helm
 `harness.image`). The agent controller populates `status.harness`
-{ready,version} + `HarnessReady`: ready needs a configured image, the
-event store enabled, and policy allowedImages to admit the resolved image
-(`EventAPIDisabled` / `ImageNotConfigured` / `PolicyRejected` otherwise).
+{ready,version} + `HarnessReady`: ready needs a configured image (inline,
+ref-resolved or operator default), the event store enabled, and policy
+allowedImages to admit the resolved image (`EventAPIDisabled` /
+`HarnessRefNotFound` / `ImageNotConfigured` / `PolicyRejected` otherwise).
+
+`spec.harness.ref` resolves a same-namespace `AgentHarness` — a reusable
+harness definition carrying the inline harness shape minus `ref`. The
+merged spec feeds image selection and config rendering: inline fields win
+field by field, nested context/recovery/streaming subfields too; the merge
+never mutates the cached agent (config renders from a DeepCopy). A missing
+target defers provisioning (log + 10s requeue) and keeps any running Pod on
+its last good config; an AgentHarness watch re-reconciles the referencing
+agents' sessions on target creation/edits, so a target edit rolls the Pod
+like an inline change and refreshes HarnessReady. AgentHarness status is
+not written yet (`observedGeneration` reserved).
 
 Governance gates the harness workload: `hard.harnessPods` counts active Pods
 labeled `app.kubernetes.io/name=agent-harness` (Succeeded/Failed excluded) and
@@ -1543,8 +1556,8 @@ runtime StatefulSet/Services/PVC — ConfigMap + revisions still render and
 the Ready phase gates on HarnessReady. Removing `spec.image` from an
 image+harness agent deletes the orphaned runtime children (§4 step 5).
 Conversation-state checkpoints (`checkpointEveryTurns`), restart-from-
-checkpoint recovery and streaming (above) are implemented; context
-compaction remains unimplemented.
+checkpoint recovery, streaming and context compaction
+(`context.compaction`: automatic/manual/off) are implemented.
 
 ## 12. Compatibility guarantees
 

@@ -62,6 +62,65 @@ type RenderOptions struct {
 	MaxToolCalls *int32
 }
 
+// resolveHarness merges the referenced AgentHarness spec under the inline
+// harness spec: inline fields win field by field (nested subfields too).
+// Neither input is mutated.
+func resolveHarness(inline *agentv1alpha1.HarnessSpec, ref *agentv1alpha1.AgentHarnessSpec) *agentv1alpha1.HarnessSpec {
+	out := inline.DeepCopy()
+	if ref == nil {
+		return out
+	}
+	if out.Image == "" {
+		out.Image = ref.Image
+	}
+	if out.Version == "" {
+		out.Version = ref.Version
+	}
+	if out.MaxTurns == nil {
+		out.MaxTurns = ref.MaxTurns
+	}
+	if out.MaxDurationSeconds == nil {
+		out.MaxDurationSeconds = ref.MaxDurationSeconds
+	}
+	if ref.Context != nil {
+		if out.Context == nil {
+			out.Context = &agentv1alpha1.HarnessContext{}
+		}
+		if out.Context.Compaction == "" {
+			out.Context.Compaction = ref.Context.Compaction
+		}
+		if out.Context.CheckpointEveryTurns == nil {
+			out.Context.CheckpointEveryTurns = ref.Context.CheckpointEveryTurns
+		}
+	}
+	if ref.Recovery != nil {
+		if out.Recovery == nil {
+			out.Recovery = &agentv1alpha1.HarnessRecovery{}
+		}
+		if out.Recovery.Enabled == nil {
+			out.Recovery.Enabled = ref.Recovery.Enabled
+		}
+		if out.Recovery.MaxAttempts == nil {
+			out.Recovery.MaxAttempts = ref.Recovery.MaxAttempts
+		}
+		if out.Recovery.Backoff == "" {
+			out.Recovery.Backoff = ref.Recovery.Backoff
+		}
+	}
+	if ref.Streaming != nil {
+		if out.Streaming == nil {
+			out.Streaming = &agentv1alpha1.HarnessStreaming{}
+		}
+		if out.Streaming.Enabled == nil {
+			out.Streaming.Enabled = ref.Streaming.Enabled
+		}
+		if out.Streaming.Protocol == "" {
+			out.Streaming.Protocol = ref.Streaming.Protocol
+		}
+	}
+	return out
+}
+
 // BuildConfig renders the harness Config contract from the agent and its
 // resolved tools. The model API key stays env-only, never in the file.
 func BuildConfig(a *agentv1alpha1.ManagedAgent, tools []*agentv1alpha1.AgentTool, opts RenderOptions) (harness.Config, error) {

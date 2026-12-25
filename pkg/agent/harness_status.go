@@ -15,36 +15,55 @@
 package agent
 
 import (
+	"context"
+
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 	"github.com/e2bgateway/agent-operator/pkg/governance"
 )
 
 // reconcileHarnessStatus populates status.harness + HarnessReady (image +
-// event API + policy allowedImages); spec.harness absent clears both.
-// Degraded early returns defer it to the next full reconcile.
-func (r *ManagedAgentReconciler) reconcileHarnessStatus(a *agentv1alpha1.ManagedAgent, pol *agentv1alpha1.AgentPolicy) {
+// event API + policy allowedImages; harness.ref resolves image/version);
+// spec.harness absent clears both. Degraded early returns defer it.
+func (r *ManagedAgentReconciler) reconcileHarnessStatus(ctx context.Context, a *agentv1alpha1.ManagedAgent, pol *agentv1alpha1.AgentPolicy) {
 	if a.Spec.Harness == nil {
 		a.Status.Harness = nil
 		meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionHarnessReady)
 		return
 	}
 	image := a.Spec.Harness.Image
+	version := a.Spec.Harness.Version
+	ready, reason, msg := true, "Ready", "harness image configured and event API enabled"
+	if a.Spec.Harness.Ref != nil {
+		var ah agentv1alpha1.AgentHarness
+		if err := r.Client.Get(ctx, types.NamespacedName{Name: a.Spec.Harness.Ref.Name, Namespace: a.Namespace}, &ah); err == nil {
+			if image == "" {
+				image = ah.Spec.Image
+			}
+			if version == "" {
+				version = ah.Spec.Version
+			}
+		} else if image == "" && r.HarnessImage == "" {
+			ready, reason, msg = false, "HarnessRefNotFound", "spec.harness.ref target "+a.Spec.Harness.Ref.Name+" not found"
+		}
+	}
 	if image == "" {
 		image = r.HarnessImage
 	}
-	ready, reason, msg := true, "Ready", "harness image configured and event API enabled"
 	switch {
 	case !r.EventAPIEnabled:
 		ready, reason, msg = false, "EventAPIDisabled", "event API disabled; harness sessions require the event store"
+	case !ready:
+		// keep the HarnessRefNotFound diagnosis above
 	case image == "":
 		ready, reason, msg = false, "ImageNotConfigured", "no spec.harness.image and no operator default harness image"
 	case pol != nil && pol.Spec.Harness != nil && !governance.HarnessImageAllowed(image, pol.Spec.Harness.AllowedImages):
 		ready, reason, msg = false, "PolicyRejected", "harness image "+image+" not allowed by policy "+pol.Name
 	}
-	a.Status.Harness = &agentv1alpha1.HarnessStatusSummary{Ready: ready, Version: a.Spec.Harness.Version}
+	a.Status.Harness = &agentv1alpha1.HarnessStatusSummary{Ready: ready, Version: version}
 	status := metav1.ConditionTrue
 	if !ready {
 		status = metav1.ConditionFalse

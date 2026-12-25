@@ -15,12 +15,15 @@
 package agent
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 )
@@ -53,7 +56,7 @@ func TestReconcileHarnessStatus(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &ManagedAgentReconciler{HarnessImage: tc.image, EventAPIEnabled: tc.eventsOn}
 			a := &agentv1alpha1.ManagedAgent{Spec: agentv1alpha1.ManagedAgentSpec{Harness: tc.spec}}
-			r.reconcileHarnessStatus(a, tc.policy)
+			r.reconcileHarnessStatus(context.Background(), a, tc.policy)
 			cond := meta.FindStatusCondition(a.Status.Conditions, agentv1alpha1.ConditionHarnessReady)
 			if tc.wantNil {
 				assert.Nil(t, cond)
@@ -76,10 +79,70 @@ func TestReconcileHarnessStatus(t *testing.T) {
 func TestReconcileHarnessStatusClearsOnRemoval(t *testing.T) {
 	r := &ManagedAgentReconciler{HarnessImage: "h:dev", EventAPIEnabled: true}
 	a := &agentv1alpha1.ManagedAgent{Spec: agentv1alpha1.ManagedAgentSpec{Harness: &agentv1alpha1.HarnessSpec{}}}
-	r.reconcileHarnessStatus(a, nil)
+	r.reconcileHarnessStatus(context.Background(), a, nil)
 	require.NotNil(t, a.Status.Harness)
 	a.Spec.Harness = nil
-	r.reconcileHarnessStatus(a, nil)
+	r.reconcileHarnessStatus(context.Background(), a, nil)
 	assert.Nil(t, a.Status.Harness)
 	assert.Nil(t, meta.FindStatusCondition(a.Status.Conditions, agentv1alpha1.ConditionHarnessReady))
+}
+
+// harness.ref resolves the AgentHarness image/version for readiness; inline
+// fields win, and a missing target with no operator default is diagnosed.
+func TestReconcileHarnessStatusRef(t *testing.T) {
+	ah := &agentv1alpha1.AgentHarness{
+		Name: "base", Namespace: "default",
+		Spec: agentv1alpha1.AgentHarnessSpec{Image: "h:ref", Version: "ref-v1"},
+	}
+	cases := []struct {
+		name       string
+		spec       *agentv1alpha1.HarnessSpec
+		image      string
+		withRef    bool
+		wantReady  bool
+		wantReason string
+		wantVer    string
+	}{
+		{
+			name: "ref image and version resolved", spec: &agentv1alpha1.HarnessSpec{
+				Ref: &corev1.LocalObjectReference{Name: "base"},
+			}, withRef: true, wantReady: true, wantReason: "Ready", wantVer: "ref-v1",
+		},
+		{
+			name: "inline image and version win", spec: &agentv1alpha1.HarnessSpec{
+				Ref: &corev1.LocalObjectReference{Name: "base"}, Image: "h:inline", Version: "inline-v1",
+			}, withRef: true, wantReady: true, wantReason: "Ready", wantVer: "inline-v1",
+		},
+		{
+			name: "missing ref without default", spec: &agentv1alpha1.HarnessSpec{
+				Ref: &corev1.LocalObjectReference{Name: "absent"},
+			}, wantReason: "HarnessRefNotFound",
+		},
+		{
+			name: "missing ref falls back to operator default", spec: &agentv1alpha1.HarnessSpec{
+				Ref: &corev1.LocalObjectReference{Name: "absent"},
+			}, image: "h:dev", wantReady: true, wantReason: "Ready",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := harnessOnlyScheme(t)
+			b := fake.NewClientBuilder().WithScheme(s)
+			if tc.withRef {
+				b = b.WithObjects(ah)
+			}
+			r := &ManagedAgentReconciler{Client: b.Build(), HarnessImage: tc.image, EventAPIEnabled: true}
+			a := &agentv1alpha1.ManagedAgent{
+				Name: "a", Namespace: "default",
+				Spec: agentv1alpha1.ManagedAgentSpec{Harness: tc.spec},
+			}
+			r.reconcileHarnessStatus(context.Background(), a, nil)
+			cond := meta.FindStatusCondition(a.Status.Conditions, agentv1alpha1.ConditionHarnessReady)
+			require.NotNil(t, cond)
+			require.NotNil(t, a.Status.Harness)
+			assert.Equal(t, tc.wantReady, a.Status.Harness.Ready)
+			assert.Equal(t, tc.wantReason, cond.Reason)
+			assert.Equal(t, tc.wantVer, a.Status.Harness.Version)
+		})
+	}
 }

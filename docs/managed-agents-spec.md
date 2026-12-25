@@ -11,13 +11,13 @@ Implementation detail lives in [architecture.md](architecture.md).
 ## 1. Target capability model
 
 The Managed Agents model decomposes a managed agent platform into nine
-capabilities. This project maps them onto nine CRDs plus a data-plane
+capabilities. This project maps them onto ten CRDs plus a data-plane
 service:
 
 | Capability | Meaning | Project carrier |
 | --- | --- | --- |
 | Agent | declarative agent definition: runtime, model, tools, defaults | `ManagedAgent` |
-| Harness | platform-managed agent loop (turns, context, recovery, streaming) | `ManagedAgent.spec.harness` (inline image/limits + context.checkpointEveryTurns + recovery + streaming wired via `pkg/harnessctrl`; context.compaction reserved); independent AgentHarness CRD future |
+| Harness | platform-managed agent loop (turns, context, recovery, streaming) | `ManagedAgent.spec.harness` (inline image/limits + context.compaction/checkpointEveryTurns + recovery + streaming wired via `pkg/harnessctrl`) + `AgentHarness` CRD resolved by `harness.ref` (inline-over-ref merge) |
 | Environment | reusable execution boundary: sandbox blueprint, network, credentials, lifecycle | `AgentEnvironment` |
 | Session | long-lived, event-driven conversation/work context with declarative lifecycle | `AgentSession` (dual-track: legacy + event-mode) |
 | Events | durable, replayable transcript; append-only log + checkpoints + live stream | `pkg/events` + operator-managed `agent-event-api` (data plane) |
@@ -30,7 +30,7 @@ service:
 Design stance: the operator is a Kubernetes control plane, not an agent
 runtime. It renders desired state and drives contracts; agent code runs in
 user images (legacy-http or a native protocol selected via AgentRuntime),
-behind an external endpoint, or, in future, a platform harness. Transcripts
+behind an external endpoint, or in the platform harness. Transcripts
 never live in CRD status — only pointers and summaries.
 
 ## 2. Resource map (implemented vs reserved vs future)
@@ -46,16 +46,27 @@ environmentRef (default environment for sessions); sessionDefaults
 phase/readyReplicas/currentRevision/conditions (incl. RuntimeReady).
 
 Wired: harness inline image/maxTurns/maxDurationSeconds (per-session
-harness Pods, `pkg/harnessctrl`), model.provider/parameters (harness
-config), harness.streaming (enabled/protocol, default enabled/sse),
-status.harness, condition HarnessReady.
+harness Pods, `pkg/harnessctrl`), harness.context (compaction
+automatic/manual/off + checkpointEveryTurns), harness.recovery,
+harness.streaming (enabled/protocol, default enabled/sse), harness.ref
+(same-namespace AgentHarness; inline fields override field by field),
+model.provider/parameters (harness config), status.harness, condition
+HarnessReady.
 
-Reserved: harness.context.compaction, harness.ref,
-systemPromptRef, quotaRef (admission reads the namespace `default` quota),
-status.environment/endpoints, conditions
+Reserved: systemPromptRef, quotaRef (admission reads the namespace
+`default` quota), status.environment/endpoints, conditions
 EnvironmentReady/ToolsReady/PolicyAccepted.
 
-Future: AgentHarness CRD.
+### AgentHarness
+
+Implemented: namespaced reusable harness definition — spec
+image/version/maxTurns/maxDurationSeconds + context/recovery/streaming
+(the inline `spec.harness` shape minus `ref`), resolved by
+`ManagedAgent.spec.harness.ref` with inline-over-ref merge (nested
+subfields too); a missing target defers harness provisioning and keeps any
+running Pod. Status subresource exists.
+
+Reserved: status.observedGeneration (no controller writes status yet).
 
 ### AgentEnvironment
 
@@ -165,8 +176,8 @@ storageBytes, estimatedCostPerDay.
 
 ### Not yet CRDs
 
-AgentHarness (post-Phase 3). The Event API is a service, not a CRD —
-deliberately, to keep the data plane stateless.
+The Event API is a service, not a CRD — deliberately, to keep the data
+plane stateless.
 
 ## 3. Runtime selection principles
 
@@ -190,12 +201,14 @@ The selection semantics are carried by additive fields:
    the platform runs the agent loop against the model API, consuming/producing
    session events. The operator (`pkg/harnessctrl`) renders a per-session
    harness Pod + identity + config from `spec.harness` and the agent controller
-   reports `status.harness` / `HarnessReady`; context.checkpointEveryTurns +
-   recovery + streaming (enabled/protocol) are rendered and honored,
-   context.compaction remains reserved. Recovery exhaustion (non-zero exit in
-   CrashLoopBackOff) surfaces as session phase Failed via the `HarnessFailed`
-   condition; `execution.mode=sync` tasks wait for the correlated assistant
-   reply. `harness.ref` points at a future AgentHarness CRD.
+   reports `status.harness` / `HarnessReady`; context.compaction
+   (automatic/manual/off) + checkpointEveryTurns + recovery + streaming
+   (enabled/protocol) are rendered and honored. Recovery exhaustion (non-zero
+   exit in CrashLoopBackOff) surfaces as session phase Failed via the
+   `HarnessFailed` condition; `execution.mode=sync` tasks wait for the
+   correlated assistant reply. `harness.ref` resolves a same-namespace
+   AgentHarness; inline fields override it field by field (a missing target
+   defers provisioning, keeping any running Pod).
    With `spec.image` empty (harness-only) the agent renders ConfigMap +
    revisions but no runtime StatefulSet/Services/PVC; the Ready phase
    gates on HarnessReady instead of runtime replicas.

@@ -27,15 +27,9 @@ history below; the reserved-field table (§2) tracks what stays inert.
 
 Still open within the harness surface (reserved fields or future work):
 
-- **`harness.ref` / AgentHarness CRD**: a reusable harness definition is a
-  post-Phase-3 placeholder; today the harness config is rendered inline from
-  `spec.harness`.
 - **Tool approval events**: configured harness tools are approval-free;
   `tool.call.approval_required`/`approved`/`rejected` are never produced
   (Phase 4 approval state machine).
-- **Temperature on newer models**: the adapter drops
-  `model.parameters.temperature` for Opus 4.7+/Sonnet 5/Fable 5 (warn
-  logged); other models keep verbatim forwarding with [0,1] validation.
 - **Sync waits across operator rollback**: a sync task in `SyncWaiting` is
   completed only by the new controller's wait fast path. Rolling the operator
   back to a pre-sync build leaves such tasks Running without a consumer (the
@@ -116,7 +110,8 @@ additive.
 
 | Field | State |
 | --- | --- |
-| `ManagedAgent.spec.harness` (incl. `harness.ref`) | image/maxTurns/maxDurationSeconds wired (per-session harness Pods, `pkg/harnessctrl`); context.checkpointEveryTurns + recovery (enabled/maxAttempts/backoff) + streaming (enabled/protocol, default enabled/sse) rendered and honored; context.compaction (automatic/manual/off, default automatic) wired; `ref` a later CRD |
+| `ManagedAgent.spec.harness` (incl. `harness.ref`) | image/maxTurns/maxDurationSeconds wired (per-session harness Pods, `pkg/harnessctrl`); context.checkpointEveryTurns + recovery (enabled/maxAttempts/backoff) + streaming (enabled/protocol, default enabled/sse) rendered and honored; context.compaction (automatic/manual/off, default automatic) wired; `ref` resolves a same-namespace AgentHarness (inline fields override field by field) |
+| `AgentHarness.status.observedGeneration` | reserved — the new kind's spec is read by `harness.ref` resolution, but no controller writes its status yet |
 | `ManagedAgent.spec.systemPromptRef` | reserved — config rendering reads only `spec.systemPrompt` |
 | `ManagedAgent.spec.quotaRef` | recorded for governance; admission always reads the namespace's `default` AgentQuota |
 | `ManagedAgent.status.harness` / `.environment` / `.endpoints` | `status.harness` populated by the agent controller; `.environment` / `.endpoints` never populated |
@@ -333,6 +328,9 @@ completed-history summary below. Still open:
   caller's `sessionId` (pkg/toolserver/mcp.go), so harness MCP tool calls
   are session-scoped like the REST path; an absent or empty `sessionId`
   falls back to the shared `mcp` workspace (legacy behavior).
+- **Temperature on newer models**: the adapter drops
+  `model.parameters.temperature` for Opus 4.7+/Sonnet 5/Fable 5 (warn
+  logged); other models keep verbatim forwarding with [0,1] validation.
 - **Full `tool_use`/`tool_result` block fidelity**: replay and live turns
   carry structured blocks (`modeladapter.Message.Blocks`): assistant
   `tool_use` reconstructed from `tool.call.planned`, user `tool_result`
@@ -363,6 +361,14 @@ completed-history summary below. Still open:
   aliasing to the earlier reply. Same-UID resubmission stays idempotent;
   annotation-less (pre-upgrade) sessions keep name-prefix matching until
   recreated. `legitWakeAlias` producer authentication is unchanged.
+- **AgentHarness CRD + `harness.ref` resolution**: the namespaced
+  `AgentHarness` kind carries a reusable harness definition (image/version/
+  limits/context/recovery/streaming); `spec.harness.ref` resolves it in the
+  same namespace and merges field by field with inline fields winning
+  (nested subfields too). A missing target defers provisioning (10s requeue,
+  any running Pod keeps its last good config); AgentHarness watches roll
+  referencing sessions' Pods and refresh agent HarnessReady.
+  `status.observedGeneration` stays reserved (§2).
 - **Phase 0/1 minors (10/10)**: CI bundle drift gate; example
   newline; CheckSessionQuota merged into CheckSessionAdmission (+1 concurrent
   slot semantics pinned); NP-delete ownerRef verification; ConditionReady

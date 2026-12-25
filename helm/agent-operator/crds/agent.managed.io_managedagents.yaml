@@ -122,8 +122,8 @@ spec:
                     type: object
                   ref:
                     description: |-
-                      ref references a reusable AgentHarness (reserved; the AgentHarness CRD
-                      arrives in a later phase). Inline fields below are the phase-1 path.
+                      ref references a reusable AgentHarness; inline fields below override it
+                      field by field.
                     properties:
                       name:
                         default: ""
