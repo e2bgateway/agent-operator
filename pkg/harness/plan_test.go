@@ -184,19 +184,18 @@ func TestRestartLegacyHashlessPlanResumes(t *testing.T) {
 	require.Equal(t, "done", payloadString(t, msgs[1], "message"))
 }
 
-// TestRecoveryResultRepresentation: the stored result feedback must match the
-// live callTool formatting for JSON-string, plain-text and JSON-object bodies.
-// tu1's result lands, tu2's append crashes; the restart skips tu1 (stored
-// feedback) and re-POSTs tu2, so both representations sit side by side.
+// TestRecoveryResultRepresentation: the stored tool_result block must match
+// the live callTool representation for JSON-string, plain-text and JSON-object
+// bodies. tu1's result lands, tu2's append crashes; the restart skips tu1
+// (stored result) and re-POSTs tu2, so both representations sit side by side.
 func TestRecoveryResultRepresentation(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		body string
-		want string
 	}{
-		{"json string stays quoted", `"hello"`, `Tool echo returned: "hello"`},
-		{"plain text unchanged", `plain text`, `Tool echo returned: plain text`},
-		{"json object unchanged", `{"echo":"a"}`, `Tool echo returned: {"echo":"a"}`},
+		{"json string stays quoted", `"hello"`},
+		{"plain text unchanged", `plain text`},
+		{"json object unchanged", `{"echo":"a"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			toolSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -237,10 +236,19 @@ func TestRecoveryResultRepresentation(t *testing.T) {
 			require.Len(t, reqs, 2, "the stored plan resumes without a new model call")
 			require.Equal(t, []modeladapter.Message{
 				{Role: "user", Content: "message A"},
-				{Role: "assistant", Content: "calling"},
-				{Role: "user", Content: tc.want},
-				{Role: "user", Content: tc.want},
-			}, reqs[1].Messages, "the recovered feedback matches the live representation")
+				{Role: "assistant", Content: "calling", Blocks: []modeladapter.ContentBlock{
+					{Type: "text", Text: "calling"},
+					{Type: "tool_use", ID: "tu1", Name: "echo", Input: json.RawMessage(`{"text":"a"}`)},
+					{Type: "tool_use", ID: "tu2", Name: "echo", Input: json.RawMessage(`{"text":"b"}`)},
+				}},
+				{Role: "user", Blocks: []modeladapter.ContentBlock{
+					{Type: "tool_result", ToolUseID: "tu1", Content: tc.body},
+				}},
+				{Role: "user", Blocks: []modeladapter.ContentBlock{
+					{Type: "tool_result", ToolUseID: "tu2", Content: tc.body},
+				}},
+			}, reqs[1].Messages, "the recovered result block matches the live representation")
+			requireNoDuplicateToolUseIDs(t, reqs[1].Messages)
 		})
 	}
 }
@@ -297,6 +305,9 @@ func TestRestartRejectedPlanAllResultsReused(t *testing.T) {
 	require.Equal(t, []modeladapter.Message{
 		{Role: "user", Content: "message A"},
 		{Role: "assistant", Content: "calling"},
+		{Role: "user", Blocks: []modeladapter.ContentBlock{
+			{Type: "tool_result", ToolUseID: "tu1", Content: `{"echo":"a"}`},
+		}},
 		{Role: "user", Content: "message B"},
 	}, reqs[1].Messages)
 }
@@ -362,7 +373,9 @@ func TestRestartRejectedPlanPendingToolRedrivesWithFeedback(t *testing.T) {
 	require.Equal(t, []modeladapter.Message{
 		{Role: "user", Content: "message A"},
 		{Role: "assistant", Content: "calling"},
-		{Role: "user", Content: `Tool echo returned: {"echo":"a"}`},
+		{Role: "user", Blocks: []modeladapter.ContentBlock{
+			{Type: "tool_result", ToolUseID: "tu1", Content: `{"echo":"a"}`},
+		}},
 	}, reqs[1].Messages, "the completed tool's stored result feeds the fresh model call")
 
 	bID := f.appendUser(t, "message B")

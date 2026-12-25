@@ -35,9 +35,6 @@ Still open within the harness surface (reserved fields or future work):
 - **Tool approval events**: configured harness tools are approval-free;
   `tool.call.approval_required`/`approved`/`rejected` are never produced
   (Phase 4 approval state machine).
-- **Full `tool_use`/`tool_result` block fidelity**: cross-turn tool context is
-  text-only (replay carries user/assistant messages, correlated replies kept
-  in thread order); full block fidelity needs an adapter Message extension.
 - **Non-Anthropic providers**: `model.provider` is recorded; only the
   Anthropic wire format is implemented.
 - **Temperature on newer models**: the adapter drops
@@ -349,6 +346,13 @@ completed-history summary below. Still open:
   caller's `sessionId` (pkg/toolserver/mcp.go), so harness MCP tool calls
   are session-scoped like the REST path; an absent or empty `sessionId`
   falls back to the shared `mcp` workspace (legacy behavior).
+- **Full `tool_use`/`tool_result` block fidelity**: replay and live turns
+  carry structured blocks (`modeladapter.Message.Blocks`): assistant
+  `tool_use` reconstructed from `tool.call.planned`, user `tool_result`
+  from `tool.call.result`, kept in thread order. Checkpoints keep the
+  `Content` text fallback for old readers; legacy string-content requests
+  stay byte-identical on the wire and old checkpoints load unchanged
+  (graceful degradation both directions).
 - **Phase 0/1 minors (10/10)**: CI bundle drift gate; example
   newline; CheckSessionQuota merged into CheckSessionAdmission (+1 concurrent
   slot semantics pinned); NP-delete ownerRef verification; ConditionReady

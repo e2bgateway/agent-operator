@@ -29,10 +29,12 @@ import (
 	"strings"
 )
 
-// Message is one conversation turn sent to the model.
+// Message is one conversation turn sent to the model. Content is the text
+// fallback (always populated); Blocks carries structured tool context.
 type Message struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role    string         `json:"role"`
+	Content string         `json:"content"`
+	Blocks  []ContentBlock `json:"blocks,omitempty"`
 }
 
 // Tool declares a client-side tool the model may invoke.
@@ -222,7 +224,7 @@ func (c *Client) requestBody(req Request) ([]byte, error) {
 		"model":      c.Model,
 		"max_tokens": maxTokens,
 		"system":     req.System,
-		"messages":   req.Messages,
+		"messages":   wireMessages(req.Messages),
 	}
 	if len(req.Tools) > 0 {
 		tools := make([]map[string]any, 0, len(req.Tools))

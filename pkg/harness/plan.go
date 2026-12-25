@@ -118,13 +118,13 @@ func planResponse(p toolPlanPayload) modeladapter.Response {
 func rejectedPlanContext(msgs []modeladapter.Message, st *runState, triggerID string, p turnPlan) []modeladapter.Message {
 	if p.resp.Text != "" {
 		text := modeladapter.Message{Role: "assistant", Content: p.resp.Text}
-		if len(msgs) == 0 || msgs[len(msgs)-1] != text {
+		if !carriesMessage(msgs, text) {
 			msgs = append(msgs, text)
 		}
 	}
 	for _, tu := range p.resp.ToolUses {
-		if fb, ok := st.toolResults[triggerID+":"+tu.ID]; ok {
-			msgs = append(msgs, modeladapter.Message{Role: "user", Content: fb})
+		if fb, ok := st.toolResults[triggerID+":"+tu.ID]; ok && !carriesToolResult(msgs, tu.ID) {
+			msgs = append(msgs, storedResultMessage(triggerID+":"+tu.ID, tu.ID, fb, st))
 		}
 	}
 	return msgs
@@ -186,6 +186,12 @@ func recordResult(st *runState, ev events.Event) {
 		}
 		st.toolResults[corr+":"+id] = fb
 	}
+	if blk, ok := toolResultBlock(ev.Payload, id); ok {
+		if st.toolBlocks == nil {
+			st.toolBlocks = make(map[string]modeladapter.ContentBlock)
+		}
+		st.toolBlocks[corr+":"+id] = blk
+	}
 }
 
 // resultToolUseID reads the toolUseId from the payload, falling back to the
@@ -202,6 +208,28 @@ func resultToolUseID(ev events.Event) string {
 		return parts[3]
 	}
 	return ""
+}
+
+// toolResultBlock rebuilds the tool_result block from a stored result payload.
+func toolResultBlock(raw json.RawMessage, toolUseID string) (modeladapter.ContentBlock, bool) {
+	var p struct {
+		Tool         string          `json:"tool"`
+		Error        string          `json:"error"`
+		Result       json.RawMessage `json:"result"`
+		ResultIsJSON bool            `json:"resultIsJSON"`
+	}
+	if err := json.Unmarshal(raw, &p); err != nil || p.Tool == "" {
+		return modeladapter.ContentBlock{}, false
+	}
+	if p.Error != "" {
+		return modeladapter.ContentBlock{Type: "tool_result", ToolUseID: toolUseID, Content: p.Error, IsError: true}, true
+	}
+	out := string(p.Result)
+	var s string
+	if !p.ResultIsJSON && json.Unmarshal(p.Result, &s) == nil && !json.Valid([]byte(s)) {
+		out = s
+	}
+	return modeladapter.ContentBlock{Type: "tool_result", ToolUseID: toolUseID, Content: out}, true
 }
 
 // toolFeedback rebuilds the model-facing content from a stored
