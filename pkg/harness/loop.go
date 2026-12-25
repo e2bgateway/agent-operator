@@ -526,17 +526,28 @@ func (l *Loop) processReads(ctx context.Context, sess *agentv1alpha1.AgentSessio
 // the label pkg/task sets on <task>-sess.
 const taskSessionLabel = "agent.managed.io/task"
 
+// creatingTaskUIDAnnotation mirrors pkg/task: the creating task's UID, set
+// once at session creation; pairing scopes to it when present.
+const creatingTaskUIDAnnotation = "agent.managed.io/creating-task-uid"
+
 // pairedWakes reports whether a and b are the create-session duplicate pair:
 // this session's initial:<UID> enqueue and its creating task's task:<UID> wake
-// (correlationId = the session's task label). Distinct tasks never pair.
+// (correlationId = the session's task label). Pairing is UID-scoped when the
+// creating-task annotation exists; annotation-less (pre-upgrade) sessions keep
+// name matching. Distinct tasks never pair.
 func pairedWakes(sess *agentv1alpha1.AgentSession, a, b events.Event) bool {
 	initial, task := a, b
 	if initial.IdempotencyKey != "initial:"+string(sess.UID) {
 		initial, task = task, initial
 	}
-	return initial.IdempotencyKey == "initial:"+string(sess.UID) &&
-		strings.HasPrefix(task.IdempotencyKey, "task:") &&
-		task.CorrelationID != "" && task.CorrelationID == sess.Labels[taskSessionLabel]
+	if initial.IdempotencyKey != "initial:"+string(sess.UID) ||
+		task.CorrelationID == "" || task.CorrelationID != sess.Labels[taskSessionLabel] {
+		return false
+	}
+	if uid := sess.Annotations[creatingTaskUIDAnnotation]; uid != "" {
+		return task.IdempotencyKey == "task:"+uid
+	}
+	return strings.HasPrefix(task.IdempotencyKey, "task:")
 }
 
 // dispatchRun drives one create-session wake pair: the driver is the last

@@ -59,15 +59,6 @@ Still open within the harness surface (reserved fields or future work):
   with a re-inserted older row), so a base-era update to an existing checkpoint
   ID in the legacy slot is not re-copied over the head-era keyed row — prefix
   recovery would read the older keyed snapshot.
-- **Same-name session reuse deduplicates identical wakes**: create-session reuse
-  matches the task name and agent (not the task UID), and the harness pairs a
-  task wake with the session's initial wake by that name. A later same-name
-  task instance admitted to the still-running session with an identical prompt
-  can therefore alias to the earlier reply (idempotent-resubmission semantics)
-  rather than drive a fresh turn. A distinct task instance that needs fresh work
-  must use a distinct task/session name. UID-scoped pairing (recording the
-  creating task UID on the session) is the follow-up if per-instance freshness
-  is required.
 - **Short-page continuation across event-API upgrade**: a head event-API Read
   can return a short page when the resolved-byte budget is reached, and head
   consumers continue until an empty page. A pre-continuation consumer treats a
@@ -364,6 +355,14 @@ completed-history summary below. Still open:
   `tool_calls` by index and requires `[DONE]` before completion;
   empty/`anthropic` keeps the byte-identical Anthropic wire format;
   unknown providers fail fast at harness startup.
+- **UID-scoped create-session wake pairing**: the creating task's UID is
+  recorded once at session creation (`agent.managed.io/creating-task-uid`);
+  `pairedWakes` (harness) and `pairedCreateSessionWakes` (task) require
+  `task:<creatingUID>` when the annotation is present, so a recreated
+  same-name task with an identical prompt drives a fresh turn instead of
+  aliasing to the earlier reply. Same-UID resubmission stays idempotent;
+  annotation-less (pre-upgrade) sessions keep name-prefix matching until
+  recreated. `legitWakeAlias` producer authentication is unchanged.
 - **Phase 0/1 minors (10/10)**: CI bundle drift gate; example
   newline; CheckSessionQuota merged into CheckSessionAdmission (+1 concurrent
   slot semantics pinned); NP-delete ownerRef verification; ConditionReady
