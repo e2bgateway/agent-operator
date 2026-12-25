@@ -139,6 +139,63 @@ func TestRecoveryDrivesPendingMiddleWakeWithInput(t *testing.T) {
 		"C's turn must carry its own request text")
 }
 
+// TestEmptyReplyWakeKeepsInputAcrossCompaction: an empty-text no-tool reply
+// emits no correlated assistant event, so its trigger must NOT count as
+// answered live — a later checkpoint's compaction keeps the group and the
+// restart drives the wake WITH its input (F2 invariant in the empty-reply corner).
+func TestEmptyReplyWakeKeepsInputAcrossCompaction(t *testing.T) {
+	big := strings.Repeat("x", 300<<10)
+	f := newLoopFixture(t,
+		mockllm.Script{Text: "reply A"},
+		mockllm.Script{Text: "", Thinking: "hmm"}, // B: thinking-only, no assistant event
+		mockllm.Script{Text: "reply C"},
+		mockllm.Script{Text: "reply B late"},
+	)
+	cfg := Config{Harness: Limits{CheckpointEveryTurns: 1, Compaction: "automatic"}}
+	f.appendKeyedUser(t, "task:uid-t1", "t1", "first "+big)
+	bID := f.appendKeyedUser(t, "task:uid-t2", "t2", "second "+big)
+	f.appendKeyedUser(t, "task:uid-t3", "t3", "third "+big)
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	t.Cleanup(cancel1)
+	done1 := make(chan error, 1)
+	go func() { done1 <- f.loop(cfg).Run(ctx1) }()
+	// Turn 3 (C) checkpoints after B's empty turn marked itself landed (bug)
+	// or stayed pending (fix); cancel once that checkpoint is durable.
+	waitFor(t, func() bool {
+		cp := f.checkpoint(t)
+		return cp != nil && cp.CheckpointID == harnessCheckpointID("uid-s1", 3)
+	})
+	cancel1()
+	select {
+	case err := <-done1:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("first run did not exit")
+	}
+	f.setDesiredState(t, agentv1alpha1.DesiredStateRunning)
+
+	var cs conversationState
+	require.NoError(t, json.Unmarshal(f.checkpoint(t).State, &cs))
+	kept := false
+	for _, m := range cs.Messages {
+		kept = kept || (m.Role == "user" && m.Content == "second "+big)
+	}
+	require.True(t, kept, "an empty-reply wake stays pending: compaction must keep its input")
+
+	// Restart: B has no correlated reply in the stream, so catch-up re-drives
+	// it — with its request text preserved from the checkpoint.
+	f.run(t, f.loop(cfg))
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 3 })
+	msgs := f.eventsOfType(t, events.TypeAssistantMessage)
+	require.Equal(t, bID, msgs[2].CorrelationID)
+	reqs := f.llm.Requests()
+	require.Len(t, reqs, 4)
+	last := reqs[3].Messages[len(reqs[3].Messages)-1].Content
+	require.Equal(t, contentMarker("second "+big), contentMarker(last),
+		"the re-driven empty-reply wake must carry its own request text")
+}
+
 // TestResumeKeepsToolTranscriptContiguous: the turn-1 checkpoint carries a
 // later wake B after A's partial tool turn (plan + assistant landed, no tool
 // ran). On restart A's stored plan resumes: its tool_result must follow its

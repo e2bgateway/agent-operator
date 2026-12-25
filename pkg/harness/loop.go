@@ -755,9 +755,11 @@ func (l *Loop) turn(ctx context.Context, sess *agentv1alpha1.AgentSession, strea
 			}
 		}
 		if len(resp.ToolUses) == 0 {
-			// The turn fully landed: record it live so compaction and dedup
-			// see the answered state without waiting for the next scan.
-			st.markLanded(triggerID)
+			// Mirror appendTurnEvents: only a non-empty reply emits the
+			// correlated assistant event that marks the trigger answered.
+			if resp.Text != "" {
+				st.markLanded(triggerID)
+			}
 			return nil
 		}
 		// Full tool_use/tool_result block fidelity; Content keeps the text

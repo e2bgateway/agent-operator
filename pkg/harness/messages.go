@@ -81,9 +81,9 @@ func carriesToolResult(msgs []modeladapter.Message, toolUseID string) bool {
 	return false
 }
 
-// boundTriggerContext drops trigger groups newer than the driven one: the
-// recovered prefix is not upTo-bounded, and a later checkpointed wake must
-// not sit between the driven turn's tool_use and its resumed tool results.
+// boundTriggerContext drops trigger groups newer than the driven one: a later
+// checkpointed wake must not precede the driven turn's resumed tool results.
+// Legacy prefixes without trigger metadata stay untouched (may still misorder).
 func boundTriggerContext(msgs []modeladapter.Message, triggers []TriggerRef, triggerID string) ([]modeladapter.Message, []TriggerRef) {
 	for i, tr := range triggers {
 		if tr.EventID != triggerID {
