@@ -59,7 +59,7 @@ func TestReconcileHarnessStatus(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &ManagedAgentReconciler{HarnessImage: tc.image, EventAPIEnabled: tc.eventsOn}
 			a := &agentv1alpha1.ManagedAgent{Spec: agentv1alpha1.ManagedAgentSpec{Harness: tc.spec}}
-			r.reconcileHarnessStatus(context.Background(), a, tc.policy)
+			require.NoError(t, r.reconcileHarnessStatus(context.Background(), a, tc.policy))
 			cond := meta.FindStatusCondition(a.Status.Conditions, agentv1alpha1.ConditionHarnessReady)
 			if tc.wantNil {
 				assert.Nil(t, cond)
@@ -82,12 +82,61 @@ func TestReconcileHarnessStatus(t *testing.T) {
 func TestReconcileHarnessStatusClearsOnRemoval(t *testing.T) {
 	r := &ManagedAgentReconciler{HarnessImage: "h:dev", EventAPIEnabled: true}
 	a := &agentv1alpha1.ManagedAgent{Spec: agentv1alpha1.ManagedAgentSpec{Harness: &agentv1alpha1.HarnessSpec{}}}
-	r.reconcileHarnessStatus(context.Background(), a, nil)
+	require.NoError(t, r.reconcileHarnessStatus(context.Background(), a, nil))
 	require.NotNil(t, a.Status.Harness)
 	a.Spec.Harness = nil
-	r.reconcileHarnessStatus(context.Background(), a, nil)
+	require.NoError(t, r.reconcileHarnessStatus(context.Background(), a, nil))
 	assert.Nil(t, a.Status.Harness)
 	assert.Nil(t, meta.FindStatusCondition(a.Status.Conditions, agentv1alpha1.ConditionHarnessReady))
+}
+
+// A transient ref-Get error must not flap a previously-Ready condition:
+// the error propagates (caller requeues) and the existing status is kept
+// until a lookup succeeds.
+func TestReconcileHarnessStatusTransientRefError(t *testing.T) {
+	ah := &agentv1alpha1.AgentHarness{
+		Name: "base", Namespace: "default",
+		Spec: agentv1alpha1.AgentHarnessSpec{Image: "h:ref", Version: "ref-v1"},
+	}
+	var fail bool
+	b := fake.NewClientBuilder().WithScheme(harnessOnlyScheme(t)).WithObjects(ah).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*agentv1alpha1.AgentHarness); ok && fail {
+					return errors.New("api server unavailable")
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		})
+	r := &ManagedAgentReconciler{Client: b.Build(), EventAPIEnabled: true}
+	a := &agentv1alpha1.ManagedAgent{
+		Name: "a", Namespace: "default",
+		Spec: agentv1alpha1.ManagedAgentSpec{Harness: &agentv1alpha1.HarnessSpec{
+			Ref: &corev1.LocalObjectReference{Name: "base"},
+		}},
+	}
+	// Seed a previously-Ready status (ref + no inline image + no default).
+	a.Status.Harness = &agentv1alpha1.HarnessStatusSummary{Ready: true, Version: "old-v1"}
+	meta.SetStatusCondition(&a.Status.Conditions, metav1.Condition{
+		Type: agentv1alpha1.ConditionHarnessReady, Status: metav1.ConditionTrue, Reason: "Ready",
+	})
+
+	fail = true
+	require.Error(t, r.reconcileHarnessStatus(context.Background(), a, nil))
+	cond := meta.FindStatusCondition(a.Status.Conditions, agentv1alpha1.ConditionHarnessReady)
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionTrue, cond.Status)
+	assert.Equal(t, "Ready", cond.Reason)
+	require.NotNil(t, a.Status.Harness)
+	assert.True(t, a.Status.Harness.Ready)
+
+	// Retry succeeds: the lookup resolves and the status stays Ready.
+	fail = false
+	require.NoError(t, r.reconcileHarnessStatus(context.Background(), a, nil))
+	cond = meta.FindStatusCondition(a.Status.Conditions, agentv1alpha1.ConditionHarnessReady)
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionTrue, cond.Status)
+	assert.Equal(t, "ref-v1", a.Status.Harness.Version)
 }
 
 // harness.ref resolves the AgentHarness image/version for readiness; inline
@@ -105,6 +154,7 @@ func TestReconcileHarnessStatusRef(t *testing.T) {
 		image      string
 		withRef    bool
 		getErr     error
+		wantErr    bool
 		wantReady  bool
 		wantReason string
 		wantVer    string
@@ -135,9 +185,9 @@ func TestReconcileHarnessStatusRef(t *testing.T) {
 			}, wantReason: "HarnessRefNotFound",
 		},
 		{
-			name: "transient Get error does not flap", spec: &agentv1alpha1.HarnessSpec{
+			name: "transient Get error returns err and preserves status", spec: &agentv1alpha1.HarnessSpec{
 				Ref: &corev1.LocalObjectReference{Name: "base"}, Image: "h:inline",
-			}, getErr: errors.New("api server unavailable"), wantReady: true, wantReason: "Ready",
+			}, getErr: errors.New("api server unavailable"), wantErr: true, wantReady: true, wantReason: "Ready", wantVer: "seed-v1",
 		},
 	}
 	for _, tc := range cases {
@@ -162,7 +212,19 @@ func TestReconcileHarnessStatusRef(t *testing.T) {
 				Name: "a", Namespace: "default",
 				Spec: agentv1alpha1.ManagedAgentSpec{Harness: tc.spec},
 			}
-			r.reconcileHarnessStatus(context.Background(), a, nil)
+			if tc.getErr != nil {
+				// Seed a previously-Ready status the transient error must keep.
+				a.Status.Harness = &agentv1alpha1.HarnessStatusSummary{Ready: true, Version: "seed-v1"}
+				meta.SetStatusCondition(&a.Status.Conditions, metav1.Condition{
+					Type: agentv1alpha1.ConditionHarnessReady, Status: metav1.ConditionTrue, Reason: "Ready",
+				})
+			}
+			err := r.reconcileHarnessStatus(context.Background(), a, nil)
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
 			cond := meta.FindStatusCondition(a.Status.Conditions, agentv1alpha1.ConditionHarnessReady)
 			require.NotNil(t, cond)
 			require.NotNil(t, a.Status.Harness)

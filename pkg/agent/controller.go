@@ -268,7 +268,9 @@ func (r *ManagedAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionToolNotFound)
 	meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionQuotaExceeded)
 	meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionSandboxCRDNotInstalled)
-	r.reconcileHarnessStatus(ctx, &a, resolvedPol)
+	if err := r.reconcileHarnessStatus(ctx, &a, resolvedPol); err != nil {
+		return ctrl.Result{}, err // transient ref lookup: requeue, status preserved
+	}
 
 	// Re-resolve the runtime after the re-Get (cheap Get) so the condition
 	// reflects live state, then gate the Ready phase on it.

@@ -28,12 +28,13 @@ import (
 
 // reconcileHarnessStatus populates status.harness + HarnessReady (image +
 // event API + policy allowedImages; harness.ref resolves image/version);
-// spec.harness absent clears both. Degraded early returns defer it.
-func (r *ManagedAgentReconciler) reconcileHarnessStatus(ctx context.Context, a *agentv1alpha1.ManagedAgent, pol *agentv1alpha1.AgentPolicy) {
+// spec.harness absent clears both. A transient ref-Get error returns err
+// with the status untouched so the caller requeues without flapping.
+func (r *ManagedAgentReconciler) reconcileHarnessStatus(ctx context.Context, a *agentv1alpha1.ManagedAgent, pol *agentv1alpha1.AgentPolicy) error {
 	if a.Spec.Harness == nil {
 		a.Status.Harness = nil
 		meta.RemoveStatusCondition(&a.Status.Conditions, agentv1alpha1.ConditionHarnessReady)
-		return
+		return nil
 	}
 	image := a.Spec.Harness.Image
 	version := a.Spec.Harness.Version
@@ -49,10 +50,10 @@ func (r *ManagedAgentReconciler) reconcileHarnessStatus(ctx context.Context, a *
 			}
 		} else if apierrors.IsNotFound(err) {
 			// NotFound sets HarnessRefNotFound regardless of image/default,
-			// mirroring the provisioning deferral. Transient errors skip it
-			// but may fall to ImageNotConfigured below until the next
-			// reconcile (self-heals).
+			// mirroring the provisioning deferral.
 			ready, reason, msg = false, "HarnessRefNotFound", "spec.harness.ref target "+a.Spec.Harness.Ref.Name+" not found"
+		} else {
+			return err // keep the existing status until a lookup succeeds
 		}
 	}
 	if image == "" {
@@ -77,4 +78,5 @@ func (r *ManagedAgentReconciler) reconcileHarnessStatus(ctx context.Context, a *
 		Type: agentv1alpha1.ConditionHarnessReady, Status: status, Reason: reason, Message: msg,
 		ObservedGeneration: a.Generation, LastTransitionTime: metav1.Now(),
 	})
+	return nil
 }
