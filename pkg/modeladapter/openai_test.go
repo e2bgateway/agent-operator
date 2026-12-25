@@ -97,6 +97,39 @@ func TestOpenAIEmptyToolArguments(t *testing.T) {
 	require.JSONEq(t, `{}`, string(resp.ToolUses[0].Input))
 }
 
+// An error chunk (empty choices, top-level error envelope) aborts the
+// stream with the server's message; error-free usage chunks with empty
+// choices still land as token counts.
+func TestOpenAIStreamErrorChunk(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n"+
+			"data: {\"error\":{\"message\":\"upstream overloaded\",\"type\":\"server_error\"}}\n\n"+
+			"data: [DONE]\n\n")
+	}))
+	t.Cleanup(srv.Close)
+	c := &OpenAIClient{Endpoint: srv.URL, Model: "gpt-test"}
+	_, err := c.CompleteStream(context.Background(), Request{Messages: []Message{{Role: "user", Content: "hi"}}}, nil)
+	require.ErrorContains(t, err, "upstream overloaded")
+	require.ErrorContains(t, err, "server_error")
+}
+
+func TestOpenAIStreamUsageOnlyChunk(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\n"+
+			"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\n"+
+			"data: [DONE]\n\n")
+	}))
+	t.Cleanup(srv.Close)
+	c := &OpenAIClient{Endpoint: srv.URL, Model: "gpt-test"}
+	resp, err := c.CompleteStream(context.Background(), Request{Messages: []Message{{Role: "user", Content: "hi"}}}, nil)
+	require.NoError(t, err)
+	require.Equal(t, "ok", resp.Text)
+	require.Equal(t, int64(7), resp.InputTokens)
+	require.Equal(t, int64(3), resp.OutputTokens)
+}
+
 // A stream that ends without data: [DONE] is truncated, not a response.
 func TestOpenAIStreamEOFBeforeDone(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

@@ -218,8 +218,8 @@ func openAIMessages(system string, msgs []Message) []map[string]any {
 }
 
 // parseOpenAISSE consumes chat.completion.chunk SSE: content deltas emit,
-// tool_calls accumulate by index, usage lands in the final chunk; EOF before
-// [DONE] is an error (partial text is not a completed response).
+// tool_calls accumulate by index, usage lands in the final chunk; error
+// chunks and EOF before [DONE] abort (partial text is not a response).
 func parseOpenAISSE(r io.Reader, onDelta func(Delta) error) (Response, error) {
 	var text strings.Builder
 	calls := make(map[int]*openAIToolCall)
@@ -256,9 +256,17 @@ func parseOpenAISSE(r io.Reader, onDelta func(Delta) error) (Response, error) {
 				PromptTokens     int64 `json:"prompt_tokens"`
 				CompletionTokens int64 `json:"completion_tokens"`
 			} `json:"usage"`
+			Error *struct {
+				Type    string `json:"type"`
+				Message string `json:"message"`
+			} `json:"error"`
 		}
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 			return Response{}, fmt.Errorf("openai stream: decode chunk: %w", err)
+		}
+		// Error chunks carry empty choices: surface them before the guard.
+		if chunk.Error != nil {
+			return Response{}, fmt.Errorf("openai stream: %s: %s", chunk.Error.Type, chunk.Error.Message)
 		}
 		if chunk.Usage != nil {
 			inTok, outTok = chunk.Usage.PromptTokens, chunk.Usage.CompletionTokens
