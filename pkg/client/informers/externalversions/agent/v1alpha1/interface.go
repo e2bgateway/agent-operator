@@ -24,23 +24,23 @@ import (
 
 // Interface provides access to all the informers in this group version.
 type Interface interface {
-	// AgentEnvironments returns a TypedAgentEnvironmentInformer.
+	// AgentEnvironments returns a AgentEnvironmentInformer.
 	AgentEnvironments() TypedAgentEnvironmentInformer
-	// AgentPolicies returns a TypedAgentPolicyInformer.
+	// AgentPolicies returns a AgentPolicyInformer.
 	AgentPolicies() TypedAgentPolicyInformer
-	// AgentQuotas returns a TypedAgentQuotaInformer.
+	// AgentQuotas returns a AgentQuotaInformer.
 	AgentQuotas() TypedAgentQuotaInformer
-	// AgentRevisions returns a TypedAgentRevisionInformer.
+	// AgentRevisions returns a AgentRevisionInformer.
 	AgentRevisions() TypedAgentRevisionInformer
-	// AgentRuntimes returns a TypedAgentRuntimeInformer.
+	// AgentRuntimes returns a AgentRuntimeInformer.
 	AgentRuntimes() TypedAgentRuntimeInformer
-	// AgentSessions returns a TypedAgentSessionInformer.
+	// AgentSessions returns a AgentSessionInformer.
 	AgentSessions() TypedAgentSessionInformer
-	// AgentTasks returns a TypedAgentTaskInformer.
+	// AgentTasks returns a AgentTaskInformer.
 	AgentTasks() TypedAgentTaskInformer
-	// AgentTools returns a TypedAgentToolInformer.
+	// AgentTools returns a AgentToolInformer.
 	AgentTools() TypedAgentToolInformer
-	// ManagedAgents returns a TypedManagedAgentInformer.
+	// ManagedAgents returns a ManagedAgentInformer.
 	ManagedAgents() TypedManagedAgentInformer
 }
 
