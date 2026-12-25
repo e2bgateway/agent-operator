@@ -123,9 +123,18 @@ func rejectedPlanContext(msgs []modeladapter.Message, st *runState, triggerID st
 		}
 	}
 	for _, tu := range p.resp.ToolUses {
-		if fb, ok := st.toolResults[triggerID+":"+tu.ID]; ok && !carriesToolResult(msgs, tu.ID) {
-			msgs = append(msgs, storedResultMessage(triggerID+":"+tu.ID, tu.ID, fb, st))
+		fb, ok := st.toolResults[triggerID+":"+tu.ID]
+		if !ok {
+			continue
 		}
+		// A rejected plan seeds no tool_use: completed results feed back as
+		// plain text (an orphan tool_result block is wire-invalid). Skip
+		// feedback the replay already carries.
+		text := modeladapter.Message{Role: "user", Content: fb}
+		if carriesToolResult(msgs, tu.ID) || carriesMessage(msgs, text) {
+			continue
+		}
+		msgs = append(msgs, text)
 	}
 	return msgs
 }

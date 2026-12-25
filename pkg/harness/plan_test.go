@@ -302,14 +302,15 @@ func TestRestartRejectedPlanAllResultsReused(t *testing.T) {
 	require.Equal(t, []string{"tu1"}, keys(), "the completed tool must not be re-POSTed")
 	reqs := f.llm.Requests()
 	require.Len(t, reqs, 2, "only message B drives a model call on the second wake")
+	// The rejected plan seeds no tool_use: the completed result feeds back as
+	// plain text, never an orphan tool_result block.
 	require.Equal(t, []modeladapter.Message{
 		{Role: "user", Content: "message A"},
 		{Role: "assistant", Content: "calling"},
-		{Role: "user", Blocks: []modeladapter.ContentBlock{
-			{Type: "tool_result", ToolUseID: "tu1", Content: `{"echo":"a"}`},
-		}},
+		{Role: "user", Content: `Tool echo returned: {"echo":"a"}`},
 		{Role: "user", Content: "message B"},
 	}, reqs[1].Messages)
+	requireNoOrphanToolResults(t, reqs[1].Messages)
 }
 
 // TestRestartRejectedPlanPendingToolRedrivesWithFeedback: one tool of a
@@ -373,10 +374,9 @@ func TestRestartRejectedPlanPendingToolRedrivesWithFeedback(t *testing.T) {
 	require.Equal(t, []modeladapter.Message{
 		{Role: "user", Content: "message A"},
 		{Role: "assistant", Content: "calling"},
-		{Role: "user", Blocks: []modeladapter.ContentBlock{
-			{Type: "tool_result", ToolUseID: "tu1", Content: `{"echo":"a"}`},
-		}},
-	}, reqs[1].Messages, "the completed tool's stored result feeds the fresh model call")
+		{Role: "user", Content: `Tool echo returned: {"echo":"a"}`},
+	}, reqs[1].Messages, "the completed tool's stored result feeds the fresh model call as plain text")
+	requireNoOrphanToolResults(t, reqs[1].Messages)
 
 	bID := f.appendUser(t, "message B")
 	l3 := f.loop(cfg)

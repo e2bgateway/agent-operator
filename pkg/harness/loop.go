@@ -961,9 +961,15 @@ func (l *Loop) replaySeq(ctx context.Context, streamKey string, st *runState, up
 				if id == "" || !ok {
 					continue
 				}
-				blk, _ := toolResultBlock(ev.Payload, id)
-				rm := modeladapter.Message{Role: "user", Content: fb, Blocks: []modeladapter.ContentBlock{blk}}
+				rm := modeladapter.Message{Role: "user", Content: fb}
 				if idx, threadOK := threads[ev.CorrelationID]; threadOK && ev.CorrelationID != "" {
+					// A tool_result block rides only behind its tool_use; a
+					// rejected or absent plan seeds none, so the feedback
+					// stays plain text (an orphan block is wire-invalid).
+					if hasToolUseID(entries[idx], id) {
+						blk, _ := toolResultBlock(ev.Payload, id)
+						rm.Blocks = []modeladapter.ContentBlock{blk}
+					}
 					entries[idx] = append(entries[idx], rm)
 				} else {
 					entries = append(entries, []modeladapter.Message{rm})

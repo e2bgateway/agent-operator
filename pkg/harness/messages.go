@@ -104,3 +104,16 @@ func hasToolUse(m modeladapter.Message) bool {
 	}
 	return false
 }
+
+// hasToolUseID reports whether msgs carries a tool_use block with id. A
+// tool_result block rides only behind its tool_use (wire-valid invariant).
+func hasToolUseID(msgs []modeladapter.Message, id string) bool {
+	for _, m := range msgs {
+		for _, b := range m.Blocks {
+			if b.Type == "tool_use" && b.ID == id {
+				return true
+			}
+		}
+	}
+	return false
+}

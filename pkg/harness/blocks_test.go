@@ -57,6 +57,51 @@ func requireNoDuplicateToolUseIDs(t *testing.T, msgs []modeladapter.Message) {
 	}
 }
 
+// requireNoOrphanToolResults asserts every tool_result block has a matching
+// tool_use ID in context (Anthropic rejects orphans with 400).
+func requireNoOrphanToolResults(t *testing.T, msgs []modeladapter.Message) {
+	t.Helper()
+	uses := make(map[string]bool)
+	for _, m := range msgs {
+		for _, b := range m.Blocks {
+			if b.Type == "tool_use" {
+				uses[b.ID] = true
+			}
+		}
+	}
+	for _, m := range msgs {
+		for _, b := range m.Blocks {
+			if b.Type == "tool_result" {
+				require.True(t, uses[b.ToolUseID], "orphan tool_result for %s without tool_use", b.ToolUseID)
+			}
+		}
+	}
+}
+
+// A rejected plan seeds no tool_use: its landed result replays as plain-text
+// feedback, never an orphan tool_result block (wire-invalid without tool_use).
+func TestReplayRejectedPlanResultPlainText(t *testing.T) {
+	f := newLoopFixture(t)
+	wake := f.appendKeyedUser(t, "task:uid-t1", "t1", "run ls")
+	f.appendHarnessEvent(t, "harness-tool-planned:uid-s1:1", events.TypeToolCallPlanned, wake, map[string]any{
+		"text": "running", "model": "test-model",
+		"toolUses": []map[string]any{{"id": "tu1", "name": "bash", "input": map[string]any{"command": "ls"}, "inputHash": "bogus"}},
+	})
+	f.appendHarnessEvent(t, "harness-assistant:uid-s1:1", events.TypeAssistantMessage, wake,
+		map[string]string{"message": "running", "model": "test-model"})
+	f.appendHarnessEvent(t, "harness-tool-result:uid-s1:1:tu1", events.TypeToolCallResult, wake, map[string]any{
+		"tool": "bash", "toolUseId": "tu1", "result": "file.txt", "resultIsJSON": false,
+	})
+	l := f.loop(Config{})
+	msgs, _, _, err := l.replaySeq(context.Background(), testStreamKey, &runState{}, 0)
+	require.NoError(t, err)
+	require.Len(t, msgs, 3)
+	require.Equal(t, "user", msgs[2].Role)
+	require.Equal(t, "Tool bash returned: file.txt", msgs[2].Content)
+	require.Empty(t, msgs[2].Blocks)
+	requireNoOrphanToolResults(t, msgs)
+}
+
 // Replay reconstructs assistant tool_use blocks from tool.call.planned and
 // user tool_result blocks from tool.call.result, in thread order.
 func TestReplayReconstructsToolBlocks(t *testing.T) {

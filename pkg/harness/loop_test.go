@@ -1717,6 +1717,7 @@ func TestRestartPreToolCrashResumesPlan(t *testing.T) {
 		}},
 	}, reqs[1].Messages, "the replayed assistant message is not duplicated")
 	requireNoDuplicateToolUseIDs(t, reqs[1].Messages)
+	requireNoOrphanToolResults(t, reqs[1].Messages)
 	require.Len(t, f.eventsOfType(t, events.TypeToolCallResult), 1)
 	require.Equal(t, []string{"tu1"}, keys(), "the tool executes once, with its invocation identity")
 }
@@ -1926,6 +1927,7 @@ func TestRestartMixedToolResults(t *testing.T) {
 		}},
 	}, reqs[1].Messages, "the stored result feeds the model in plan order, without duplicating the replayed turn")
 	requireNoDuplicateToolUseIDs(t, reqs[1].Messages)
+	requireNoOrphanToolResults(t, reqs[1].Messages)
 }
 
 // TestMaxToolCallsAcrossResume: per-wake tool budget on the resume path —
