@@ -11,7 +11,9 @@ lives in [managed-agents-spec.md](managed-agents-spec.md); everything known but
 not yet implemented is tracked in
 [unimplemented-features.md](unimplemented-features.md). A per-kind CRD
 reference with the relationship diagram lives in
-[crd-relationships.md](crd-relationships.md).
+[crd-relationships.md](crd-relationships.md); the environment variables each
+component reads are catalogued in
+[environment-variables.md](environment-variables.md).
 
 ## 1. System overview
 
