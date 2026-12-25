@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -235,14 +236,18 @@ func (c *Client) requestBody(req Request) ([]byte, error) {
 		body["tools"] = tools
 	}
 	if req.Params.Temperature != "" {
-		temp, err := strconv.ParseFloat(req.Params.Temperature, 64)
-		if err != nil {
-			return nil, fmt.Errorf("invalid temperature %q: %w", req.Params.Temperature, err)
+		if rejectsTemperature(c.Model) {
+			slog.Warn("dropping temperature parameter: model rejects it", "model", c.Model)
+		} else {
+			temp, err := strconv.ParseFloat(req.Params.Temperature, 64)
+			if err != nil {
+				return nil, fmt.Errorf("invalid temperature %q: %w", req.Params.Temperature, err)
+			}
+			if temp < 0 || temp > 1 {
+				return nil, fmt.Errorf("temperature %q out of range [0,1]", req.Params.Temperature)
+			}
+			body["temperature"] = temp
 		}
-		if temp < 0 || temp > 1 {
-			return nil, fmt.Errorf("temperature %q out of range [0,1]", req.Params.Temperature)
-		}
-		body["temperature"] = temp
 	}
 	return json.Marshal(body)
 }
