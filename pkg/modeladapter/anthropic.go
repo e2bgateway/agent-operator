@@ -86,23 +86,26 @@ type Client struct {
 
 const defaultMaxOutputTokens = 1024
 
-// httpClient returns the transport for a request: an API key must never
+func (c *Client) httpClient() (*http.Client, error) {
+	return credentialHTTP(c.Endpoint, c.APIKey, c.HTTP)
+}
+
+// credentialHTTP returns the transport for a request: an API key must never
 // travel over plaintext HTTP to a remote host, including redirect hops.
 // Keyless HTTP and loopback HTTP (local mocks/tests) stay available.
-func (c *Client) httpClient() (*http.Client, error) {
-	hc := c.HTTP
+func credentialHTTP(endpoint, apiKey string, hc *http.Client) (*http.Client, error) {
 	if hc == nil {
 		hc = http.DefaultClient
 	}
-	if c.APIKey == "" {
+	if apiKey == "" {
 		return hc, nil
 	}
-	u, err := url.Parse(c.Endpoint)
+	u, err := url.Parse(endpoint)
 	if err != nil {
 		return nil, fmt.Errorf("model endpoint: %w", err)
 	}
 	if !SecureForCredentials(u) {
-		return nil, fmt.Errorf("model endpoint %q: sending the API key requires https (or loopback)", c.Endpoint)
+		return nil, fmt.Errorf("model endpoint %q: sending the API key requires https (or loopback)", endpoint)
 	}
 	if hc.CheckRedirect == nil {
 		cp := *hc
@@ -163,7 +166,7 @@ func (c *Client) Complete(ctx context.Context, req Request) (Response, error) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return Response{}, statusError(resp)
+		return Response{}, statusError(resp, "anthropic messages")
 	}
 	var out struct {
 		Content []struct {
@@ -205,10 +208,10 @@ func (c *Client) Complete(ctx context.Context, req Request) (Response, error) {
 
 // statusError renders a non-200 response with the gateway request id and a
 // bounded body snippet so failures are diagnosable from the error alone.
-func statusError(resp *http.Response) error {
+func statusError(resp *http.Response, op string) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-	return fmt.Errorf("anthropic messages: status %d (request_id %q): %s",
-		resp.StatusCode, resp.Header.Get("request-id"), strings.TrimSpace(string(body)))
+	return fmt.Errorf("%s: status %d (request_id %q): %s",
+		op, resp.StatusCode, resp.Header.Get("request-id"), strings.TrimSpace(string(body)))
 }
 
 // requestBody renders the messages wire body, omitting empty tools/temperature.

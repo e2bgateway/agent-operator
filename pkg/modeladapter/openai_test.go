@@ -1,0 +1,47 @@
+// Copyright e2bgateway
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package modeladapter
+
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestOpenAITemperatureRange(t *testing.T) {
+	c := &OpenAIClient{Model: "gpt-test"}
+	_, err := c.requestBody(Request{Params: Parameters{Temperature: "2.1"}})
+	require.ErrorContains(t, err, "out of range [0,2]")
+	body, err := c.requestBody(Request{Params: Parameters{Temperature: "1.5"}})
+	require.NoError(t, err)
+	require.Contains(t, string(body), `"temperature":1.5`)
+}
+
+func TestOpenAIBlockMapping(t *testing.T) {
+	c := &OpenAIClient{Model: "gpt-test"}
+	body, err := c.requestBody(Request{Messages: []Message{
+		{Role: "user", Content: "run"},
+		{Role: "assistant", Content: "ok", Blocks: []ContentBlock{
+			{Type: "text", Text: "ok"},
+			{Type: "tool_use", ID: "tu1", Name: "bash", Input: json.RawMessage(`{"command":"ls"}`)},
+		}},
+		{Role: "user", Content: "fb", Blocks: []ContentBlock{{Type: "tool_result", ToolUseID: "tu1", Content: "file.txt"}}},
+	}})
+	require.NoError(t, err)
+	require.Contains(t, string(body), `"tool_calls"`)
+	require.Contains(t, string(body), `"role":"tool"`)
+	require.Contains(t, string(body), `"tool_call_id":"tu1"`)
+}

@@ -64,7 +64,7 @@ const (
 type Loop struct {
 	Store       events.EventStore
 	Kube        client.Client
-	Adapter     *modeladapter.Client
+	Adapter     modeladapter.Adapter
 	Cfg         Config
 	Namespace   string
 	SessionName string

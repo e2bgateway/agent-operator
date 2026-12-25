@@ -33,8 +33,6 @@ Still open within the harness surface (reserved fields or future work):
 - **Tool approval events**: configured harness tools are approval-free;
   `tool.call.approval_required`/`approved`/`rejected` are never produced
   (Phase 4 approval state machine).
-- **Non-Anthropic providers**: `model.provider` is recorded; only the
-  Anthropic wire format is implemented.
 - **Temperature on newer models**: the adapter drops
   `model.parameters.temperature` for Opus 4.7+/Sonnet 5/Fable 5 (warn
   logged); other models keep verbatim forwarding with [0,1] validation.
@@ -132,7 +130,7 @@ additive.
 | `ManagedAgent.spec.quotaRef` | recorded for governance; admission always reads the namespace's `default` AgentQuota |
 | `ManagedAgent.status.harness` / `.environment` / `.endpoints` | `status.harness` populated by the agent controller; `.environment` / `.endpoints` never populated |
 | Conditions `HarnessReady` / `EnvironmentReady` / `ToolsReady` / `PolicyAccepted` | `HarnessReady` set by the agent controller; the rest never set |
-| `ManagedAgent.spec.model.provider` / `.parameters` | recorded + snapshotted; the harness config renders them, the legacy runtime config carries only the model name |
+| `ManagedAgent.spec.model.provider` / `.parameters` | provider selects the harness model adapter: empty/`anthropic` → Anthropic messages client (legacy, byte-identical wire), `openai` → chat-completions client; unknown values fail fast at harness startup. Parameters render into the harness config; the legacy runtime config carries only the model name |
 | `ManagedAgent.spec.storage.retainOnDelete` | inert: the session PVC always carries a controller ownerReference and is garbage-collected with the agent |
 | `AgentSession.spec.execution.mode` / `.streamProtocol` | honored: mode=sync makes append-to-session tasks wait (bounded 60s, SyncWaiting condition) for the correlated assistant reply and return it in the task output (timeout → TaskFailed); asynchronous (default) is fire-and-forget; streamProtocol=sse (the only enum) selects the harness streaming protocol. Presence of `execution` opts into event-mode. The other sub-fields are honored: autoStart=false publishes Paused (session.paused) until first task activity; interruptible=false fails interrupt tasks terminally ("session is not interruptible"); resumable=false holds Paused until task activity in all configurations (explicit-resume wake disabled; pause or spec-change clears pre-pause activity) — wake-on-task still resumes |
 | `AgentSession.spec.retention` | `eventRetentionSeconds` enforced: per-pass `DeleteOlderThan` sweep on event-mode sessions (cadence clamp(retention/4, 10s, 5min), terminal short-circuits included; failure logs + 30s retry, never demotes the phase, status pointers never rewritten); legacy sessions never swept; `artifactRetentionSeconds` reserved (independent window, no artifact enumeration) |
@@ -359,6 +357,13 @@ completed-history summary below. Still open:
   groups whole. The first user message always survives, a synthetic
   assistant note marks the gap, kept trigger indices are remapped, and
   checkpoints store the compacted conversation.
+- **OpenAI provider** (`model.provider=openai`): selects the
+  chat-completions adapter (`modeladapter.OpenAIClient`) — conversation
+  blocks map to assistant `tool_calls` and tool-role messages,
+  temperature validates against [0,2], SSE streaming accumulates
+  `tool_calls` by index and requires `[DONE]` before completion;
+  empty/`anthropic` keeps the byte-identical Anthropic wire format;
+  unknown providers fail fast at harness startup.
 - **Phase 0/1 minors (10/10)**: CI bundle drift gate; example
   newline; CheckSessionQuota merged into CheckSessionAdmission (+1 concurrent
   slot semantics pinned); NP-delete ownerRef verification; ConditionReady
