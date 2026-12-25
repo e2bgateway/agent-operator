@@ -150,13 +150,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	switch s.Status.Phase {
 	case agentv1alpha1.SessionPhaseCancelled, agentv1alpha1.SessionPhaseCompleted, agentv1alpha1.SessionPhaseExpired:
 		// Terminal: the loop exits; drop the Pod, keep identity until GC.
-		if err := r.deletePod(ctx, req.NamespacedName, s.UID); err != nil {
-			return ctrl.Result{}, err
-		}
-		if err := r.syncHarnessFailed(ctx, &s, nil); err != nil {
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{}, r.clearQuotaCondition(ctx, &s)
+		return ctrl.Result{}, r.dropHarnessPod(ctx, &s)
 	case "", agentv1alpha1.SessionPhasePending:
 		return ctrl.Result{}, nil // not admitted yet
 	}
@@ -193,20 +187,14 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 		return ctrl.Result{}, nil // no image configured; HarnessReady=False surfaces it
 	}
 
-	opts, harnessPol, err := r.policyOptions(ctx, s, a)
+	opts, harnessPol, _, err := r.policyOptions(ctx, s, a)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	if harnessPol != nil && !governance.HarnessImageAllowed(image, harnessPol.AllowedImages) {
 		// PolicyRejected: no Pod; drop one left from a prior image/policy.
 		// The agent controller surfaces HarnessReady=False PolicyRejected.
-		if err := r.deletePod(ctx, types.NamespacedName{Name: s.Name, Namespace: s.Namespace}, s.UID); err != nil {
-			return ctrl.Result{}, err
-		}
-		if err := r.syncHarnessFailed(ctx, s, nil); err != nil {
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{}, r.clearQuotaCondition(ctx, s)
+		return ctrl.Result{}, r.dropHarnessPod(ctx, s)
 	}
 
 	name := HarnessName(s)
@@ -331,13 +319,7 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 					// Policy-invalid execution must stop even over cap: deletion
 					// is quota-safe (frees a slot); recreate waits for budget on
 					// the creation gate. "" (pre-annotation) drops once.
-					if err := r.deletePod(ctx, types.NamespacedName{Name: s.Name, Namespace: s.Namespace}, s.UID); err != nil {
-						return ctrl.Result{}, err
-					}
-					if err := r.syncHarnessFailed(ctx, s, nil); err != nil {
-						return ctrl.Result{}, err
-					}
-					if err := r.clearQuotaCondition(ctx, s); err != nil {
+					if err := r.dropHarnessPod(ctx, s); err != nil {
 						return ctrl.Result{}, err
 					}
 					return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
@@ -381,65 +363,76 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 }
 
 // policyOptions resolves the agent's AgentPolicy into render options and
-// its harness section; a missing policy leaves the options unrestricted.
-func (r *Reconciler) policyOptions(ctx context.Context, s *agentv1alpha1.AgentSession, a *agentv1alpha1.ManagedAgent) (RenderOptions, *agentv1alpha1.HarnessPolicy, error) {
-	var opts RenderOptions
+// its harness section; found reports whether the policy exists (absent →
+// unrestricted options).
+func (r *Reconciler) policyOptions(ctx context.Context, s *agentv1alpha1.AgentSession, a *agentv1alpha1.ManagedAgent) (opts RenderOptions, harnessPol *agentv1alpha1.HarnessPolicy, found bool, err error) {
 	if a.Spec.PolicyRef == nil {
-		return opts, nil, nil
+		return opts, nil, false, nil
 	}
 	var pol agentv1alpha1.AgentPolicy
 	if err := r.Client.Get(ctx, types.NamespacedName{Name: a.Spec.PolicyRef.Name, Namespace: s.Namespace}, &pol); err != nil {
 		if apierrors.IsNotFound(err) {
-			return opts, nil, nil
+			return opts, nil, false, nil
 		}
-		return opts, nil, err
+		return opts, nil, false, err
 	}
 	opts.AllowedTools = pol.Spec.AllowedTools
 	opts.DeniedTools = pol.Spec.DeniedTools
-	var harnessPol *agentv1alpha1.HarnessPolicy
 	if h := pol.Spec.Harness; h != nil {
 		harnessPol = h
 		opts.MaxTurns = h.MaxTurns
 		opts.MaxToolCalls = h.MaxToolCalls
 	}
-	return opts, harnessPol, nil
+	return opts, harnessPol, true, nil
+}
+
+// dropHarnessPod removes the harness Pod and resets its session conditions
+// (HarnessFailed, QuotaExceeded) on the policy/terminal drop paths.
+func (r *Reconciler) dropHarnessPod(ctx context.Context, s *agentv1alpha1.AgentSession) error {
+	if err := r.deletePod(ctx, types.NamespacedName{Name: s.Name, Namespace: s.Namespace}, s.UID); err != nil {
+		return err
+	}
+	if err := r.syncHarnessFailed(ctx, s, nil); err != nil {
+		return err
+	}
+	return r.clearQuotaCondition(ctx, s)
 }
 
 // deferMissingRef keeps a running Pod on its last good config while
-// harness.ref is unresolved, but still reports crashes and enforces policy
-// against the LIVE workload: a now-disallowed image or an invalidated
-// loaded policy-state drops the Pod (mirroring PolicyRejected); a neutral
-// policy edit refreshes the hash in place. Requeue until the ref returns.
+// harness.ref is unresolved, but still reports crashes and enforces an
+// attached policy against the LIVE workload (disallowed image or invalidated
+// loaded state drops it; no policy → keep). Neutral edits refresh the hash
+// in place. Requeue until the ref returns.
 func (r *Reconciler) deferMissingRef(ctx context.Context, s *agentv1alpha1.AgentSession, a *agentv1alpha1.ManagedAgent) (ctrl.Result, error) {
 	requeue := ctrl.Result{RequeueAfter: 10 * time.Second}
 	var live corev1.Pod
 	nn := types.NamespacedName{Name: HarnessName(s), Namespace: s.Namespace}
 	if err := r.Client.Get(ctx, nn, &live); err != nil {
 		if apierrors.IsNotFound(err) {
-			return requeue, nil // nothing running: nothing to enforce
+			// Nothing running: clear a stale HarnessFailed from a vanished Pod.
+			if err := r.syncHarnessFailed(ctx, s, nil); err != nil {
+				return ctrl.Result{}, err
+			}
+			return requeue, nil
 		}
 		return ctrl.Result{}, err
 	}
 	if err := r.syncHarnessFailed(ctx, s, &live); err != nil {
 		return ctrl.Result{}, err
 	}
-	opts, harnessPol, err := r.policyOptions(ctx, s, a)
+	opts, harnessPol, hasPolicy, err := r.policyOptions(ctx, s, a)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	polHash := policyHash(opts)
 	imageDisallowed := harnessPol != nil && len(live.Spec.Containers) > 0 &&
 		!governance.HarnessImageAllowed(live.Spec.Containers[0].Image, harnessPol.AllowedImages)
-	if imageDisallowed || (live.Annotations[policyHashAnnotation] != polHash && !loadedPolicySatisfied(&live, opts)) {
+	// With no policy attached there is nothing to enforce: keep even a
+	// pre-annotation ("") Pod instead of a no-op security drop.
+	if imageDisallowed || (hasPolicy && live.Annotations[policyHashAnnotation] != polHash && !loadedPolicySatisfied(&live, opts)) {
 		// Policy-invalid execution must stop; deletion is quota-safe (frees a
 		// slot) and no recreate happens until the ref resolves.
-		if err := r.deletePod(ctx, types.NamespacedName{Name: s.Name, Namespace: s.Namespace}, s.UID); err != nil {
-			return ctrl.Result{}, err
-		}
-		if err := r.syncHarnessFailed(ctx, s, nil); err != nil {
-			return ctrl.Result{}, err
-		}
-		if err := r.clearQuotaCondition(ctx, s); err != nil {
+		if err := r.dropHarnessPod(ctx, s); err != nil {
 			return ctrl.Result{}, err
 		}
 		return requeue, nil

@@ -285,3 +285,83 @@ func TestHarnessRefMissingStillReportsCrashLoop(t *testing.T) {
 			live.Status.Phase == agentv1alpha1.SessionPhaseRunning
 	})
 }
+
+// A legacy pre-annotation Pod with NO policy attached keeps running while
+// the ref is unresolved: there is no policy to enforce, so the loaded-state
+// drop must not fire (the main config-match keep path also spares "" Pods).
+func TestHarnessRefMissingNoPolicyKeepsLegacyPod(t *testing.T) {
+	skipWithoutEnvtest(t)
+	ah := &agentv1alpha1.AgentHarness{
+		Name: "hmlegacy-base", Namespace: "default",
+		Spec: agentv1alpha1.AgentHarnessSpec{Image: "ghcr.io/e2bgateway/agent-harness:v1"},
+	}
+	require.NoError(t, k8sClient.Create(ctx, ah))
+	cleanup(t, ah)
+	s := fixture(t, "hmlegacy", &agentv1alpha1.HarnessSpec{Ref: &corev1.LocalObjectReference{Name: "hmlegacy-base"}})
+	waitRunning(t, s.Name)
+	nn := types.NamespacedName{Name: s.Name + "-harness", Namespace: "default"}
+	var first corev1.Pod
+	eventually(t, 30*time.Second, func() bool { return k8sClient.Get(ctx, nn, &first) == nil })
+
+	// Simulate a Pod created before the policy annotations existed.
+	eventually(t, 10*time.Second, func() bool {
+		var live corev1.Pod
+		if k8sClient.Get(ctx, nn, &live) != nil {
+			return false
+		}
+		delete(live.Annotations, policyHashAnnotation)
+		delete(live.Annotations, policyStateAnnotation)
+		return k8sClient.Update(ctx, &live) == nil
+	})
+
+	require.NoError(t, k8sClient.Delete(ctx, ah))
+	waitRefNotFound(t, "hmlegacy-agent")
+	consistently(t, 3*time.Second, func() bool {
+		var pod corev1.Pod
+		return k8sClient.Get(ctx, nn, &pod) == nil && pod.UID == first.UID
+	})
+}
+
+// With the ref unresolved and the Pod gone, a stale HarnessFailed from the
+// vanished Pod must clear (syncHarnessFailed(nil) on the no-Pod deferral).
+func TestHarnessRefMissingNoPodClearsStaleFailed(t *testing.T) {
+	skipWithoutEnvtest(t)
+	ah := &agentv1alpha1.AgentHarness{
+		Name: "hmstale-base", Namespace: "default",
+		Spec: agentv1alpha1.AgentHarnessSpec{Image: "ghcr.io/e2bgateway/agent-harness:v1"},
+	}
+	require.NoError(t, k8sClient.Create(ctx, ah))
+	cleanup(t, ah)
+	s := fixture(t, "hmstale", &agentv1alpha1.HarnessSpec{Ref: &corev1.LocalObjectReference{Name: "hmstale-base"}})
+	waitRunning(t, s.Name)
+	nn := waitHarnessPod(t, s.Name)
+
+	// Crash-loop while the ref resolves: HarnessFailed=True, phase Failed.
+	setPodContainerStatus(t, nn, corev1.ContainerStatus{
+		Name: "harness",
+		State: corev1.ContainerState{
+			Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"},
+		},
+		LastTerminationState: corev1.ContainerState{
+			Terminated: &corev1.ContainerStateTerminated{ExitCode: 1},
+		},
+	})
+	eventually(t, 30*time.Second, func() bool {
+		live := getSession(t, s.Name)
+		cond := meta.FindStatusCondition(live.Status.Conditions, agentv1alpha1.ConditionHarnessFailed)
+		return cond != nil && cond.Status == metav1.ConditionTrue &&
+			live.Status.Phase == agentv1alpha1.SessionPhaseFailed
+	})
+
+	require.NoError(t, k8sClient.Delete(ctx, ah))
+	waitRefNotFound(t, "hmstale-agent")
+	// The Pod vanishes externally: the stale condition must not linger.
+	var pod corev1.Pod
+	require.NoError(t, k8sClient.Get(ctx, nn, &pod))
+	require.NoError(t, k8sClient.Delete(ctx, &pod))
+	eventually(t, 15*time.Second, func() bool {
+		live := getSession(t, s.Name)
+		return meta.FindStatusCondition(live.Status.Conditions, agentv1alpha1.ConditionHarnessFailed) == nil &&
+			live.Status.Phase == agentv1alpha1.SessionPhaseRunning
+	})
+}
