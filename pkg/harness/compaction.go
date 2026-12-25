@@ -39,10 +39,11 @@ func messageBytes(m modeladapter.Message) int {
 }
 
 // compactConversation trims the oldest trigger-aligned groups when the mode's
-// budget is exceeded. The first user message always survives; a synthetic
-// assistant note marks the gap (role alternation preserved); kept trigger
-// indices are remapped. Without trigger metadata nothing is dropped.
-func compactConversation(msgs []modeladapter.Message, triggers []TriggerRef, mode string) ([]modeladapter.Message, []TriggerRef) {
+// budget is exceeded. The first user message always survives; a pending
+// (unanswered) trigger group never drops — restart catch-up needs its input.
+// A synthetic assistant note marks each dropped gap; kept trigger indices are
+// remapped. Without trigger metadata nothing is dropped.
+func compactConversation(msgs []modeladapter.Message, triggers []TriggerRef, mode string, pending func(string) bool) ([]modeladapter.Message, []TriggerRef) {
 	var budget int
 	switch mode {
 	case "automatic":
@@ -60,9 +61,11 @@ func compactConversation(msgs []modeladapter.Message, triggers []TriggerRef, mod
 		return msgs, triggers
 	}
 	starts := []int{0}
+	ids := []string{""}
 	for _, tr := range triggers {
 		if tr.Index > 0 {
 			starts = append(starts, tr.Index)
+			ids = append(ids, tr.EventID)
 		}
 	}
 	starts = append(starts, len(msgs))
@@ -86,19 +89,35 @@ func compactConversation(msgs []modeladapter.Message, triggers []TriggerRef, mod
 	if keepFrom <= 1 {
 		return msgs, triggers
 	}
-	note := modeladapter.Message{Role: "assistant",
-		Content: fmt.Sprintf("[context compaction: %d earlier messages dropped]", keepFrom-1)}
-	out := make([]modeladapter.Message, 0, 2+len(msgs)-keepFrom)
-	out = append(out, msgs[0], note)
-	out = append(out, msgs[keepFrom:]...)
+	out := make([]modeladapter.Message, 0, len(msgs))
+	out = append(out, msgs[0])
 	var outTriggers []TriggerRef
 	for _, tr := range triggers {
-		switch {
-		case tr.Index == 0:
+		if tr.Index == 0 {
 			outTriggers = append(outTriggers, TriggerRef{Index: 0, EventID: tr.EventID})
-		case tr.Index >= keepFrom:
-			outTriggers = append(outTriggers, TriggerRef{Index: tr.Index - keepFrom + 2, EventID: tr.EventID})
+			break
 		}
 	}
+	// Group 0 keeps only its first message; older answered groups drop, but a
+	// pending group survives even past the budget (its input must survive).
+	dropped := starts[1] - 1
+	flushNote := func() {
+		if dropped > 0 {
+			out = append(out, modeladapter.Message{Role: "assistant",
+				Content: fmt.Sprintf("[context compaction: %d earlier messages dropped]", dropped)})
+			dropped = 0
+		}
+	}
+	for i := 1; i < len(starts)-1; i++ {
+		if starts[i] < keepFrom && (pending == nil || !pending(ids[i])) {
+			dropped += starts[i+1] - starts[i]
+			continue
+		}
+		flushNote()
+		idx := len(out)
+		out = append(out, msgs[starts[i]:starts[i+1]]...)
+		outTriggers = append(outTriggers, TriggerRef{Index: idx, EventID: ids[i]})
+	}
+	flushNote()
 	return out, outTriggers
 }

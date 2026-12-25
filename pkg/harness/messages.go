@@ -81,6 +81,22 @@ func carriesToolResult(msgs []modeladapter.Message, toolUseID string) bool {
 	return false
 }
 
+// boundTriggerContext drops trigger groups newer than the driven one: the
+// recovered prefix is not upTo-bounded, and a later checkpointed wake must
+// not sit between the driven turn's tool_use and its resumed tool results.
+func boundTriggerContext(msgs []modeladapter.Message, triggers []TriggerRef, triggerID string) ([]modeladapter.Message, []TriggerRef) {
+	for i, tr := range triggers {
+		if tr.EventID != triggerID {
+			continue
+		}
+		if i+1 < len(triggers) {
+			return msgs[:triggers[i+1].Index], triggers[:i+1]
+		}
+		break
+	}
+	return msgs, triggers
+}
+
 // isToolResultUser reports a user message that carries tool_result feedback
 // (never a trigger entry head).
 func isToolResultUser(m modeladapter.Message) bool {

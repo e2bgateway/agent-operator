@@ -42,13 +42,13 @@ func TestCompactConversationModes(t *testing.T) {
 
 	// off / unset: untouched.
 	for _, mode := range []string{"", "off"} {
-		out, tr := compactConversation(msgs, triggers, mode)
+		out, tr := compactConversation(msgs, triggers, mode, nil)
 		require.Len(t, out, 6)
 		require.Len(t, tr, 3)
 	}
 	// automatic: oldest group dropped, first user kept, note inserted,
 	// triggers remapped, result within the soft budget.
-	out, tr := compactConversation(msgs, triggers, "automatic")
+	out, tr := compactConversation(msgs, triggers, "automatic", nil)
 	require.Equal(t, msgs[0].Content, out[0].Content)
 	require.Equal(t, "assistant", out[1].Role)
 	require.Contains(t, out[1].Content, "compaction")
@@ -67,14 +67,14 @@ func TestCompactConversationModes(t *testing.T) {
 		require.False(t, isToolResultUser(out[r.Index]))
 	}
 	// manual: under the hard budget → untouched.
-	out, _ = compactConversation(msgs, triggers, "manual")
+	out, _ = compactConversation(msgs, triggers, "manual", nil)
 	require.Len(t, out, 6)
 	// manual over hard: build a >1 MiB conversation.
 	big := append([]modeladapter.Message{}, msgs...)
 	big = append(big, bigUser(unit, 2))
 	bigTriggers := append([]TriggerRef{}, triggers...)
 	bigTriggers = append(bigTriggers, TriggerRef{Index: 6, EventID: "e4"})
-	out, tr = compactConversation(big, bigTriggers, "manual")
+	out, tr = compactConversation(big, bigTriggers, "manual", nil)
 	// Only the newest group (index 6) survives beside the first message;
 	// e2/e3 drop out and e4 remaps to 6-6+2=2.
 	require.Len(t, out, 3)
@@ -88,7 +88,7 @@ func TestCompactConversationEdgeCases(t *testing.T) {
 	unit := strings.Repeat("x", 300<<10)
 
 	t.Run("empty conversation", func(t *testing.T) {
-		out, tr := compactConversation(nil, nil, "automatic")
+		out, tr := compactConversation(nil, nil, "automatic", nil)
 		require.Empty(t, out)
 		require.Empty(t, tr)
 	})
@@ -96,7 +96,7 @@ func TestCompactConversationEdgeCases(t *testing.T) {
 	t.Run("single group with trigger is a no-op", func(t *testing.T) {
 		msgs := []modeladapter.Message{bigUser(unit, 4), {Role: "assistant", Content: "a"}}
 		triggers := []TriggerRef{{Index: 0, EventID: "e1"}}
-		out, tr := compactConversation(msgs, triggers, "automatic")
+		out, tr := compactConversation(msgs, triggers, "automatic", nil)
 		require.Equal(t, msgs, out)
 		require.Equal(t, triggers, tr)
 	})
@@ -108,7 +108,7 @@ func TestCompactConversationEdgeCases(t *testing.T) {
 			bigUser(unit, 1), {Role: "assistant", Content: "a3"},
 		}
 		triggers := []TriggerRef{{Index: 0, EventID: "e1"}, {Index: 2, EventID: "e2"}, {Index: 4, EventID: "e3"}}
-		out, tr := compactConversation(msgs, triggers, "automatic")
+		out, tr := compactConversation(msgs, triggers, "automatic", nil)
 		require.Len(t, out, 4)
 		require.Equal(t, msgs[0].Content, out[0].Content, "first message always survives")
 		require.Contains(t, out[1].Content, "3 earlier messages dropped")
@@ -119,7 +119,7 @@ func TestCompactConversationEdgeCases(t *testing.T) {
 	t.Run("keepFrom at 1 is a no-op", func(t *testing.T) {
 		msgs := []modeladapter.Message{bigUser(unit, 2), bigUser("y", 1), {Role: "assistant", Content: "a"}}
 		triggers := []TriggerRef{{Index: 0, EventID: "e1"}, {Index: 1, EventID: "e2"}}
-		out, tr := compactConversation(msgs, triggers, "automatic")
+		out, tr := compactConversation(msgs, triggers, "automatic", nil)
 		require.Equal(t, msgs, out)
 		require.Equal(t, triggers, tr)
 	})
@@ -128,9 +128,54 @@ func TestCompactConversationEdgeCases(t *testing.T) {
 // No trigger metadata (legacy prefix) → never compact.
 func TestCompactConversationNoTriggers(t *testing.T) {
 	msgs := []modeladapter.Message{bigUser(strings.Repeat("x", 300<<10), 4)}
-	out, tr := compactConversation(msgs, nil, "automatic")
+	out, tr := compactConversation(msgs, nil, "automatic", nil)
 	require.Len(t, out, 1)
 	require.Empty(t, tr)
+}
+
+// A pending (unanswered) trigger group never drops: restart catch-up drives
+// it from the checkpoint prefix and needs its request text. Answered middle
+// groups still drop; the gap note and trigger remap follow the kept groups.
+func TestCompactConversationKeepsPendingGroups(t *testing.T) {
+	unit := strings.Repeat("x", 300<<10)
+	msgs := []modeladapter.Message{
+		bigUser(unit, 1), {Role: "assistant", Content: "a1"},
+		bigUser(unit, 1), {Role: "assistant", Content: "a2"},
+		bigUser(unit, 1), {Role: "assistant", Content: "a3"},
+		bigUser(unit, 1), {Role: "assistant", Content: "a4"},
+	}
+	triggers := []TriggerRef{
+		{Index: 0, EventID: "e1"}, {Index: 2, EventID: "e2"},
+		{Index: 4, EventID: "e3"}, {Index: 6, EventID: "e4"},
+	}
+
+	t.Run("pending middle group survives beside the kept tail", func(t *testing.T) {
+		pending := func(id string) bool { return id == "e3" }
+		out, tr := compactConversation(msgs, triggers, "automatic", pending)
+		// e2 (answered) drops with group 0's tail; e3 (pending) and the
+		// newest group e4 survive. Budget is best-effort past pending keeps.
+		require.Equal(t, []modeladapter.Message{
+			msgs[0],
+			{Role: "assistant", Content: "[context compaction: 3 earlier messages dropped]"},
+			msgs[4], msgs[5], msgs[6], msgs[7],
+		}, out)
+		require.Equal(t, []TriggerRef{
+			{Index: 0, EventID: "e1"}, {Index: 2, EventID: "e3"}, {Index: 4, EventID: "e4"},
+		}, tr)
+	})
+
+	t.Run("all middle groups pending keeps them all", func(t *testing.T) {
+		pending := func(id string) bool { return id == "e2" || id == "e3" }
+		out, tr := compactConversation(msgs[:6], triggers[:3], "automatic", pending)
+		require.Equal(t, []modeladapter.Message{
+			msgs[0],
+			{Role: "assistant", Content: "[context compaction: 1 earlier messages dropped]"},
+			msgs[2], msgs[3], msgs[4], msgs[5],
+		}, out)
+		require.Equal(t, []TriggerRef{
+			{Index: 0, EventID: "e1"}, {Index: 2, EventID: "e2"}, {Index: 4, EventID: "e3"},
+		}, tr)
+	})
 }
 
 func TestCompactionShrinksModelContext(t *testing.T) {

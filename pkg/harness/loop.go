@@ -154,6 +154,12 @@ func (st *runState) answered(trigger string) bool {
 	return true
 }
 
+// pending reports whether a trigger still needs its turn: compaction must
+// keep its group so restart catch-up can drive it WITH its request text.
+func (st *runState) pending(trigger string) bool {
+	return !st.answered(trigger)
+}
+
 func (st *runState) pause() {
 	if !st.paused {
 		st.active += time.Since(st.activeSince)
@@ -678,7 +684,8 @@ func (l *Loop) turn(ctx context.Context, sess *agentv1alpha1.AgentSession, strea
 	if err != nil {
 		return err
 	}
-	msgs, _ = compactConversation(msgs, triggers, l.Cfg.Harness.Compaction)
+	msgs, triggers = boundTriggerContext(msgs, triggers, triggerID)
+	msgs, _ = compactConversation(msgs, triggers, l.Cfg.Harness.Compaction, st.pending)
 	tools := l.modelTools()
 	tctx, w := l.watchTurn(ctx, sess, streamKey, st.lastSeq)
 	defer w.stop()
@@ -748,6 +755,9 @@ func (l *Loop) turn(ctx context.Context, sess *agentv1alpha1.AgentSession, strea
 			}
 		}
 		if len(resp.ToolUses) == 0 {
+			// The turn fully landed: record it live so compaction and dedup
+			// see the answered state without waiting for the next scan.
+			st.markLanded(triggerID)
 			return nil
 		}
 		// Full tool_use/tool_result block fidelity; Content keeps the text
