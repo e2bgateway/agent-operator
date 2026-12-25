@@ -83,9 +83,6 @@ func compactConversation(msgs []modeladapter.Message, triggers []TriggerRef, mod
 		kept += size
 		keepFrom = starts[i]
 	}
-	if keepFrom == len(msgs) {
-		keepFrom = starts[len(starts)-2] // newest group alone exceeds: keep it whole
-	}
 	if keepFrom <= 1 {
 		return msgs, triggers
 	}

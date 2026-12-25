@@ -429,6 +429,22 @@ func TestResolveHarness(t *testing.T) {
 		assert.Equal(t, int32(2), *out.Context.CheckpointEveryTurns) // inline wins
 	})
 
+	t.Run("output does not alias ref pointers", func(t *testing.T) {
+		out := resolveHarness(&agentv1alpha1.HarnessSpec{}, ref)
+		*out.MaxTurns = 99
+		*out.MaxDurationSeconds = 999
+		*out.Context.CheckpointEveryTurns = 99
+		*out.Recovery.Enabled = true
+		*out.Recovery.MaxAttempts = 99
+		*out.Streaming.Enabled = true
+		assert.Equal(t, int32(9), *ref.MaxTurns)
+		assert.Equal(t, int64(120), *ref.MaxDurationSeconds)
+		assert.Equal(t, int32(4), *ref.Context.CheckpointEveryTurns)
+		assert.False(t, *ref.Recovery.Enabled)
+		assert.Equal(t, int32(2), *ref.Recovery.MaxAttempts)
+		assert.False(t, *ref.Streaming.Enabled)
+	})
+
 	t.Run("inputs are never mutated", func(t *testing.T) {
 		inline := &agentv1alpha1.HarnessSpec{
 			Context: &agentv1alpha1.HarnessContext{CheckpointEveryTurns: new(int32(2))},

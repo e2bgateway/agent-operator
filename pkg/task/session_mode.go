@@ -409,11 +409,9 @@ func (r *AgentTaskReconciler) legitWakeAlias(ctx context.Context, sess *agentv1a
 	return pairedCreateSessionWakes(sess, *dup, *driven), nil
 }
 
-// pairedCreateSessionWakes mirrors pkg/harness pairedWakes: this session's
-// initial:<UID> enqueue and its creating task's task:<UID> wake (correlationId
-// = the session's task label). Pairing is UID-scoped when the creating-task
-// annotation exists; annotation-less (pre-upgrade) sessions keep name matching.
-// Distinct tasks never pair.
+// pairedCreateSessionWakes mirrors pkg/harness pairedWakes: initial:<UID> enqueue
+// plus the creating task's task:<UID> wake (correlationId = task label). UID-scoped
+// via the creating-task annotation; annotation-less sessions match by name.
 func pairedCreateSessionWakes(sess *agentv1alpha1.AgentSession, a, b events.Event) bool {
 	initial, task := a, b
 	if initial.IdempotencyKey != "initial:"+string(sess.UID) {

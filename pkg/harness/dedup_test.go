@@ -459,4 +459,7 @@ func TestPairedWakesUIDScope(t *testing.T) {
 	require.True(t, pairedWakes(sess, initial, matching))
 	require.False(t, pairedWakes(sess, initial, other))
 	require.True(t, pairedWakes(sess, matching, initial), "argument order must not matter")
+	require.False(t, pairedWakes(sess, other, initial), "reversed order must not pair a foreign task")
+	foreign := events.Event{IdempotencyKey: "task:uid-t1", CorrelationID: "other-task"}
+	require.False(t, pairedWakes(sess, initial, foreign), "foreign correlation never pairs")
 }

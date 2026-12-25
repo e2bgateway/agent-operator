@@ -32,6 +32,9 @@ func TestTemperatureModelFiltering(t *testing.T) {
 		{"claude-sonnet-5", true},
 		{"claude-sonnet-5-20260101", true},
 		{"claude-fable-5", true},
+		{"claude-fable-5-20260101", true},
+		{"claude-opus-47", true},
+		{"claude-opus-470", false}, // >2-digit major hits the len guard: forwarded
 		{"claude-opus-4-6", false},
 		{"claude-sonnet-4-5", false},
 		{"claude-haiku-4-5", false},

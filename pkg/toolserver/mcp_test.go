@@ -164,10 +164,16 @@ func TestMCPSessionScoping(t *testing.T) {
 	require.Equal(t, 200, code)
 	require.Equal(t, false, out["result"].(map[string]any)["isError"], out)
 	require.FileExists(t, filepath.Join(ws, "mcp", "marker.txt"))
-	// Empty string also falls back to "mcp".
-	code, out = call(`{"command":"echo hi","sessionId":""}`)
+	// Empty string also falls back to "mcp" (distinct marker proves the dir).
+	code, out = call(`{"command":"echo hi > empty-marker.txt","sessionId":""}`)
 	require.Equal(t, 200, code)
 	require.Equal(t, false, out["result"].(map[string]any)["isError"], out)
+	require.FileExists(t, filepath.Join(ws, "mcp", "empty-marker.txt"))
+	// Non-string sessionId falls back to "mcp" as well.
+	code, out = call(`{"command":"echo hi > numeric-marker.txt","sessionId":42}`)
+	require.Equal(t, 200, code)
+	require.Equal(t, false, out["result"].(map[string]any)["isError"], out)
+	require.FileExists(t, filepath.Join(ws, "mcp", "numeric-marker.txt"))
 	// Invalid sessionId is refused by the dispatch path (isError result).
 	code, out = call(`{"command":"echo hi","sessionId":"../escape"}`)
 	require.Equal(t, 200, code)

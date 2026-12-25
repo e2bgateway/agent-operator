@@ -166,7 +166,7 @@ func (c *Client) Complete(ctx context.Context, req Request) (Response, error) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return Response{}, statusError(resp, "anthropic messages")
+		return Response{}, statusError(resp, "anthropic messages", "request-id")
 	}
 	var out struct {
 		Content []struct {
@@ -206,12 +206,13 @@ func (c *Client) Complete(ctx context.Context, req Request) (Response, error) {
 	}, nil
 }
 
-// statusError renders a non-200 response with the gateway request id and a
-// bounded body snippet so failures are diagnosable from the error alone.
-func statusError(resp *http.Response, op string) error {
+// statusError renders a non-200 response with the gateway request id (read
+// from idHeader) and a bounded body snippet so failures are diagnosable from
+// the error alone.
+func statusError(resp *http.Response, op, idHeader string) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 	return fmt.Errorf("%s: status %d (request_id %q): %s",
-		op, resp.StatusCode, resp.Header.Get("request-id"), strings.TrimSpace(string(body)))
+		op, resp.StatusCode, resp.Header.Get(idHeader), strings.TrimSpace(string(body)))
 }
 
 // requestBody renders the messages wire body, omitting empty tools/temperature.

@@ -15,7 +15,11 @@
 package modeladapter
 
 import (
+	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -44,4 +48,37 @@ func TestOpenAIBlockMapping(t *testing.T) {
 	require.Contains(t, string(body), `"tool_calls"`)
 	require.Contains(t, string(body), `"role":"tool"`)
 	require.Contains(t, string(body), `"tool_call_id":"tu1"`)
+}
+
+// OpenAI gateways report the request id in x-request-id (not Anthropic's
+// request-id); both call paths must surface it.
+func TestOpenAIStatusErrorRequestID(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("x-request-id", "req_openai42")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"error":{"message":"slow down"}}`)
+	}))
+	t.Cleanup(srv.Close)
+	c := &OpenAIClient{Endpoint: srv.URL, Model: "gpt-test"}
+	req := Request{Messages: []Message{{Role: "user", Content: "hi"}}}
+
+	_, err := c.Complete(context.Background(), req)
+	require.ErrorContains(t, err, "429")
+	require.ErrorContains(t, err, "req_openai42")
+
+	_, err = c.CompleteStream(context.Background(), req, nil)
+	require.ErrorContains(t, err, "429")
+	require.ErrorContains(t, err, "req_openai42")
+}
+
+// A stream that ends without data: [DONE] is truncated, not a response.
+func TestOpenAIStreamEOFBeforeDone(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n")
+	}))
+	t.Cleanup(srv.Close)
+	c := &OpenAIClient{Endpoint: srv.URL, Model: "gpt-test"}
+	_, err := c.CompleteStream(context.Background(), Request{Messages: []Message{{Role: "user", Content: "hi"}}}, nil)
+	require.ErrorContains(t, err, "EOF before [DONE]")
 }

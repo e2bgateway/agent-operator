@@ -64,12 +64,13 @@ type RenderOptions struct {
 
 // resolveHarness merges the referenced AgentHarness spec under the inline
 // harness spec: inline fields win field by field (nested subfields too).
-// Neither input is mutated.
+// Neither input is mutated and the result aliases neither.
 func resolveHarness(inline *agentv1alpha1.HarnessSpec, ref *agentv1alpha1.AgentHarnessSpec) *agentv1alpha1.HarnessSpec {
 	out := inline.DeepCopy()
 	if ref == nil {
 		return out
 	}
+	ref = ref.DeepCopy() // copied pointer fields must not alias the source
 	if out.Image == "" {
 		out.Image = ref.Image
 	}

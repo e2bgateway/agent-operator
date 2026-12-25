@@ -267,7 +267,7 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 	}
 	// Render from the merged spec without mutating the cached agent.
 	ac := a.DeepCopy()
-	ac.Spec.Harness = hs
+	ac.Spec.Harness = hs.DeepCopy()
 	cfg, err := BuildConfig(ac, tools, opts)
 	if err != nil {
 		return ctrl.Result{}, err

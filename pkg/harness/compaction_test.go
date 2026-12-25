@@ -74,8 +74,55 @@ func TestCompactConversationModes(t *testing.T) {
 	big = append(big, bigUser(unit, 2))
 	bigTriggers := append([]TriggerRef{}, triggers...)
 	bigTriggers = append(bigTriggers, TriggerRef{Index: 6, EventID: "e4"})
-	out, _ = compactConversation(big, bigTriggers, "manual")
-	require.Less(t, len(out), len(big))
+	out, tr = compactConversation(big, bigTriggers, "manual")
+	// Only the newest group (index 6) survives beside the first message;
+	// e2/e3 drop out and e4 remaps to 6-6+2=2.
+	require.Len(t, out, 3)
+	require.Equal(t, big[0].Content, out[0].Content)
+	require.Contains(t, out[1].Content, "5 earlier messages dropped")
+	require.Equal(t, big[6].Content, out[2].Content)
+	require.Equal(t, []TriggerRef{{Index: 0, EventID: "e1"}, {Index: 2, EventID: "e4"}}, tr)
+}
+
+func TestCompactConversationEdgeCases(t *testing.T) {
+	unit := strings.Repeat("x", 300<<10)
+
+	t.Run("empty conversation", func(t *testing.T) {
+		out, tr := compactConversation(nil, nil, "automatic")
+		require.Empty(t, out)
+		require.Empty(t, tr)
+	})
+
+	t.Run("single group with trigger is a no-op", func(t *testing.T) {
+		msgs := []modeladapter.Message{bigUser(unit, 4), {Role: "assistant", Content: "a"}}
+		triggers := []TriggerRef{{Index: 0, EventID: "e1"}}
+		out, tr := compactConversation(msgs, triggers, "automatic")
+		require.Equal(t, msgs, out)
+		require.Equal(t, triggers, tr)
+	})
+
+	t.Run("huge first message survives, tail trimmed", func(t *testing.T) {
+		msgs := []modeladapter.Message{
+			bigUser(unit, 2), {Role: "assistant", Content: "a1"},
+			bigUser(unit, 1), {Role: "assistant", Content: "a2"},
+			bigUser(unit, 1), {Role: "assistant", Content: "a3"},
+		}
+		triggers := []TriggerRef{{Index: 0, EventID: "e1"}, {Index: 2, EventID: "e2"}, {Index: 4, EventID: "e3"}}
+		out, tr := compactConversation(msgs, triggers, "automatic")
+		require.Len(t, out, 4)
+		require.Equal(t, msgs[0].Content, out[0].Content, "first message always survives")
+		require.Contains(t, out[1].Content, "3 earlier messages dropped")
+		require.Equal(t, msgs[4].Content, out[2].Content)
+		require.Equal(t, []TriggerRef{{Index: 0, EventID: "e1"}, {Index: 2, EventID: "e3"}}, tr)
+	})
+
+	t.Run("keepFrom at 1 is a no-op", func(t *testing.T) {
+		msgs := []modeladapter.Message{bigUser(unit, 2), bigUser("y", 1), {Role: "assistant", Content: "a"}}
+		triggers := []TriggerRef{{Index: 0, EventID: "e1"}, {Index: 1, EventID: "e2"}}
+		out, tr := compactConversation(msgs, triggers, "automatic")
+		require.Equal(t, msgs, out)
+		require.Equal(t, triggers, tr)
+	})
 }
 
 // No trigger metadata (legacy prefix) → never compact.

@@ -59,7 +59,7 @@ func (c *OpenAIClient) Complete(ctx context.Context, req Request) (Response, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return Response{}, statusError(resp, "openai chat")
+		return Response{}, statusError(resp, "openai chat", "x-request-id")
 	}
 	var out struct {
 		Choices []struct {
@@ -129,7 +129,7 @@ func (c *OpenAIClient) CompleteStream(ctx context.Context, req Request, onDelta 
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return Response{}, statusError(resp, "openai stream")
+		return Response{}, statusError(resp, "openai stream", "x-request-id")
 	}
 	return parseOpenAISSE(resp.Body, onDelta)
 }
@@ -295,7 +295,11 @@ func parseOpenAISSE(r io.Reader, onDelta func(Delta) error) (Response, error) {
 	var uses []ToolUse
 	for _, idx := range slices.Sorted(maps.Keys(calls)) {
 		c := calls[idx]
-		uses = append(uses, ToolUse{ID: c.id, Name: c.name, Input: json.RawMessage(c.args.String())})
+		args := c.args.String()
+		if args == "" {
+			args = "{}" // mirror the request-side empty-arguments normalization
+		}
+		uses = append(uses, ToolUse{ID: c.id, Name: c.name, Input: json.RawMessage(args)})
 	}
 	return Response{Text: text.String(), ToolUses: uses, InputTokens: inTok, OutputTokens: outTok}, nil
 }

@@ -76,7 +76,7 @@ func TestOpenAIRecordsRequests(t *testing.T) {
 
 func TestOpenAIStream(t *testing.T) {
 	srv := httptest.NewServer(NewOpenAIServer(
-		Script{Text: "hello world", ToolUses: []modeladapter.ToolUse{{ID: "tu1", Name: "bash", Input: json.RawMessage(`{"command":"ls"}`)}}},
+		Script{Text: "hello world", ToolUses: []modeladapter.ToolUse{{ID: "tu1", Name: "bash", Input: json.RawMessage(`{"command":"ls"}`)}}, InputTokens: 7, OutputTokens: 11},
 	))
 	t.Cleanup(srv.Close)
 	c := &modeladapter.OpenAIClient{Endpoint: srv.URL, Model: "gpt-test"}
@@ -87,4 +87,19 @@ func TestOpenAIStream(t *testing.T) {
 	require.Equal(t, "hello world", resp.Text)
 	require.Len(t, resp.ToolUses, 1)
 	require.NotEmpty(t, deltas)
+	require.EqualValues(t, 7, resp.InputTokens, "usage chunk must be captured")
+	require.EqualValues(t, 11, resp.OutputTokens)
+}
+
+// Streamed tool calls with no arguments normalize to {} like the request side.
+func TestOpenAIStreamEmptyToolArgs(t *testing.T) {
+	srv := httptest.NewServer(NewOpenAIServer(
+		Script{ToolUses: []modeladapter.ToolUse{{ID: "tu1", Name: "noop", Input: json.RawMessage("")}}},
+	))
+	t.Cleanup(srv.Close)
+	c := &modeladapter.OpenAIClient{Endpoint: srv.URL, Model: "gpt-test"}
+	resp, err := c.CompleteStream(context.Background(), modeladapter.Request{Messages: []modeladapter.Message{{Role: "user", Content: "hi"}}}, nil)
+	require.NoError(t, err)
+	require.Len(t, resp.ToolUses, 1)
+	require.JSONEq(t, `{}`, string(resp.ToolUses[0].Input))
 }

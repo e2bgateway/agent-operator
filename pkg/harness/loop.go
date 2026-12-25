@@ -530,11 +530,9 @@ const taskSessionLabel = "agent.managed.io/task"
 // once at session creation; pairing scopes to it when present.
 const creatingTaskUIDAnnotation = "agent.managed.io/creating-task-uid"
 
-// pairedWakes reports whether a and b are the create-session duplicate pair:
-// this session's initial:<UID> enqueue and its creating task's task:<UID> wake
-// (correlationId = the session's task label). Pairing is UID-scoped when the
-// creating-task annotation exists; annotation-less (pre-upgrade) sessions keep
-// name matching. Distinct tasks never pair.
+// pairedWakes reports whether a and b are this session's initial:<UID> enqueue
+// and its creating task's task:<UID> wake (correlationId = task label). UID-scoped
+// via the creating-task annotation; annotation-less sessions match by name.
 func pairedWakes(sess *agentv1alpha1.AgentSession, a, b events.Event) bool {
 	initial, task := a, b
 	if initial.IdempotencyKey != "initial:"+string(sess.UID) {
