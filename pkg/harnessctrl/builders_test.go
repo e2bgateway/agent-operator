@@ -199,6 +199,19 @@ func TestBuildConfigRendersStreaming(t *testing.T) {
 	assert.Contains(t, string(data), "streaming: {}")
 }
 
+func TestBuildConfigRendersCompaction(t *testing.T) {
+	a := testAgent()
+	a.Spec.Harness.Context = &agentv1alpha1.HarnessContext{Compaction: "manual"}
+	cfg, err := BuildConfig(a, nil, RenderOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "manual", cfg.Harness.Compaction)
+
+	// Unset compaction stays empty (off): legacy configs render byte-identical.
+	cfg, err = BuildConfig(testAgent(), nil, RenderOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, cfg.Harness.Compaction)
+}
+
 func TestBuildPodShape(t *testing.T) {
 	a := testAgent()
 	s := testSession()

@@ -1,0 +1,107 @@
+// Copyright e2bgateway
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package harness
+
+import (
+	"fmt"
+
+	"github.com/e2bgateway/agent-operator/pkg/modeladapter"
+)
+
+// Compaction budgets: automatic compacts past soft, manual only past hard;
+// both trim down to the soft target. Internal constants — the API enum has
+// no subfields (additive subfields are a later option).
+const (
+	compactionSoftBytes = 512 << 10
+	compactionHardBytes = 1 << 20
+)
+
+// messageBytes measures a message's conversation footprint: text fallback
+// plus block payloads.
+func messageBytes(m modeladapter.Message) int {
+	n := len(m.Content)
+	for _, b := range m.Blocks {
+		n += len(b.Text) + len(b.Input) + len(b.Content)
+	}
+	return n
+}
+
+// compactConversation trims the oldest trigger-aligned groups when the mode's
+// budget is exceeded. The first user message always survives; a synthetic
+// assistant note marks the gap (role alternation preserved); kept trigger
+// indices are remapped. Without trigger metadata nothing is dropped.
+func compactConversation(msgs []modeladapter.Message, triggers []TriggerRef, mode string) ([]modeladapter.Message, []TriggerRef) {
+	var budget int
+	switch mode {
+	case "automatic":
+		budget = compactionSoftBytes
+	case "manual":
+		budget = compactionHardBytes
+	default:
+		return msgs, triggers
+	}
+	total := 0
+	for _, m := range msgs {
+		total += messageBytes(m)
+	}
+	if total <= budget || len(msgs) == 0 {
+		return msgs, triggers
+	}
+	starts := []int{0}
+	for _, tr := range triggers {
+		if tr.Index > 0 {
+			starts = append(starts, tr.Index)
+		}
+	}
+	starts = append(starts, len(msgs))
+	if len(starts) < 3 {
+		return msgs, triggers // only group 0: nothing droppable
+	}
+	// Keep the newest groups (excluding group 0) while they fit the soft target.
+	keepFrom := len(msgs)
+	kept := 0
+	for i := len(starts) - 2; i >= 1; i-- {
+		size := 0
+		for _, m := range msgs[starts[i]:starts[i+1]] {
+			size += messageBytes(m)
+		}
+		if kept+size > compactionSoftBytes && keepFrom != len(msgs) {
+			break
+		}
+		kept += size
+		keepFrom = starts[i]
+	}
+	if keepFrom == len(msgs) {
+		keepFrom = starts[len(starts)-2] // newest group alone exceeds: keep it whole
+	}
+	if keepFrom <= 1 {
+		return msgs, triggers
+	}
+	note := modeladapter.Message{Role: "assistant",
+		Content: fmt.Sprintf("[context compaction: %d earlier messages dropped]", keepFrom-1)}
+	out := make([]modeladapter.Message, 0, 2+len(msgs)-keepFrom)
+	out = append(out, msgs[0], note)
+	out = append(out, msgs[keepFrom:]...)
+	var outTriggers []TriggerRef
+	for _, tr := range triggers {
+		switch {
+		case tr.Index == 0:
+			outTriggers = append(outTriggers, TriggerRef{Index: 0, EventID: tr.EventID})
+		case tr.Index >= keepFrom:
+			outTriggers = append(outTriggers, TriggerRef{Index: tr.Index - keepFrom + 2, EventID: tr.EventID})
+		}
+	}
+	return out, outTriggers
+}

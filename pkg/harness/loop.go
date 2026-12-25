@@ -665,10 +665,11 @@ func (l *Loop) turn(ctx context.Context, sess *agentv1alpha1.AgentSession, strea
 			err = nil
 		}
 	}()
-	msgs, err := l.replay(ctx, streamKey, st, triggerSeq)
+	msgs, _, triggers, err := l.replaySeq(ctx, streamKey, st, triggerSeq)
 	if err != nil {
 		return err
 	}
+	msgs, _ = compactConversation(msgs, triggers, l.Cfg.Harness.Compaction)
 	tools := l.modelTools()
 	tctx, w := l.watchTurn(ctx, sess, streamKey, st.lastSeq)
 	defer w.stop()

@@ -88,8 +88,11 @@ func BuildConfig(a *agentv1alpha1.ManagedAgent, tools []*agentv1alpha1.AgentTool
 		if h.MaxDurationSeconds != nil {
 			cfg.Harness.MaxDurationSeconds = *h.MaxDurationSeconds
 		}
-		if c := h.Context; c != nil && c.CheckpointEveryTurns != nil {
-			cfg.Harness.CheckpointEveryTurns = *c.CheckpointEveryTurns
+		if c := h.Context; c != nil {
+			if c.CheckpointEveryTurns != nil {
+				cfg.Harness.CheckpointEveryTurns = *c.CheckpointEveryTurns
+			}
+			cfg.Harness.Compaction = c.Compaction
 		}
 		if r := h.Recovery; r != nil {
 			cfg.Harness.Recovery.Enabled = r.Enabled

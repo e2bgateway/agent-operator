@@ -27,8 +27,6 @@ history below; the reserved-field table (§2) tracks what stays inert.
 
 Still open within the harness surface (reserved fields or future work):
 
-- **Context compaction** (`harness.context.compaction`): reserved, no
-  compaction of the replayed conversation yet.
 - **`harness.ref` / AgentHarness CRD**: a reusable harness definition is a
   post-Phase-3 placeholder; today the harness config is rendered inline from
   `spec.harness`.
@@ -129,7 +127,7 @@ additive.
 
 | Field | State |
 | --- | --- |
-| `ManagedAgent.spec.harness` (incl. `harness.ref`) | image/maxTurns/maxDurationSeconds wired (per-session harness Pods, `pkg/harnessctrl`); context.checkpointEveryTurns + recovery (enabled/maxAttempts/backoff) + streaming (enabled/protocol, default enabled/sse) rendered and honored; context.compaction reserved; `ref` a later CRD |
+| `ManagedAgent.spec.harness` (incl. `harness.ref`) | image/maxTurns/maxDurationSeconds wired (per-session harness Pods, `pkg/harnessctrl`); context.checkpointEveryTurns + recovery (enabled/maxAttempts/backoff) + streaming (enabled/protocol, default enabled/sse) rendered and honored; context.compaction (automatic/manual/off, default automatic) wired; `ref` a later CRD |
 | `ManagedAgent.spec.systemPromptRef` | reserved — config rendering reads only `spec.systemPrompt` |
 | `ManagedAgent.spec.quotaRef` | recorded for governance; admission always reads the namespace's `default` AgentQuota |
 | `ManagedAgent.status.harness` / `.environment` / `.endpoints` | `status.harness` populated by the agent controller; `.environment` / `.endpoints` never populated |
@@ -353,6 +351,14 @@ completed-history summary below. Still open:
   `Content` text fallback for old readers; legacy string-content requests
   stay byte-identical on the wire and old checkpoints load unchanged
   (graceful degradation both directions).
+- **Context compaction** (`harness.context.compaction`): deterministic
+  window truncation of the replayed conversation — `automatic` compacts
+  past an internal 512 KiB soft budget, `manual` only past a 1 MiB hard
+  budget, `off`/unset never (legacy configs stay byte-identical); both
+  modes trim to the soft target by dropping the oldest trigger-aligned
+  groups whole. The first user message always survives, a synthetic
+  assistant note marks the gap, kept trigger indices are remapped, and
+  checkpoints store the compacted conversation.
 - **Phase 0/1 minors (10/10)**: CI bundle drift gate; example
   newline; CheckSessionQuota merged into CheckSessionAdmission (+1 concurrent
   slot semantics pinned); NP-delete ownerRef verification; ConditionReady

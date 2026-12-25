@@ -75,9 +75,12 @@ type Limits struct {
 	MaxToolCalls int32 `json:"maxToolCalls,omitempty"`
 	// CheckpointEveryTurns snapshots conversation state every N model turns
 	// (0 disables); Recovery bounds restart-from-checkpoint behavior.
-	CheckpointEveryTurns int32           `json:"checkpointEveryTurns,omitempty"`
-	Recovery             RecoveryConfig  `json:"recovery,omitempty"`
-	Streaming            StreamingConfig `json:"streaming,omitempty"`
+	CheckpointEveryTurns int32 `json:"checkpointEveryTurns,omitempty"`
+	// Compaction trims the replayed conversation: automatic (soft budget),
+	// manual (hard budget only), off/unset (never).
+	Compaction string          `json:"compaction,omitempty"`
+	Recovery   RecoveryConfig  `json:"recovery,omitempty"`
+	Streaming  StreamingConfig `json:"streaming,omitempty"`
 }
 
 // StreamingConfig gates progressive SSE output events. A nil Enabled means
