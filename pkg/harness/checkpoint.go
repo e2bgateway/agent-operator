@@ -82,6 +82,7 @@ func (l *Loop) saveCheckpoint(ctx context.Context, sess *agentv1alpha1.AgentSess
 	if err != nil {
 		return err
 	}
+	msgs, triggers = compactConversation(msgs, triggers, l.Cfg.Harness.Compaction, st.pending)
 	state, err := json.Marshal(conversationState{Messages: msgs, Turns: st.turns, Sequence: seq, Triggers: triggers})
 	if err != nil {
 		return fmt.Errorf("marshal checkpoint state: %w", err)

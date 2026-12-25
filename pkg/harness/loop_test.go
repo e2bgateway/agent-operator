@@ -416,11 +416,16 @@ func TestToolLoop(t *testing.T) {
 	require.Len(t, reqs, 2)
 	last := reqs[1].Messages[len(reqs[1].Messages)-1]
 	require.Equal(t, "user", last.Role)
-	require.Contains(t, last.Content, `"echo":"ping"`)
-	// The model's own tool-request turn text stays in context before the
-	// tool feedback (no consecutive user messages).
+	require.Equal(t, "tool_result", last.Blocks[0].Type)
+	require.Equal(t, "tu1", last.Blocks[0].ToolUseID)
+	require.Contains(t, last.Blocks[0].Content, `"echo":"ping"`)
+	// The model's own tool-request turn stays in context before the tool
+	// feedback, with its tool_use block (no consecutive user messages).
 	prev := reqs[1].Messages[len(reqs[1].Messages)-2]
-	require.Equal(t, modeladapter.Message{Role: "assistant", Content: "calling echo"}, prev)
+	require.Equal(t, modeladapter.Message{Role: "assistant", Content: "calling echo", Blocks: []modeladapter.ContentBlock{
+		{Type: "text", Text: "calling echo"},
+		{Type: "tool_use", ID: "tu1", Name: "echo", Input: json.RawMessage(`{"text":"ping"}`)},
+	}}, prev)
 	require.Len(t, reqs[0].Tools, 1)
 	require.Equal(t, "echo", reqs[0].Tools[0].Name)
 }
@@ -537,7 +542,9 @@ func TestMCPToolDispatch(t *testing.T) {
 
 	reqs := f.llm.Requests()
 	require.Len(t, reqs, 2)
-	require.Contains(t, reqs[1].Messages[len(reqs[1].Messages)-1].Content, `"echo":"ping"`)
+	last := reqs[1].Messages[len(reqs[1].Messages)-1]
+	require.Equal(t, "tool_result", last.Blocks[0].Type)
+	require.Contains(t, last.Blocks[0].Content, `"echo":"ping"`)
 }
 
 // TestToolAuthBearer: a tool with AuthEnv sends Authorization: Bearer read
@@ -654,7 +661,10 @@ func TestMCPToolProtocolError(t *testing.T) {
 	require.Contains(t, payloadString(t, results[0], "error"), "method not found")
 	reqs := f.llm.Requests()
 	require.Len(t, reqs, 2)
-	require.Contains(t, reqs[1].Messages[len(reqs[1].Messages)-1].Content, "Tool echo failed")
+	last := reqs[1].Messages[len(reqs[1].Messages)-1]
+	require.Equal(t, "tool_result", last.Blocks[0].Type)
+	require.True(t, last.Blocks[0].IsError)
+	require.Contains(t, last.Blocks[0].Content, "method not found")
 }
 
 func TestUnknownToolFeedsErrorBack(t *testing.T) {
@@ -671,7 +681,10 @@ func TestUnknownToolFeedsErrorBack(t *testing.T) {
 	require.Contains(t, payloadString(t, results[0], "error"), "nope")
 	reqs := f.llm.Requests()
 	require.Len(t, reqs, 2)
-	require.Contains(t, reqs[1].Messages[len(reqs[1].Messages)-1].Content, "nope")
+	last := reqs[1].Messages[len(reqs[1].Messages)-1]
+	require.Equal(t, "tool_result", last.Blocks[0].Type)
+	require.True(t, last.Blocks[0].IsError)
+	require.Contains(t, last.Blocks[0].Content, "nope")
 }
 
 // countingToolServer records POST bodies and replies with a fixed JSON result.
@@ -1568,7 +1581,13 @@ func TestRestartAttachesLateReplyAcrossCheckpoint(t *testing.T) {
 	require.Len(t, reqs, 3)
 	require.Equal(t, []modeladapter.Message{
 		{Role: "user", Content: "message A"},
-		{Role: "assistant", Content: "working"},
+		{Role: "assistant", Content: "working", Blocks: []modeladapter.ContentBlock{
+			{Type: "text", Text: "working"},
+			{Type: "tool_use", ID: "tu1", Name: "echo", Input: json.RawMessage(`{}`)},
+		}},
+		{Role: "user", Blocks: []modeladapter.ContentBlock{
+			{Type: "tool_result", ToolUseID: "tu1", Content: `{"ok":true}`},
+		}},
 		{Role: "assistant", Content: "final A"},
 		{Role: "user", Content: "message B"},
 	}, reqs[2].Messages, "the late reply correlated to A attaches at the prefix position, not the tail")
@@ -1689,9 +1708,16 @@ func TestRestartPreToolCrashResumesPlan(t *testing.T) {
 	require.Len(t, reqs, 2, "the stored plan resumes without a new model call for the turn")
 	require.Equal(t, []modeladapter.Message{
 		{Role: "user", Content: "message A"},
-		{Role: "assistant", Content: "calling"},
-		{Role: "user", Content: `Tool echo returned: {"echo":"a"}`},
-	}, reqs[1].Messages, "the replayed assistant text is not duplicated")
+		{Role: "assistant", Content: "calling", Blocks: []modeladapter.ContentBlock{
+			{Type: "text", Text: "calling"},
+			{Type: "tool_use", ID: "tu1", Name: "echo", Input: json.RawMessage(`{"text":"a"}`)},
+		}},
+		{Role: "user", Blocks: []modeladapter.ContentBlock{
+			{Type: "tool_result", ToolUseID: "tu1", Content: `{"echo":"a"}`},
+		}},
+	}, reqs[1].Messages, "the replayed assistant message is not duplicated")
+	requireNoDuplicateToolUseIDs(t, reqs[1].Messages)
+	requireNoOrphanToolResults(t, reqs[1].Messages)
 	require.Len(t, f.eventsOfType(t, events.TypeToolCallResult), 1)
 	require.Equal(t, []string{"tu1"}, keys(), "the tool executes once, with its invocation identity")
 }
@@ -1778,6 +1804,19 @@ func TestRestartPlanBeforeAssistantCrash(t *testing.T) {
 	require.Equal(t, "harness-thinking:uid-s1:1", thinking[0].IdempotencyKey)
 	require.Len(t, f.llm.Requests(), 2, "the plan reconstructs the turn without a new model call")
 	require.Equal(t, []string{"tu1"}, keys())
+	// Shape parity: the plan-seeded assistant message (no assistant event
+	// landed) must Equal the live shape, so the resume appends no duplicate.
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "message A"},
+		{Role: "assistant", Content: "calling", Blocks: []modeladapter.ContentBlock{
+			{Type: "text", Text: "calling"},
+			{Type: "tool_use", ID: "tu1", Name: "echo", Input: json.RawMessage(`{"text":"a"}`)},
+		}},
+		{Role: "user", Blocks: []modeladapter.ContentBlock{
+			{Type: "tool_result", ToolUseID: "tu1", Content: `{"echo":"a"}`},
+		}},
+	}, f.llm.Requests()[1].Messages, "the plan-seeded assistant message is not duplicated")
+	requireNoDuplicateToolUseIDs(t, f.llm.Requests()[1].Messages)
 }
 
 // TestRestartAllResultsNoReplyNotRedriven preserves the documented caveat:
@@ -1822,7 +1861,13 @@ func TestRestartAllResultsNoReplyNotRedriven(t *testing.T) {
 	require.Len(t, reqs, 2, "the answered trigger must not be re-driven")
 	require.Equal(t, []modeladapter.Message{
 		{Role: "user", Content: "message A"},
-		{Role: "assistant", Content: "calling"},
+		{Role: "assistant", Content: "calling", Blocks: []modeladapter.ContentBlock{
+			{Type: "text", Text: "calling"},
+			{Type: "tool_use", ID: "tu1", Name: "echo", Input: json.RawMessage(`{"text":"a"}`)},
+		}},
+		{Role: "user", Blocks: []modeladapter.ContentBlock{
+			{Type: "tool_result", ToolUseID: "tu1", Content: `{"echo":"a"}`},
+		}},
 		{Role: "user", Content: "message B"},
 	}, reqs[1].Messages)
 }
@@ -1866,12 +1911,23 @@ func TestRestartMixedToolResults(t *testing.T) {
 	require.Equal(t, []string{"tu1", "tu2", "tu2"}, keys(), "only the resultless tool is re-POSTed")
 	reqs := f.llm.Requests()
 	require.Len(t, reqs, 2)
+	// Block-only wire content decodes without the text fallback (Content "").
 	require.Equal(t, []modeladapter.Message{
 		{Role: "user", Content: "message A"},
-		{Role: "assistant", Content: "calling"},
-		{Role: "user", Content: `Tool echo returned: {"echo":"a"}`},
-		{Role: "user", Content: `Tool echo returned: {"echo":"b"}`},
-	}, reqs[1].Messages, "the stored result feeds the model in plan order")
+		{Role: "assistant", Content: "calling", Blocks: []modeladapter.ContentBlock{
+			{Type: "text", Text: "calling"},
+			{Type: "tool_use", ID: "tu1", Name: "echo", Input: json.RawMessage(`{"text":"a"}`)},
+			{Type: "tool_use", ID: "tu2", Name: "echo", Input: json.RawMessage(`{"text":"b"}`)},
+		}},
+		{Role: "user", Blocks: []modeladapter.ContentBlock{
+			{Type: "tool_result", ToolUseID: "tu1", Content: `{"echo":"a"}`},
+		}},
+		{Role: "user", Blocks: []modeladapter.ContentBlock{
+			{Type: "tool_result", ToolUseID: "tu2", Content: `{"echo":"b"}`},
+		}},
+	}, reqs[1].Messages, "the stored result feeds the model in plan order, without duplicating the replayed turn")
+	requireNoDuplicateToolUseIDs(t, reqs[1].Messages)
+	requireNoOrphanToolResults(t, reqs[1].Messages)
 }
 
 // TestMaxToolCallsAcrossResume: per-wake tool budget on the resume path —

@@ -108,10 +108,14 @@ func main() {
 		}
 	}()
 
+	adapter, err := cfg.NewAdapter()
+	if err != nil {
+		log.Fatalf("model adapter: %v", err)
+	}
 	loop := &harness.Loop{
 		Store:       events.NewHTTPStore(*eventAPIURL),
 		Kube:        kube,
-		Adapter:     cfg.NewAdapter(),
+		Adapter:     adapter,
 		Cfg:         cfg,
 		Namespace:   *namespace,
 		SessionName: *session,

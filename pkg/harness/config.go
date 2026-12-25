@@ -75,9 +75,12 @@ type Limits struct {
 	MaxToolCalls int32 `json:"maxToolCalls,omitempty"`
 	// CheckpointEveryTurns snapshots conversation state every N model turns
 	// (0 disables); Recovery bounds restart-from-checkpoint behavior.
-	CheckpointEveryTurns int32           `json:"checkpointEveryTurns,omitempty"`
-	Recovery             RecoveryConfig  `json:"recovery,omitempty"`
-	Streaming            StreamingConfig `json:"streaming,omitempty"`
+	CheckpointEveryTurns int32 `json:"checkpointEveryTurns,omitempty"`
+	// Compaction trims the replayed conversation: automatic (soft budget),
+	// manual (hard budget only), off/unset (never).
+	Compaction string          `json:"compaction,omitempty"`
+	Recovery   RecoveryConfig  `json:"recovery,omitempty"`
+	Streaming  StreamingConfig `json:"streaming,omitempty"`
 }
 
 // StreamingConfig gates progressive SSE output events. A nil Enabled means
@@ -145,7 +148,15 @@ func LoadConfig(path string) (Config, error) {
 	return cfg, nil
 }
 
-// NewAdapter builds the model client from the config (Anthropic-compatible).
-func (c Config) NewAdapter() *modeladapter.Client {
-	return &modeladapter.Client{Endpoint: c.Model.Endpoint, Model: c.Model.Name, APIKey: c.Model.APIKey}
+// NewAdapter builds the model client for the configured provider; empty and
+// "anthropic" keep the Anthropic-compatible client (legacy behavior).
+func (c Config) NewAdapter() (modeladapter.Adapter, error) {
+	switch c.Model.Provider {
+	case "", "anthropic":
+		return &modeladapter.Client{Endpoint: c.Model.Endpoint, Model: c.Model.Name, APIKey: c.Model.APIKey}, nil
+	case "openai":
+		return &modeladapter.OpenAIClient{Endpoint: c.Model.Endpoint, Model: c.Model.Name, APIKey: c.Model.APIKey}, nil
+	default:
+		return nil, fmt.Errorf("unsupported model provider %q (want anthropic or openai)", c.Model.Provider)
+	}
 }

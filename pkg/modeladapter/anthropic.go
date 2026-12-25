@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -28,10 +29,12 @@ import (
 	"strings"
 )
 
-// Message is one conversation turn sent to the model.
+// Message is one conversation turn sent to the model. Content is the text
+// fallback (always populated); Blocks carries structured tool context.
 type Message struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role    string         `json:"role"`
+	Content string         `json:"content"`
+	Blocks  []ContentBlock `json:"blocks,omitempty"`
 }
 
 // Tool declares a client-side tool the model may invoke.
@@ -83,23 +86,26 @@ type Client struct {
 
 const defaultMaxOutputTokens = 1024
 
-// httpClient returns the transport for a request: an API key must never
+func (c *Client) httpClient() (*http.Client, error) {
+	return credentialHTTP(c.Endpoint, c.APIKey, c.HTTP)
+}
+
+// credentialHTTP returns the transport for a request: an API key must never
 // travel over plaintext HTTP to a remote host, including redirect hops.
 // Keyless HTTP and loopback HTTP (local mocks/tests) stay available.
-func (c *Client) httpClient() (*http.Client, error) {
-	hc := c.HTTP
+func credentialHTTP(endpoint, apiKey string, hc *http.Client) (*http.Client, error) {
 	if hc == nil {
 		hc = http.DefaultClient
 	}
-	if c.APIKey == "" {
+	if apiKey == "" {
 		return hc, nil
 	}
-	u, err := url.Parse(c.Endpoint)
+	u, err := url.Parse(endpoint)
 	if err != nil {
 		return nil, fmt.Errorf("model endpoint: %w", err)
 	}
 	if !SecureForCredentials(u) {
-		return nil, fmt.Errorf("model endpoint %q: sending the API key requires https (or loopback)", c.Endpoint)
+		return nil, fmt.Errorf("model endpoint %q: sending the API key requires https (or loopback)", endpoint)
 	}
 	if hc.CheckRedirect == nil {
 		cp := *hc
@@ -160,7 +166,7 @@ func (c *Client) Complete(ctx context.Context, req Request) (Response, error) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return Response{}, statusError(resp)
+		return Response{}, statusError(resp, "anthropic messages", "request-id")
 	}
 	var out struct {
 		Content []struct {
@@ -200,12 +206,13 @@ func (c *Client) Complete(ctx context.Context, req Request) (Response, error) {
 	}, nil
 }
 
-// statusError renders a non-200 response with the gateway request id and a
-// bounded body snippet so failures are diagnosable from the error alone.
-func statusError(resp *http.Response) error {
+// statusError renders a non-200 response with the gateway request id (read
+// from idHeader) and a bounded body snippet so failures are diagnosable from
+// the error alone.
+func statusError(resp *http.Response, op, idHeader string) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-	return fmt.Errorf("anthropic messages: status %d (request_id %q): %s",
-		resp.StatusCode, resp.Header.Get("request-id"), strings.TrimSpace(string(body)))
+	return fmt.Errorf("%s: status %d (request_id %q): %s",
+		op, resp.StatusCode, resp.Header.Get(idHeader), strings.TrimSpace(string(body)))
 }
 
 // requestBody renders the messages wire body, omitting empty tools/temperature.
@@ -221,7 +228,7 @@ func (c *Client) requestBody(req Request) ([]byte, error) {
 		"model":      c.Model,
 		"max_tokens": maxTokens,
 		"system":     req.System,
-		"messages":   req.Messages,
+		"messages":   wireMessages(req.Messages),
 	}
 	if len(req.Tools) > 0 {
 		tools := make([]map[string]any, 0, len(req.Tools))
@@ -235,14 +242,18 @@ func (c *Client) requestBody(req Request) ([]byte, error) {
 		body["tools"] = tools
 	}
 	if req.Params.Temperature != "" {
-		temp, err := strconv.ParseFloat(req.Params.Temperature, 64)
-		if err != nil {
-			return nil, fmt.Errorf("invalid temperature %q: %w", req.Params.Temperature, err)
+		if rejectsTemperature(c.Model) {
+			slog.Warn("dropping temperature parameter: model rejects it", "model", c.Model)
+		} else {
+			temp, err := strconv.ParseFloat(req.Params.Temperature, 64)
+			if err != nil {
+				return nil, fmt.Errorf("invalid temperature %q: %w", req.Params.Temperature, err)
+			}
+			if temp < 0 || temp > 1 {
+				return nil, fmt.Errorf("temperature %q out of range [0,1]", req.Params.Temperature)
+			}
+			body["temperature"] = temp
 		}
-		if temp < 0 || temp > 1 {
-			return nil, fmt.Errorf("temperature %q out of range [0,1]", req.Params.Temperature)
-		}
-		body["temperature"] = temp
 	}
 	return json.Marshal(body)
 }

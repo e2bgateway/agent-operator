@@ -27,29 +27,9 @@ history below; the reserved-field table (§2) tracks what stays inert.
 
 Still open within the harness surface (reserved fields or future work):
 
-- **Context compaction** (`harness.context.compaction`): reserved, no
-  compaction of the replayed conversation yet.
-- **`harness.ref` / AgentHarness CRD**: a reusable harness definition is a
-  post-Phase-3 placeholder; today the harness config is rendered inline from
-  `spec.harness`.
 - **Tool approval events**: configured harness tools are approval-free;
   `tool.call.approval_required`/`approved`/`rejected` are never produced
   (Phase 4 approval state machine).
-- **Full `tool_use`/`tool_result` block fidelity**: cross-turn tool context is
-  text-only (replay carries user/assistant messages, correlated replies kept
-  in thread order); full block fidelity needs an adapter Message extension.
-- **Non-Anthropic providers**: `model.provider` is recorded; only the
-  Anthropic wire format is implemented.
-- **Temperature on newer models**: `model.parameters.temperature` is
-  forwarded verbatim; Opus 4.7+/Sonnet 5/Fable 5 reject it with a diagnosable
-  400 (request_id + body snippet in the error). Leave it unset for those
-  models; model-aware filtering is a follow-up.
-- **MCP bridge shared workspace**: toolserver's MCP bridge pins
-  `sessionId="mcp"` (pkg/toolserver/mcp.go), so harness MCP tool calls from
-  different sessions converge on one shared workspace while their tool events
-  stay session-scoped. The REST tool path is session-scoped (the harness owns
-  `sessionId`); making the MCP bridge honor the caller's session is a toolserver
-  follow-up (the bridge behavior predates the harness).
 - **Sync waits across operator rollback**: a sync task in `SyncWaiting` is
   completed only by the new controller's wait fast path. Rolling the operator
   back to a pre-sync build leaves such tasks Running without a consumer (the
@@ -73,15 +53,6 @@ Still open within the harness surface (reserved fields or future work):
   with a re-inserted older row), so a base-era update to an existing checkpoint
   ID in the legacy slot is not re-copied over the head-era keyed row — prefix
   recovery would read the older keyed snapshot.
-- **Same-name session reuse deduplicates identical wakes**: create-session reuse
-  matches the task name and agent (not the task UID), and the harness pairs a
-  task wake with the session's initial wake by that name. A later same-name
-  task instance admitted to the still-running session with an identical prompt
-  can therefore alias to the earlier reply (idempotent-resubmission semantics)
-  rather than drive a fresh turn. A distinct task instance that needs fresh work
-  must use a distinct task/session name. UID-scoped pairing (recording the
-  creating task UID on the session) is the follow-up if per-instance freshness
-  is required.
 - **Short-page continuation across event-API upgrade**: a head event-API Read
   can return a short page when the resolved-byte budget is reached, and head
   consumers continue until an empty page. A pre-continuation consumer treats a
@@ -139,12 +110,13 @@ additive.
 
 | Field | State |
 | --- | --- |
-| `ManagedAgent.spec.harness` (incl. `harness.ref`) | image/maxTurns/maxDurationSeconds wired (per-session harness Pods, `pkg/harnessctrl`); context.checkpointEveryTurns + recovery (enabled/maxAttempts/backoff) + streaming (enabled/protocol, default enabled/sse) rendered and honored; context.compaction reserved; `ref` a later CRD |
+| `ManagedAgent.spec.harness` (incl. `harness.ref`) | image/maxTurns/maxDurationSeconds wired (per-session harness Pods, `pkg/harnessctrl`); context.checkpointEveryTurns + recovery (enabled/maxAttempts/backoff) + streaming (enabled/protocol, default enabled/sse) rendered and honored; context.compaction (automatic/manual/off, default automatic) wired; `ref` resolves a same-namespace AgentHarness (inline fields override field by field) |
+| `AgentHarness.status.observedGeneration` | reserved — the new kind's spec is read by `harness.ref` resolution, but no controller writes its status yet |
 | `ManagedAgent.spec.systemPromptRef` | reserved — config rendering reads only `spec.systemPrompt` |
 | `ManagedAgent.spec.quotaRef` | recorded for governance; admission always reads the namespace's `default` AgentQuota |
 | `ManagedAgent.status.harness` / `.environment` / `.endpoints` | `status.harness` populated by the agent controller; `.environment` / `.endpoints` never populated |
 | Conditions `HarnessReady` / `EnvironmentReady` / `ToolsReady` / `PolicyAccepted` | `HarnessReady` set by the agent controller; the rest never set |
-| `ManagedAgent.spec.model.provider` / `.parameters` | recorded + snapshotted; the harness config renders them, the legacy runtime config carries only the model name |
+| `ManagedAgent.spec.model.provider` / `.parameters` | provider selects the harness model adapter: empty/`anthropic` → Anthropic messages client (legacy, byte-identical wire), `openai` → chat-completions client; unknown values fail fast at harness startup. Parameters render into the harness config; the legacy runtime config carries only the model name |
 | `ManagedAgent.spec.storage.retainOnDelete` | inert: the session PVC always carries a controller ownerReference and is garbage-collected with the agent |
 | `AgentSession.spec.execution.mode` / `.streamProtocol` | honored: mode=sync makes append-to-session tasks wait (bounded 60s, SyncWaiting condition) for the correlated assistant reply and return it in the task output (timeout → TaskFailed); asynchronous (default) is fire-and-forget; streamProtocol=sse (the only enum) selects the harness streaming protocol. Presence of `execution` opts into event-mode. The other sub-fields are honored: autoStart=false publishes Paused (session.paused) until first task activity; interruptible=false fails interrupt tasks terminally ("session is not interruptible"); resumable=false holds Paused until task activity in all configurations (explicit-resume wake disabled; pause or spec-change clears pre-pause activity) — wake-on-task still resumes |
 | `AgentSession.spec.retention` | `eventRetentionSeconds` enforced: per-pass `DeleteOlderThan` sweep on event-mode sessions (cadence clamp(retention/4, 10s, 5min), terminal short-circuits included; failure logs + 30s retry, never demotes the phase, status pointers never rewritten); legacy sessions never swept; `artifactRetentionSeconds` reserved (independent window, no artifact enumeration) |
@@ -290,6 +262,14 @@ Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
   reply, even at `maxTurns=1` (architecture §11 Wake dedup). Residual race:
   a duplicate appended only after the harness exited at its turn limit is
   not aliased — the run is over, so its sync wait times out.
+- **Harness does not replay thinking blocks**: thinking is emitted as events
+  but no signature is persisted — replayed assistant messages carry
+  text/tool_use only and the adapter sends no thinking parameter. On
+  thinking-on models (Opus 4.7+/Sonnet 5/Fable 5, thinking ON by default) the
+  API requires thinking blocks echoed unchanged for same-model tool-use
+  continuation. Before pointing the harness at such models, preserve
+  thinking blocks (type + signature) in `Message.Blocks` and replay them, or
+  restrict to thinking-off models. Follow-up (architecture §11).
 - **Harness config-hash covers secret refs, not their values**: the Pod-roll
   annotation hashes the rendered config, event-api URL, the model API-key
   secret REF (name/key) and the per-tool auth secret refs. Rotating a secret's
@@ -352,6 +332,51 @@ completed-history summary below. Still open:
   (`HarnessFailed` condition → phase Failed, Pod-state detection);
   `execution.mode=sync` bounded correlated-reply wait; kind e2e
   `TestHarnessSession` + `TestHarnessOperator` (architecture §11).
+- **MCP bridge session scoping**: the toolserver's MCP bridge honors the
+  caller's `sessionId` (pkg/toolserver/mcp.go), so harness MCP tool calls
+  are session-scoped like the REST path; an absent or empty `sessionId`
+  falls back to the shared `mcp` workspace (legacy behavior).
+- **Temperature on newer models**: the adapter drops
+  `model.parameters.temperature` for Opus 4.7+/Sonnet 5/Fable 5 (warn
+  logged); other models keep verbatim forwarding with [0,1] validation.
+- **Full `tool_use`/`tool_result` block fidelity**: replay and live turns
+  carry structured blocks (`modeladapter.Message.Blocks`): assistant
+  `tool_use` reconstructed from `tool.call.planned`, user `tool_result`
+  from `tool.call.result`, kept in thread order. Checkpoints keep the
+  `Content` text fallback for old readers; legacy string-content requests
+  stay byte-identical on the wire and old checkpoints load unchanged
+  (graceful degradation both directions).
+- **Context compaction** (`harness.context.compaction`): deterministic
+  window truncation of the replayed conversation — `automatic` compacts
+  past an internal 512 KiB soft budget, `manual` only past a 1 MiB hard
+  budget, `off`/unset never (legacy configs stay byte-identical); both
+  modes trim to the soft target by dropping the oldest trigger-aligned
+  groups whole. The first user message always survives, a synthetic
+  assistant note marks the gap, kept trigger indices are remapped, and
+  checkpoints store the compacted conversation.
+- **OpenAI provider** (`model.provider=openai`): selects the
+  chat-completions adapter (`modeladapter.OpenAIClient`) — conversation
+  blocks map to assistant `tool_calls` and tool-role messages,
+  temperature validates against [0,2], SSE streaming accumulates
+  `tool_calls` by index and requires `[DONE]` before completion;
+  empty/`anthropic` keeps the byte-identical Anthropic wire format;
+  unknown providers fail fast at harness startup.
+- **UID-scoped create-session wake pairing**: the creating task's UID is
+  recorded once at session creation (`agent.managed.io/creating-task-uid`);
+  `pairedWakes` (harness) and `pairedCreateSessionWakes` (task) require
+  `task:<creatingUID>` when the annotation is present, so a recreated
+  same-name task with an identical prompt drives a fresh turn instead of
+  aliasing to the earlier reply. Same-UID resubmission stays idempotent;
+  annotation-less (pre-upgrade) sessions keep name-prefix matching until
+  recreated. `legitWakeAlias` producer authentication is unchanged.
+- **AgentHarness CRD + `harness.ref` resolution**: the namespaced
+  `AgentHarness` kind carries a reusable harness definition (image/version/
+  limits/context/recovery/streaming); `spec.harness.ref` resolves it in the
+  same namespace and merges field by field with inline fields winning
+  (nested subfields too). A missing target defers provisioning (10s requeue,
+  any running Pod keeps its last good config); AgentHarness watches roll
+  referencing sessions' Pods and refresh agent HarnessReady.
+  `status.observedGeneration` stays reserved (§2).
 - **Phase 0/1 minors (10/10)**: CI bundle drift gate; example
   newline; CheckSessionQuota merged into CheckSessionAdmission (+1 concurrent
   slot semantics pinned); NP-delete ownerRef verification; ConditionReady

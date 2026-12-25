@@ -64,7 +64,7 @@ const (
 type Loop struct {
 	Store       events.EventStore
 	Kube        client.Client
-	Adapter     *modeladapter.Client
+	Adapter     modeladapter.Adapter
 	Cfg         Config
 	Namespace   string
 	SessionName string
@@ -113,6 +113,7 @@ type runState struct {
 	planIDs     map[string][]string
 	resultIDs   map[string]map[string]bool
 	toolResults map[string]string
+	toolBlocks  map[string]modeladapter.ContentBlock
 	plans       map[string]turnPlan
 	// Wake-dedup state: the last driven trigger event (its identity gates the
 	// create-session pair check) plus scanned alias mappings (duplicate
@@ -151,6 +152,12 @@ func (st *runState) answered(trigger string) bool {
 		}
 	}
 	return true
+}
+
+// pending reports whether a trigger still needs its turn: compaction must
+// keep its group so restart catch-up can drive it WITH its request text.
+func (st *runState) pending(trigger string) bool {
+	return !st.answered(trigger)
 }
 
 func (st *runState) pause() {
@@ -525,17 +532,26 @@ func (l *Loop) processReads(ctx context.Context, sess *agentv1alpha1.AgentSessio
 // the label pkg/task sets on <task>-sess.
 const taskSessionLabel = "agent.managed.io/task"
 
-// pairedWakes reports whether a and b are the create-session duplicate pair:
-// this session's initial:<UID> enqueue and its creating task's task:<UID> wake
-// (correlationId = the session's task label). Distinct tasks never pair.
+// creatingTaskUIDAnnotation mirrors pkg/task: the creating task's UID, set
+// once at session creation; pairing scopes to it when present.
+const creatingTaskUIDAnnotation = "agent.managed.io/creating-task-uid"
+
+// pairedWakes reports whether a and b are this session's initial:<UID> enqueue
+// and its creating task's task:<UID> wake (correlationId = task label). UID-scoped
+// via the creating-task annotation; annotation-less sessions match by name.
 func pairedWakes(sess *agentv1alpha1.AgentSession, a, b events.Event) bool {
 	initial, task := a, b
 	if initial.IdempotencyKey != "initial:"+string(sess.UID) {
 		initial, task = task, initial
 	}
-	return initial.IdempotencyKey == "initial:"+string(sess.UID) &&
-		strings.HasPrefix(task.IdempotencyKey, "task:") &&
-		task.CorrelationID != "" && task.CorrelationID == sess.Labels[taskSessionLabel]
+	if initial.IdempotencyKey != "initial:"+string(sess.UID) ||
+		task.CorrelationID == "" || task.CorrelationID != sess.Labels[taskSessionLabel] {
+		return false
+	}
+	if uid := sess.Annotations[creatingTaskUIDAnnotation]; uid != "" {
+		return task.IdempotencyKey == "task:"+uid
+	}
+	return strings.HasPrefix(task.IdempotencyKey, "task:")
 }
 
 // dispatchRun drives one create-session wake pair: the driver is the last
@@ -664,10 +680,12 @@ func (l *Loop) turn(ctx context.Context, sess *agentv1alpha1.AgentSession, strea
 			err = nil
 		}
 	}()
-	msgs, err := l.replay(ctx, streamKey, st, triggerSeq)
+	msgs, _, triggers, err := l.replaySeq(ctx, streamKey, st, triggerSeq)
 	if err != nil {
 		return err
 	}
+	msgs, triggers = boundTriggerContext(msgs, triggers, triggerID)
+	msgs, _ = compactConversation(msgs, triggers, l.Cfg.Harness.Compaction, st.pending)
 	tools := l.modelTools()
 	tctx, w := l.watchTurn(ctx, sess, streamKey, st.lastSeq)
 	defer w.stop()
@@ -737,36 +755,43 @@ func (l *Loop) turn(ctx context.Context, sess *agentv1alpha1.AgentSession, strea
 			}
 		}
 		if len(resp.ToolUses) == 0 {
+			// Mirror appendTurnEvents: only a non-empty reply emits the
+			// correlated assistant event that marks the trigger answered.
+			if resp.Text != "" {
+				st.markLanded(triggerID)
+			}
 			return nil
 		}
-		// Keep the model's own reply in context ahead of the tool feedback
-		// (text fidelity; full tool_use/tool_result blocks are a follow-up).
-		// On resume the replay may already carry it (landed before the crash).
-		if resp.Text != "" {
-			text := modeladapter.Message{Role: "assistant", Content: resp.Text}
-			if !resumed || len(msgs) == 0 || msgs[len(msgs)-1] != text {
-				msgs = append(msgs, text)
-			}
+		// Full tool_use/tool_result block fidelity; Content keeps the text
+		// fallback for legacy readers. On resume the replay may already carry
+		// the assistant message (landed before the crash).
+		am := assistantMessage(resp)
+		if !resumed || !carriesMessage(msgs, am) {
+			msgs = append(msgs, am)
 		}
 		for _, tu := range resp.ToolUses {
 			if l.limitsHit(st) {
 				// Tool cap reached: remaining tool_uses are dropped (the
-				// assistant text is already recorded); the outer loop
+				// assistant message is already recorded); the outer loop
 				// completes the session gracefully, as with maxTurns.
 				break
 			}
-			if fb, ok := st.toolResults[triggerID+":"+tu.ID]; ok {
+			key := triggerID + ":" + tu.ID
+			if fb, ok := st.toolResults[key]; ok {
 				// Executed in a prior wake: feed the stored result back
-				// without re-POSTing or counting against the tool budget.
-				msgs = append(msgs, modeladapter.Message{Role: "user", Content: fb})
+				// without re-POSTing or counting against the tool budget;
+				// the replay may already carry it.
+				if !carriesToolResult(msgs, tu.ID) {
+					msgs = append(msgs, storedResultMessage(key, tu.ID, fb, st))
+				}
 				continue
 			}
-			content, err := l.callTool(ctx, sess, streamKey, st, triggerID, tu)
+			out, err := l.callTool(ctx, sess, streamKey, st, triggerID, tu)
 			if err != nil {
 				return err
 			}
 			st.toolCalls++
-			msgs = append(msgs, modeladapter.Message{Role: "user", Content: content})
+			msgs = append(msgs, modeladapter.Message{Role: "user", Content: out.feedback, Blocks: []modeladapter.ContentBlock{out.block}})
 		}
 	}
 }
@@ -855,11 +880,12 @@ func (l *Loop) appendTurnEvents(ctx context.Context, sess *agentv1alpha1.AgentSe
 	return nil
 }
 
-// replay rebuilds the conversation from user/assistant messages (all
-// visibilities — the harness is a trusted internal consumer). Correlated
-// replies stay attached to their triggering user message even when appended
-// after a newer mid-turn message; aliased duplicates (the create-session
-// initial/task pair) collapse, independent same-text tasks stay distinct.
+// replay rebuilds the conversation from user/assistant messages and tool
+// planned/result events (all visibilities — the harness is a trusted internal
+// consumer). Correlated replies stay attached to their triggering user
+// message even when appended after a newer mid-turn message; aliased
+// duplicates (the create-session initial/task pair) collapse, independent
+// same-text tasks stay distinct.
 // upTo > 0 bounds the replay at the triggering message's sequence.
 func (l *Loop) replay(ctx context.Context, streamKey string, st *runState, upTo int64) ([]modeladapter.Message, error) {
 	msgs, _, _, err := l.replaySeq(ctx, streamKey, st, upTo)
@@ -872,6 +898,7 @@ func (l *Loop) replay(ctx context.Context, streamKey string, st *runState, upTo 
 func (l *Loop) replaySeq(ctx context.Context, streamKey string, st *runState, upTo int64) ([]modeladapter.Message, int64, []TriggerRef, error) {
 	entries, threads := prefixEntries(st.conv, st.convThreads, st.aliases)
 	excluded := make(map[string]bool)
+	planTurns := make(map[int]int32)
 	after := st.convBase
 	maxSeq := st.convBase
 	for {
@@ -886,34 +913,88 @@ func (l *Loop) replaySeq(ctx context.Context, streamKey string, st *runState, up
 			after = ev.Sequence
 			maxSeq = max(maxSeq, ev.Sequence)
 			// Later user messages belong to subsequent turns, not this one's
-			// context; drop their correlated replies too.
+			// context; drop their correlated replies/tool events too.
 			if upTo > 0 && ev.Sequence > upTo && ev.Type == events.TypeUserMessage {
 				excluded[ev.EventID] = true
 				continue
 			}
-			if ev.Type == events.TypeAssistantMessage && excluded[ev.CorrelationID] {
-				continue
-			}
-			text := messageText(ev.Payload)
-			if text == "" {
+			if excluded[ev.CorrelationID] {
 				continue
 			}
 			switch ev.Type {
 			case events.TypeUserMessage:
+				text := messageText(ev.Payload)
 				// Only recorded aliases (create-session pair duplicates) collapse;
-				// independent same-text tasks keep their own entries. The scan in
-				// processReads rebuilds st.aliases before any replay uses it.
-				if st.aliases[ev.EventID] != "" {
+				// independent same-text tasks keep their own entries.
+				if text == "" || st.aliases[ev.EventID] != "" {
 					continue
 				}
 				threads[ev.EventID] = len(entries)
 				entries = append(entries, []modeladapter.Message{{Role: "user", Content: text}})
 			case events.TypeAssistantMessage:
-				msg := modeladapter.Message{Role: "assistant", Content: text}
-				if idx, ok := threads[ev.CorrelationID]; ok && ev.CorrelationID != "" {
-					entries[idx] = append(entries[idx], msg)
+				text := messageText(ev.Payload)
+				if text == "" {
+					continue
+				}
+				idx, ok := threads[ev.CorrelationID]
+				if !ok || ev.CorrelationID == "" {
+					entries = append(entries, []modeladapter.Message{{Role: "assistant", Content: text}})
+					continue
+				}
+				e := entries[idx]
+				// Merge into the plan-seeded assistant message of the same turn:
+				// rebuild idempotently (event text + the existing tool_use blocks).
+				if n, keyOK := turnFromKey(ev.IdempotencyKey); keyOK && len(e) > 0 &&
+					e[len(e)-1].Role == "assistant" && planTurns[idx] == n && hasToolUse(e[len(e)-1]) {
+					blocks := []modeladapter.ContentBlock{{Type: "text", Text: text}}
+					for _, b := range e[len(e)-1].Blocks {
+						if b.Type != "text" {
+							blocks = append(blocks, b)
+						}
+					}
+					e[len(e)-1] = modeladapter.Message{Role: "assistant", Content: text, Blocks: blocks}
+					continue
+				}
+				entries[idx] = append(e, modeladapter.Message{Role: "assistant", Content: text})
+			case events.TypeToolCallPlanned:
+				if ev.Producer != producer {
+					continue
+				}
+				var p toolPlanPayload
+				if err := json.Unmarshal(ev.Payload, &p); err != nil || len(p.ToolUses) == 0 || !planInputsIntact(p) {
+					continue
+				}
+				n, keyOK := turnFromKey(ev.IdempotencyKey)
+				idx, threadOK := threads[ev.CorrelationID]
+				if !keyOK || !threadOK || ev.CorrelationID == "" {
+					continue
+				}
+				// Seed with the live assistant shape (text + tool_use blocks) so
+				// the resumed turn's Equal dedup matches even when the assistant
+				// event never landed (pre-tool crash).
+				entries[idx] = append(entries[idx], assistantMessage(planResponse(p)))
+				planTurns[idx] = n
+			case events.TypeToolCallResult:
+				if ev.Producer != producer {
+					continue
+				}
+				id := resultToolUseID(ev)
+				fb, ok := toolFeedback(ev.Payload)
+				if id == "" || !ok {
+					continue
+				}
+				rm := modeladapter.Message{Role: "user", Content: fb}
+				if idx, threadOK := threads[ev.CorrelationID]; threadOK && ev.CorrelationID != "" {
+					// A tool_result block rides only behind its tool_use; a
+					// rejected or absent plan seeds none, so the feedback
+					// stays plain text (an orphan block is wire-invalid).
+					if hasToolUseID(entries[idx], id) {
+						blk, _ := toolResultBlock(ev.Payload, id)
+						rm.Blocks = []modeladapter.ContentBlock{blk}
+					}
+					entries[idx] = append(entries[idx], rm)
 				} else {
-					entries = append(entries, []modeladapter.Message{msg})
+					entries = append(entries, []modeladapter.Message{rm})
 				}
 			}
 		}
@@ -936,13 +1017,24 @@ func (l *Loop) replaySeq(ctx context.Context, streamKey string, st *runState, up
 }
 
 // prefixEntries regroups the flat recovered prefix into replay entries (a
-// user message leads an entry; assistants join a user-led entry or stand
-// alone), drops entries led by aliased triggers and remaps trigger indices.
+// user message leads an entry; assistants and tool_result feedback join a
+// user-led entry or stand alone), drops entries led by aliased triggers and
+// remaps trigger indices.
 func prefixEntries(conv []modeladapter.Message, convThreads map[string]int, aliases map[string]string) ([][]modeladapter.Message, map[string]int) {
 	var entries [][]modeladapter.Message
 	entryOf := make(map[int]int)
 	flat := 0
 	for _, m := range conv {
+		if isToolResultUser(m) {
+			if len(entries) == 0 {
+				entries = append(entries, []modeladapter.Message{m})
+			} else {
+				entries[len(entries)-1] = append(entries[len(entries)-1], m)
+			}
+			entryOf[flat] = len(entries) - 1
+			flat++
+			continue
+		}
 		if m.Role == "user" || len(entries) == 0 || entries[len(entries)-1][0].Role != "user" {
 			entryOf[flat] = len(entries)
 			entries = append(entries, []modeladapter.Message{m})
@@ -1002,10 +1094,10 @@ func messageText(raw json.RawMessage) string {
 
 // callTool executes one tool_use against its configured endpoint, appends
 // tool.call.started/result (internal, correlated to the triggering
-// user.message) and returns the content fed back to the model as the next
-// user message. Tool HTTP failures feed an error string back; append
-// failures abort the turn.
-func (l *Loop) callTool(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState, triggerID string, tu modeladapter.ToolUse) (string, error) {
+// user.message) and returns the feedback text plus tool_result block fed
+// back to the model. Tool HTTP failures feed an error back; append failures
+// abort the turn.
+func (l *Loop) callTool(ctx context.Context, sess *agentv1alpha1.AgentSession, streamKey string, st *runState, triggerID string, tu modeladapter.ToolUse) (toolOutcome, error) {
 	uid := string(sess.UID)
 	appendEv := func(key, typ string, p map[string]any, completedWork bool) error {
 		data, err := json.Marshal(p)
@@ -1019,7 +1111,7 @@ func (l *Loop) callTool(ctx context.Context, sess *agentv1alpha1.AgentSession, s
 	}
 	if err := appendEv(fmt.Sprintf("harness-tool-started:%s:%d:%s", uid, st.turns, tu.ID),
 		events.TypeToolCallStarted, map[string]any{"tool": tu.Name, "toolUseId": tu.ID, "input": tu.Input}, false); err != nil {
-		return "", err
+		return toolOutcome{}, err
 	}
 
 	result, callErr := l.postTool(ctx, sess, tu)
@@ -1029,9 +1121,12 @@ func (l *Loop) callTool(ctx context.Context, sess *agentv1alpha1.AgentSession, s
 				"tool": tu.Name, "toolUseId": tu.ID, "error": callErr.Error(),
 				"summary": toolResultSummary(nil, callErr),
 			}, true); err != nil {
-			return "", err
+			return toolOutcome{}, err
 		}
-		return fmt.Sprintf("Tool %s failed: %v", tu.Name, callErr), nil
+		return toolOutcome{
+			feedback: fmt.Sprintf("Tool %s failed: %v", tu.Name, callErr),
+			block:    modeladapter.ContentBlock{Type: "tool_result", ToolUseID: tu.ID, Content: callErr.Error(), IsError: true},
+		}, nil
 	}
 	resultField := any(string(result))
 	isJSON := json.Valid(result)
@@ -1044,9 +1139,12 @@ func (l *Loop) callTool(ctx context.Context, sess *agentv1alpha1.AgentSession, s
 			"resultIsJSON": isJSON,
 			"summary":      toolResultSummary(result, nil),
 		}, true); err != nil {
-		return "", err
+		return toolOutcome{}, err
 	}
-	return fmt.Sprintf("Tool %s returned: %s", tu.Name, result), nil
+	return toolOutcome{
+		feedback: fmt.Sprintf("Tool %s returned: %s", tu.Name, result),
+		block:    modeladapter.ContentBlock{Type: "tool_result", ToolUseID: tu.ID, Content: string(result)},
+	}, nil
 }
 
 // toolResultSummary renders a bounded summary of a tool result or error for
