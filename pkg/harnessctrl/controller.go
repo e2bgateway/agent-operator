@@ -173,7 +173,7 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 				// policy against it. The watch re-reconciles on creation.
 				log.FromContext(ctx).Error(err, "AgentHarness not found; deferring harness provisioning",
 					"agentHarness", hs.Ref.Name, "session", s.Name)
-				return r.deferMissingRef(ctx, s, a)
+				return r.deferUnresolvedHarness(ctx, s, a)
 			}
 			return ctrl.Result{}, err
 		}
@@ -184,7 +184,9 @@ func (r *Reconciler) ensureHarness(ctx context.Context, s *agentv1alpha1.AgentSe
 		image = r.DefaultImage
 	}
 	if image == "" {
-		return ctrl.Result{}, nil // no image configured; HarnessReady=False surfaces it
+		// No usable image: defer provisioning but still report crashes and
+		// enforce policy on the live Pod (HarnessReady=False surfaces the gap).
+		return r.deferUnresolvedHarness(ctx, s, a)
 	}
 
 	opts, harnessPol, _, err := r.policyOptions(ctx, s, a)
@@ -398,12 +400,12 @@ func (r *Reconciler) dropHarnessPod(ctx context.Context, s *agentv1alpha1.AgentS
 	return r.clearQuotaCondition(ctx, s)
 }
 
-// deferMissingRef keeps a running Pod on its last good config while
-// harness.ref is unresolved, but still reports crashes and enforces an
-// attached policy against the LIVE workload (disallowed image or invalidated
-// loaded state drops it; no policy → keep). Neutral edits refresh the hash
-// in place. Requeue until the ref returns.
-func (r *Reconciler) deferMissingRef(ctx context.Context, s *agentv1alpha1.AgentSession, a *agentv1alpha1.ManagedAgent) (ctrl.Result, error) {
+// deferUnresolvedHarness keeps a running Pod on its last good config while
+// the harness config is unresolved (missing ref target or no usable image),
+// but still reports crashes and enforces an attached policy against the LIVE
+// workload (disallowed image or invalidated loaded state drops it; no policy
+// → keep). Neutral edits refresh the hash in place. Requeue until resolved.
+func (r *Reconciler) deferUnresolvedHarness(ctx context.Context, s *agentv1alpha1.AgentSession, a *agentv1alpha1.ManagedAgent) (ctrl.Result, error) {
 	requeue := ctrl.Result{RequeueAfter: 10 * time.Second}
 	var live corev1.Pod
 	nn := types.NamespacedName{Name: HarnessName(s), Namespace: s.Namespace}
@@ -431,7 +433,7 @@ func (r *Reconciler) deferMissingRef(ctx context.Context, s *agentv1alpha1.Agent
 	// pre-annotation ("") Pod instead of a no-op security drop.
 	if imageDisallowed || (hasPolicy && live.Annotations[policyHashAnnotation] != polHash && !loadedPolicySatisfied(&live, opts)) {
 		// Policy-invalid execution must stop; deletion is quota-safe (frees a
-		// slot) and no recreate happens until the ref resolves.
+		// slot) and no recreate happens until the harness config resolves.
 		if err := r.dropHarnessPod(ctx, s); err != nil {
 			return ctrl.Result{}, err
 		}

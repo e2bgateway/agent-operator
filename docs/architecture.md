@@ -1533,12 +1533,14 @@ render AFTER the merge, only to present sub-objects — the reference-free
 rendered config stays byte-identical. Objects admitted under the previous CRD
 keep their defaulted subfield values in etcd; those override the ref until
 explicitly removed (a patch/apply that drops them), not merely until the
-object is edited. A missing target defers provisioning (log + 10s
-requeue) and keeps any running Pod on its last good config; an AgentHarness
-watch re-reconciles the referencing agents' sessions on target
-creation/edits, so a target edit rolls the Pod like an inline change and
-refreshes HarnessReady. AgentHarness status is not written yet
-(`observedGeneration` reserved).
+object is edited. A missing target or no usable image (inline, ref and
+operator default all empty) defers provisioning (10s requeue) and keeps any
+running Pod on its last good config while still reporting crashes and
+enforcing policy against it (a disallowed image or invalidated loaded state
+drops the Pod); an AgentHarness watch re-reconciles the referencing agents'
+sessions on target creation/edits, so a target edit rolls the Pod like an
+inline change and refreshes HarnessReady. AgentHarness status is not written
+yet (`observedGeneration` reserved).
 
 Governance gates the harness workload: `hard.harnessPods` counts active Pods
 labeled `app.kubernetes.io/name=agent-harness` (Succeeded/Failed excluded) and

@@ -78,14 +78,20 @@ func cleanup(t *testing.T, obj client.Object) {
 // session under the given name prefix and returns the session.
 func fixture(t *testing.T, prefix string, harnessSpec *agentv1alpha1.HarnessSpec) *agentv1alpha1.AgentSession {
 	t.Helper()
+	return fixtureInNamespace(t, "default", prefix, harnessSpec)
+}
+
+// fixtureInNamespace is fixture scoped to ns (the empty-default-image leg).
+func fixtureInNamespace(t *testing.T, ns, prefix string, harnessSpec *agentv1alpha1.HarnessSpec) *agentv1alpha1.AgentSession {
+	t.Helper()
 	secret := &corev1.Secret{
-		Name: prefix + "-key", Namespace: "default",
+		Name: prefix + "-key", Namespace: ns,
 		StringData: map[string]string{"api-key": "sk-test"},
 	}
 	require.NoError(t, k8sClient.Create(ctx, secret))
 	cleanup(t, secret)
 	tool := &agentv1alpha1.AgentTool{
-		Name: prefix + "-tool", Namespace: "default",
+		Name: prefix + "-tool", Namespace: ns,
 		Spec: agentv1alpha1.AgentToolSpec{
 			Type: "http",
 			HTTP: &agentv1alpha1.HTTPToolSpec{URL: "http://echo:9000", Method: "POST"},
@@ -95,6 +101,7 @@ func fixture(t *testing.T, prefix string, harnessSpec *agentv1alpha1.HarnessSpec
 	cleanup(t, tool)
 	a := testAgent()
 	a.Name = prefix + "-agent"
+	a.Namespace = ns
 	a.Spec.Harness = harnessSpec
 	a.Spec.Tools = []agentv1alpha1.ToolReference{{ToolRef: corev1.LocalObjectReference{Name: prefix + "-tool"}}}
 	a.Spec.Model.APIKeySecretRef = &corev1.SecretKeySelector{
@@ -104,13 +111,13 @@ func fixture(t *testing.T, prefix string, harnessSpec *agentv1alpha1.HarnessSpec
 	require.NoError(t, k8sClient.Create(ctx, a))
 	cleanup(t, a)
 	env := &agentv1alpha1.AgentEnvironment{
-		Name: prefix + "-env", Namespace: "default",
+		Name: prefix + "-env", Namespace: ns,
 		Spec: agentv1alpha1.AgentEnvironmentSpec{},
 	}
 	require.NoError(t, k8sClient.Create(ctx, env))
 	cleanup(t, env)
 	s := &agentv1alpha1.AgentSession{
-		Name: prefix + "-sess", Namespace: "default",
+		Name: prefix + "-sess", Namespace: ns,
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef:       corev1.LocalObjectReference{Name: prefix + "-agent"},
 			EnvironmentRef: &corev1.LocalObjectReference{Name: prefix + "-env"},
@@ -123,16 +130,26 @@ func fixture(t *testing.T, prefix string, harnessSpec *agentv1alpha1.HarnessSpec
 
 func getSession(t *testing.T, name string) *agentv1alpha1.AgentSession {
 	t.Helper()
+	return getSessionInNamespace(t, name, "default")
+}
+
+func getSessionInNamespace(t *testing.T, name, ns string) *agentv1alpha1.AgentSession {
+	t.Helper()
 	var s agentv1alpha1.AgentSession
-	require.NoError(t, k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, &s))
+	require.NoError(t, k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: ns}, &s))
 	return &s
 }
 
 func waitRunning(t *testing.T, name string) {
 	t.Helper()
+	waitRunningInNamespace(t, name, "default")
+}
+
+func waitRunningInNamespace(t *testing.T, name, ns string) {
+	t.Helper()
 	eventually(t, 30*time.Second, func() bool {
 		var s agentv1alpha1.AgentSession
-		return k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, &s) == nil &&
+		return k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: ns}, &s) == nil &&
 			s.Status.Phase == agentv1alpha1.SessionPhaseRunning
 	})
 }
@@ -385,9 +402,14 @@ func TestHarnessSteadyStateKeepsPodUID(t *testing.T) {
 // the agent controller's status writes).
 func attachPolicy(t *testing.T, agentName, policyName string) {
 	t.Helper()
+	attachPolicyInNamespace(t, agentName, policyName, "default")
+}
+
+func attachPolicyInNamespace(t *testing.T, agentName, policyName, ns string) {
+	t.Helper()
 	eventually(t, 10*time.Second, func() bool {
 		var a agentv1alpha1.ManagedAgent
-		if k8sClient.Get(ctx, types.NamespacedName{Name: agentName, Namespace: "default"}, &a) != nil {
+		if k8sClient.Get(ctx, types.NamespacedName{Name: agentName, Namespace: ns}, &a) != nil {
 			return false
 		}
 		a.Spec.PolicyRef = &corev1.LocalObjectReference{Name: policyName}
