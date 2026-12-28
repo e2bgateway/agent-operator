@@ -21,11 +21,13 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 	"github.com/e2bgateway/agent-operator/pkg/events"
+	"github.com/e2bgateway/agent-operator/test/framework"
 )
 
 func TestSessionIdleAutoPause(t *testing.T) {
@@ -225,4 +227,99 @@ func TestSessionCancelled(t *testing.T) {
 		_, err := f.WaitForSessionPhase(ctx, sessName, agentv1alpha1.SessionPhaseCancelled, 2*time.Minute)
 		require.NoError(t, err)
 	})
+}
+
+func TestSessionExpiryAndCleanup(t *testing.T) {
+	ctx := context.Background()
+	require.NoError(t, f.CreateSandboxTemplate(ctx, "e2e-lc-exp-tmpl"))
+	base, err := f.EventAPIBaseURL(ctx)
+	require.NoError(t, err)
+	for _, policy := range []string{"delete", "retain"} {
+		t.Run(policy, func(t *testing.T) {
+			envName := "e2e-lc-exp-" + policy
+			require.NoError(t, f.CreateEnvironment(ctx, envName, "e2e-lc-exp-tmpl", func(env *agentv1alpha1.AgentEnvironment) {
+				env.Spec.Lifecycle = &agentv1alpha1.EnvironmentLifecycle{
+					MaxLifetimeSeconds: new(int64(30)),
+					CleanupPolicy:      policy,
+				}
+			}))
+			sessName := "e2e-lc-exp-" + policy + "-sess"
+			require.NoError(t, f.CreateEventSession(ctx, sessName, "demo", envName))
+			sess, err := f.WaitForSessionPhase(ctx, sessName, agentv1alpha1.SessionPhaseRunning, 5*time.Minute)
+			require.NoError(t, err)
+			require.NotNil(t, sess.Status.ExpiryTime)
+			require.WithinDuration(t, sess.CreationTimestamp.Add(30*time.Second), sess.Status.ExpiryTime.Time, 5*time.Second)
+			require.NotNil(t, sess.Status.Sandbox)
+			sbName := sess.Status.Sandbox.Name
+			_, err = f.WaitForSessionPhase(ctx, sessName, agentv1alpha1.SessionPhaseExpired, 3*time.Minute)
+			require.NoError(t, err)
+			sid, err := f.SessionStreamKey(ctx, sess.Namespace, sess.Name)
+			require.NoError(t, err)
+			evs, err := f.GetEvents(ctx, base, sid, 0, 200)
+			require.NoError(t, err)
+			require.True(t, hasEventType(evs, events.TypeSessionExpired))
+
+			var s agentv1alpha1.AgentSession
+			require.NoError(t, f.Client.Get(ctx, types.NamespacedName{Name: sessName, Namespace: f.Namespace}, &s))
+			require.NoError(t, f.Client.Delete(ctx, &s))
+			if policy == "delete" {
+				require.Eventually(t, func() bool {
+					_, err := getSandbox(ctx, sbName)
+					return apierrors.IsNotFound(err)
+				}, 2*time.Minute, 2*time.Second)
+			} else {
+				// retain: sandbox outlives the session with ownerRefs stripped.
+				require.Eventually(t, func() bool {
+					var gone agentv1alpha1.AgentSession
+					return apierrors.IsNotFound(f.Client.Get(ctx, types.NamespacedName{Name: sessName, Namespace: f.Namespace}, &gone))
+				}, 2*time.Minute, 2*time.Second)
+				sb, err := getSandbox(ctx, sbName)
+				require.NoError(t, err)
+				require.Empty(t, sb.GetOwnerReferences())
+				require.NoError(t, f.Client.Delete(ctx, sb))
+			}
+		})
+	}
+}
+
+func TestSessionRetentionSweep(t *testing.T) {
+	ctx := context.Background()
+	llmURL, err := f.CreateMockLLMDeployment(ctx, "e2e-lc-ret-llm", "retention mock reply")
+	require.NoError(t, err)
+	require.NoError(t, f.CreateHarnessAgent(ctx, "e2e-lc-ret-agent", llmURL, &agentv1alpha1.HarnessSpec{}))
+	require.NoError(t, f.CreateBareEnvironment(ctx, "e2e-lc-ret-env"))
+	base, err := f.EventAPIBaseURL(ctx)
+	require.NoError(t, err)
+	sessName := "e2e-lc-ret-sess"
+	require.NoError(t, f.CreateEventSession(ctx, sessName, "e2e-lc-ret-agent", "e2e-lc-ret-env", func(s *agentv1alpha1.AgentSession) {
+		s.Spec.Retention = &agentv1alpha1.SessionRetention{EventRetentionSeconds: new(int64(1))}
+	}))
+	t.Cleanup(func() { cleanupSession(t, sessName) })
+	sess, err := f.WaitForSessionPhase(ctx, sessName, agentv1alpha1.SessionPhaseRunning, 3*time.Minute)
+	require.NoError(t, err)
+	sid, err := f.SessionStreamKey(ctx, sess.Namespace, sess.Name)
+	require.NoError(t, err)
+	first, err := f.PostEvent(ctx, base, sid, framework.EventAppend{
+		Type:           events.TypeUserMessage,
+		Payload:        map[string]any{"msg": "old event"},
+		IdempotencyKey: "e2e-ret-old",
+		Producer:       "e2e",
+	})
+	require.NoError(t, err)
+	require.Positive(t, first.Sequence)
+	// Sweep cadence clamps to 10s; retention 1s → the old event disappears.
+	require.Eventually(t, func() bool {
+		evs, err := f.GetEvents(ctx, base, sid, 0, 100)
+		if err != nil {
+			return false
+		}
+		return !hasEventID(evs, first.EventID)
+	}, 60*time.Second, 2*time.Second)
+	// Sequence pointers never regress even though the events are gone.
+	// External appends do not bump status.eventSequence (controller appends
+	// only), so the non-regression baseline is the pre-post Running snapshot.
+	var s agentv1alpha1.AgentSession
+	require.NoError(t, f.Client.Get(ctx, types.NamespacedName{Name: sessName, Namespace: f.Namespace}, &s))
+	require.GreaterOrEqual(t, s.Status.EventSequence, sess.Status.EventSequence)
+	require.NotEmpty(t, s.Status.LastEventID)
 }

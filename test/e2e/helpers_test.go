@@ -29,7 +29,6 @@ import (
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 )
 
-//nolint:unused // consumed by getSandbox callers added in later tasks of this plan.
 var e2eSandboxGVK = schema.GroupVersionKind{Group: "agents.x-k8s.io", Version: "v1beta1", Kind: "Sandbox"}
 
 // cleanupSession deletes an AgentSession and waits for its harness pod to be
@@ -63,8 +62,6 @@ func cleanupSession(t *testing.T, name string) {
 }
 
 // getSandbox reads an upstream agent-sandbox Sandbox as unstructured.
-//
-//nolint:unused // called by sandbox tests added in later tasks of this plan.
 func getSandbox(ctx context.Context, name string) (*unstructured.Unstructured, error) {
 	sb := &unstructured.Unstructured{}
 	sb.SetGroupVersionKind(e2eSandboxGVK)
