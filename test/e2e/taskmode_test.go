@@ -1,0 +1,150 @@
+// Copyright e2bgateway
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package e2e
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/types"
+
+	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
+	"github.com/e2bgateway/agent-operator/pkg/events"
+)
+
+// TestCreateSessionTask covers create-session task mode: session provisioning
+// and output contract, reuse mismatch, paired-wake dedup (one turn) and the
+// sync waiter following a pre-created labeled session's wake alias.
+func TestCreateSessionTask(t *testing.T) {
+	ctx := context.Background()
+	llmURL, err := f.CreateMockLLMDeployment(ctx, "e2e-tm-cs-llm", "create-session mock reply")
+	require.NoError(t, err)
+	require.NoError(t, f.CreateHarnessAgent(ctx, "e2e-tm-cs-agent", llmURL, &agentv1alpha1.HarnessSpec{}))
+	require.NoError(t, f.CreateBareEnvironment(ctx, "e2e-tm-cs-env"))
+	base, err := f.EventAPIBaseURL(ctx)
+	require.NoError(t, err)
+	envRef := func(tk *agentv1alpha1.AgentTask) {
+		tk.Spec.EnvironmentRef = &corev1.LocalObjectReference{Name: "e2e-tm-cs-env"}
+	}
+
+	t.Run("ProvisionsAndOutlivesTask", func(t *testing.T) {
+		taskName := "e2e-tm-cs-basic"
+		// Register cleanup BEFORE any wait so a timeout still removes the session.
+		sessName := taskName + "-sess"
+		t.Cleanup(func() { cleanupSession(t, sessName) })
+		require.NoError(t, f.CreateSessionTask(ctx, taskName, "e2e-tm-cs-agent", []byte(`{"message":"hello session"}`), envRef))
+		task, err := f.WaitForTaskPhase(ctx, taskName, agentv1alpha1.TaskPhaseSucceeded, 3*time.Minute)
+		require.NoError(t, err)
+		var out map[string]any
+		require.NoError(t, json.Unmarshal(task.Status.Output.Raw, &out))
+		require.Equal(t, taskName+"-sess", out["sessionName"])
+		require.Equal(t, taskName+"-sess", out["sessionRef"])
+		var s agentv1alpha1.AgentSession
+		require.NoError(t, f.Client.Get(ctx, types.NamespacedName{Name: sessName, Namespace: f.Namespace}, &s))
+		require.NotNil(t, s.Spec.Input)
+		require.Equal(t, "hello session", s.Spec.Input.InitialMessage)
+		require.Equal(t, taskName, s.Labels["agent.managed.io/task"])
+		require.Empty(t, s.OwnerReferences)
+		sid, err := f.SessionStreamKey(ctx, s.Namespace, s.Name)
+		require.NoError(t, err)
+		evs, err := f.GetEvents(ctx, base, sid, 0, 200)
+		require.NoError(t, err)
+		var initial *events.Event
+		for i := range evs {
+			if evs[i].IdempotencyKey == "initial:"+string(s.UID) {
+				initial = &evs[i]
+			}
+		}
+		require.NotNil(t, initial)
+		var p map[string]any
+		require.NoError(t, json.Unmarshal(initial.Payload, &p))
+		require.Equal(t, "hello session", p["message"])
+		// Deleting the task leaves the session alive (no ownerRef).
+		require.NoError(t, f.Client.Delete(ctx, task))
+		require.Eventually(t, func() bool {
+			var gone agentv1alpha1.AgentTask
+			return apierrors.IsNotFound(f.Client.Get(ctx, types.NamespacedName{Name: taskName, Namespace: f.Namespace}, &gone))
+		}, 60*time.Second, 2*time.Second)
+		require.NoError(t, f.Client.Get(ctx, types.NamespacedName{Name: sessName, Namespace: f.Namespace}, &s))
+	})
+	t.Run("ReuseMismatch", func(t *testing.T) {
+		taskName := "e2e-tm-cs-mismatch"
+		// A foreign session squatting on <task>-sess.
+		sessName := taskName + "-sess"
+		require.NoError(t, f.CreateEventSession(ctx, sessName, "e2e-tm-cs-agent", "e2e-tm-cs-env", func(s *agentv1alpha1.AgentSession) {
+			s.Labels = map[string]string{"agent.managed.io/task": "someone-else"}
+		}))
+		t.Cleanup(func() { cleanupSession(t, sessName) })
+		require.NoError(t, f.CreateSessionTask(ctx, taskName, "e2e-tm-cs-agent", []byte(`{"msg":"conflict"}`), envRef))
+		task, err := f.WaitForTaskPhase(ctx, taskName, agentv1alpha1.TaskPhaseFailed, 2*time.Minute)
+		require.NoError(t, err)
+		c := meta.FindStatusCondition(task.Status.Conditions, agentv1alpha1.ConditionTaskFailed)
+		require.NotNil(t, c)
+		require.Contains(t, c.Message, "session reuse mismatch")
+	})
+	t.Run("PairedWakeDedup", func(t *testing.T) {
+		agentName := "e2e-tm-cs-oneturn"
+		require.NoError(t, f.CreateHarnessAgent(ctx, agentName, llmURL, &agentv1alpha1.HarnessSpec{MaxTurns: new(int32(1))}))
+		taskName := "e2e-tm-cs-oneturn-task"
+		sessName := taskName + "-sess"
+		t.Cleanup(func() { cleanupSession(t, sessName) })
+		require.NoError(t, f.CreateSessionTask(ctx, taskName, agentName, []byte(`{"message":"one turn only"}`), envRef))
+		_, err := f.WaitForTaskPhase(ctx, taskName, agentv1alpha1.TaskPhaseSucceeded, 3*time.Minute)
+		require.NoError(t, err)
+		sess, err := f.WaitForSessionPhase(ctx, sessName, agentv1alpha1.SessionPhaseCompleted, 3*time.Minute)
+		require.NoError(t, err)
+		sid, err := f.SessionStreamKey(ctx, sess.Namespace, sess.Name)
+		require.NoError(t, err)
+		evs, err := f.GetEvents(ctx, base, sid, 0, 500, "all")
+		require.NoError(t, err)
+		replies := 0
+		for _, ev := range evs {
+			if ev.Type == events.TypeAssistantMessage {
+				replies++
+			}
+		}
+		require.Equal(t, 1, replies, "initial+task wakes must drive exactly one turn")
+		require.True(t, hasEventType(evs, events.TypeUserMessageAliased))
+	})
+	t.Run("SyncCreateSession", func(t *testing.T) {
+		// Pre-created sync session labeled for the task: the controller reuses
+		// it (label+agentRef match) and the sync waiter follows the wake alias.
+		taskName := "e2e-tm-cs-sync-task"
+		sessName := taskName + "-sess"
+		// No initialMessage: a pre-created session lacks the creating-task-uid
+		// annotation, so an initial wake could let the maxTurns=1 harness
+		// complete before the task's append. The task wake is the first wake.
+		require.NoError(t, f.CreateEventSession(ctx, sessName, "e2e-tm-cs-oneturn", "e2e-tm-cs-env", func(s *agentv1alpha1.AgentSession) {
+			s.Labels = map[string]string{"agent.managed.io/task": taskName}
+			s.Spec.Execution.Mode = "sync"
+			s.Spec.Execution.AutoStart = new(false)
+		}))
+		t.Cleanup(func() { cleanupSession(t, sessName) })
+		require.NoError(t, f.CreateSessionTask(ctx, taskName, "e2e-tm-cs-oneturn", []byte(`{"message":"sync pair"}`), envRef))
+		task, err := f.WaitForTaskPhase(ctx, taskName, agentv1alpha1.TaskPhaseSucceeded, 3*time.Minute)
+		require.NoError(t, err)
+		var out map[string]any
+		require.NoError(t, json.Unmarshal(task.Status.Output.Raw, &out))
+		require.Equal(t, "create-session mock reply", out["assistantMessage"])
+		require.NotEmpty(t, out["assistantEventId"])
+		require.Equal(t, sessName, out["sessionName"])
+	})
+}
