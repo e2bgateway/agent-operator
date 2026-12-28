@@ -1530,7 +1530,10 @@ context/recovery/streaming subfields carry no CRD defaults) and inherit the
 ref; the fallback defaults (compaction `automatic`, recovery
 enabled/maxAttempts 5/`exponential`, streaming enabled/`sse`) apply at config
 render AFTER the merge, only to present sub-objects — the reference-free
-rendered config stays byte-identical. A missing target defers provisioning (log + 10s
+rendered config stays byte-identical. Objects admitted under the previous CRD
+keep their defaulted subfield values in etcd; those override the ref until
+explicitly removed (a patch/apply that drops them), not merely until the
+object is edited. A missing target defers provisioning (log + 10s
 requeue) and keeps any running Pod on its last good config; an AgentHarness
 watch re-reconciles the referencing agents' sessions on target
 creation/edits, so a target edit rolls the Pod like an inline change and

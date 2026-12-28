@@ -279,6 +279,13 @@ Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
   RBAC (out of scope); ref changes (name/key) do roll. A missing Secret or key
   blocks Pod start (CreateContainerConfigError), surfacing the
   misconfiguration.
+- **Stored schema defaults override harness.ref until removed**: objects
+  admitted under the previous CRD keep their defaulted harness subfield
+  values (compaction, recovery, streaming) in etcd. Present values override
+  `harness.ref` in the merge until those defaulted subfields are explicitly
+  removed (a patch/apply that drops them) — editing an unrelated field does
+  not clear them. New objects preserve field presence, so unset subfields
+  inherit the ref and take fallback defaults only at config render.
 - **A lost best-effort activity touch delays wake-on-task**: wake-on-task
   compares lastActiveTime against the pause boundary (lastPauseTime), so
   pre-pause activity never wakes a held non-resumable session and post-pause
