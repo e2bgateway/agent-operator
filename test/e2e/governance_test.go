@@ -157,7 +157,7 @@ func TestPolicyToolGovernance(t *testing.T) {
 				_ = f.Client.Update(context.Background(), &tl)
 			}
 		})
-		// Toolserver config watch reloads within ~5s.
+		// Configmap volume propagation can exceed 60s (kubelet sync + cache TTL).
 		require.Eventually(t, func() bool {
 			resp, err := http.Post(base+"/tools/grep", "application/json", strings.NewReader(`{}`))
 			if err != nil {
@@ -165,7 +165,7 @@ func TestPolicyToolGovernance(t *testing.T) {
 			}
 			defer func() { _ = resp.Body.Close() }()
 			return resp.StatusCode == http.StatusForbidden
-		}, 60*time.Second, 2*time.Second)
+		}, 150*time.Second, 2*time.Second)
 	})
 }
 

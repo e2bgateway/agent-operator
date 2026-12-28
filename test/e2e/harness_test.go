@@ -635,7 +635,7 @@ func TestHarnessRef(t *testing.T) {
 
 // A crash-looping harness (unreachable model endpoint, recovery exhausted)
 // surfaces HarnessFailed and phase Failed; fixing the model endpoint rolls
-// the pod via config-hash and recovers the session to Running.
+// the pod via config-hash and recovers the session.
 func TestHarnessFailed(t *testing.T) {
 	ctx := context.Background()
 	agentName := "e2e-hf-agent"
@@ -660,6 +660,14 @@ func TestHarnessFailed(t *testing.T) {
 	require.NoError(t, f.Client.Get(ctx, types.NamespacedName{Name: agentName, Namespace: f.Namespace}, &a))
 	a.Spec.Model.Endpoint = llmURL
 	require.NoError(t, f.Client.Update(ctx, &a))
-	_, err = f.WaitForSessionPhase(ctx, sessName, agentv1alpha1.SessionPhaseRunning, 5*time.Minute)
-	require.NoError(t, err)
+	// Recovery from Failed must poll without terminal fail-fast; maxTurns=1
+	// lets the recovered harness answer the pending wake and complete before
+	// the first poll — either phase proves recovery.
+	require.Eventually(t, func() bool {
+		var s agentv1alpha1.AgentSession
+		if err := f.Client.Get(ctx, types.NamespacedName{Name: sessName, Namespace: f.Namespace}, &s); err != nil {
+			return false
+		}
+		return s.Status.Phase == agentv1alpha1.SessionPhaseRunning || s.Status.Phase == agentv1alpha1.SessionPhaseCompleted
+	}, 5*time.Minute, 2*time.Second)
 }
