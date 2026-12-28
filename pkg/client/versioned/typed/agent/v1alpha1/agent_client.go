@@ -29,6 +29,7 @@ import (
 type AgentV1alpha1Interface interface {
 	RESTClient() rest.Interface
 	AgentEnvironmentsGetter
+	AgentHarnessesGetter
 	AgentPoliciesGetter
 	AgentQuotasGetter
 	AgentRevisionsGetter
@@ -46,6 +47,10 @@ type AgentV1alpha1Client struct {
 
 func (c *AgentV1alpha1Client) AgentEnvironments(namespace string) AgentEnvironmentInterface {
 	return newAgentEnvironments(c, namespace)
+}
+
+func (c *AgentV1alpha1Client) AgentHarnesses(namespace string) AgentHarnessInterface {
+	return newAgentHarnesses(c, namespace)
 }
 
 func (c *AgentV1alpha1Client) AgentPolicies(namespace string) AgentPolicyInterface {

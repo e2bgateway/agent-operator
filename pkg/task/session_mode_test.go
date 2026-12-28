@@ -215,6 +215,8 @@ func TestTaskCreateSession(t *testing.T) {
 	eventually(t, 30*time.Second, func() bool { return taskPhase(t, "tmc-task") == agentv1alpha1.TaskPhaseSucceeded })
 
 	sess := getSession(t, "tmc-task-sess")
+	live := getTaskObj(t, "tmc-task")
+	require.Equal(t, string(live.UID), sess.Annotations["agent.managed.io/creating-task-uid"])
 	require.Equal(t, "tmc-task", sess.Labels["agent.managed.io/task"])
 	require.Empty(t, sess.OwnerReferences, "session must outlive the task")
 	require.Equal(t, "tmc-agent", sess.Spec.AgentRef.Name)
@@ -223,7 +225,6 @@ func TestTaskCreateSession(t *testing.T) {
 	require.NotNil(t, sess.Spec.Input)
 	require.Equal(t, "hello world", sess.Spec.Input.InitialMessage)
 
-	live := getTaskObj(t, "tmc-task")
 	var out map[string]any
 	require.NoError(t, json.Unmarshal(live.Status.Output.Raw, &out))
 	require.Equal(t, "tmc-task-sess", out["sessionName"])

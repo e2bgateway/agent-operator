@@ -70,7 +70,7 @@ func (c *Client) CompleteStream(ctx context.Context, req Request, onDelta func(D
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return Response{}, statusError(resp)
+		return Response{}, statusError(resp, "anthropic messages", "request-id")
 	}
 	return parseSSE(resp.Body, onDelta)
 }

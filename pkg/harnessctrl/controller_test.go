@@ -15,6 +15,7 @@
 package harnessctrl
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -31,7 +32,9 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/yaml"
 
@@ -78,14 +81,20 @@ func cleanup(t *testing.T, obj client.Object) {
 // session under the given name prefix and returns the session.
 func fixture(t *testing.T, prefix string, harnessSpec *agentv1alpha1.HarnessSpec) *agentv1alpha1.AgentSession {
 	t.Helper()
+	return fixtureInNamespace(t, "default", prefix, harnessSpec)
+}
+
+// fixtureInNamespace is fixture scoped to ns (the empty-default-image leg).
+func fixtureInNamespace(t *testing.T, ns, prefix string, harnessSpec *agentv1alpha1.HarnessSpec) *agentv1alpha1.AgentSession {
+	t.Helper()
 	secret := &corev1.Secret{
-		Name: prefix + "-key", Namespace: "default",
+		Name: prefix + "-key", Namespace: ns,
 		StringData: map[string]string{"api-key": "sk-test"},
 	}
 	require.NoError(t, k8sClient.Create(ctx, secret))
 	cleanup(t, secret)
 	tool := &agentv1alpha1.AgentTool{
-		Name: prefix + "-tool", Namespace: "default",
+		Name: prefix + "-tool", Namespace: ns,
 		Spec: agentv1alpha1.AgentToolSpec{
 			Type: "http",
 			HTTP: &agentv1alpha1.HTTPToolSpec{URL: "http://echo:9000", Method: "POST"},
@@ -95,6 +104,7 @@ func fixture(t *testing.T, prefix string, harnessSpec *agentv1alpha1.HarnessSpec
 	cleanup(t, tool)
 	a := testAgent()
 	a.Name = prefix + "-agent"
+	a.Namespace = ns
 	a.Spec.Harness = harnessSpec
 	a.Spec.Tools = []agentv1alpha1.ToolReference{{ToolRef: corev1.LocalObjectReference{Name: prefix + "-tool"}}}
 	a.Spec.Model.APIKeySecretRef = &corev1.SecretKeySelector{
@@ -104,13 +114,13 @@ func fixture(t *testing.T, prefix string, harnessSpec *agentv1alpha1.HarnessSpec
 	require.NoError(t, k8sClient.Create(ctx, a))
 	cleanup(t, a)
 	env := &agentv1alpha1.AgentEnvironment{
-		Name: prefix + "-env", Namespace: "default",
+		Name: prefix + "-env", Namespace: ns,
 		Spec: agentv1alpha1.AgentEnvironmentSpec{},
 	}
 	require.NoError(t, k8sClient.Create(ctx, env))
 	cleanup(t, env)
 	s := &agentv1alpha1.AgentSession{
-		Name: prefix + "-sess", Namespace: "default",
+		Name: prefix + "-sess", Namespace: ns,
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef:       corev1.LocalObjectReference{Name: prefix + "-agent"},
 			EnvironmentRef: &corev1.LocalObjectReference{Name: prefix + "-env"},
@@ -123,16 +133,26 @@ func fixture(t *testing.T, prefix string, harnessSpec *agentv1alpha1.HarnessSpec
 
 func getSession(t *testing.T, name string) *agentv1alpha1.AgentSession {
 	t.Helper()
+	return getSessionInNamespace(t, name, "default")
+}
+
+func getSessionInNamespace(t *testing.T, name, ns string) *agentv1alpha1.AgentSession {
+	t.Helper()
 	var s agentv1alpha1.AgentSession
-	require.NoError(t, k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, &s))
+	require.NoError(t, k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: ns}, &s))
 	return &s
 }
 
 func waitRunning(t *testing.T, name string) {
 	t.Helper()
+	waitRunningInNamespace(t, name, "default")
+}
+
+func waitRunningInNamespace(t *testing.T, name, ns string) {
+	t.Helper()
 	eventually(t, 30*time.Second, func() bool {
 		var s agentv1alpha1.AgentSession
-		return k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, &s) == nil &&
+		return k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: ns}, &s) == nil &&
 			s.Status.Phase == agentv1alpha1.SessionPhaseRunning
 	})
 }
@@ -385,9 +405,14 @@ func TestHarnessSteadyStateKeepsPodUID(t *testing.T) {
 // the agent controller's status writes).
 func attachPolicy(t *testing.T, agentName, policyName string) {
 	t.Helper()
+	attachPolicyInNamespace(t, agentName, policyName, "default")
+}
+
+func attachPolicyInNamespace(t *testing.T, agentName, policyName, ns string) {
+	t.Helper()
 	eventually(t, 10*time.Second, func() bool {
 		var a agentv1alpha1.ManagedAgent
-		if k8sClient.Get(ctx, types.NamespacedName{Name: agentName, Namespace: "default"}, &a) != nil {
+		if k8sClient.Get(ctx, types.NamespacedName{Name: agentName, Namespace: ns}, &a) != nil {
 			return false
 		}
 		a.Spec.PolicyRef = &corev1.LocalObjectReference{Name: policyName}
@@ -1305,6 +1330,69 @@ func TestHarnessDeleteChildrenSparesForeignOwner(t *testing.T) {
 	})
 	eventually(t, 15*time.Second, func() bool {
 		return apierrors.IsNotFound(k8sClient.Get(ctx, nn, &pod))
+	})
+}
+
+// deleteChildren must spare a foreign-owned Pod even when its ownership read
+// is stale (informer lag): the Pod was adopted by a replacement session after
+// the cached snapshot was taken. A UID-only precondition misses the adoption
+// (the Pod UID is unchanged), so the delete must also pin resourceVersion.
+func TestHarnessDeleteChildrenStaleCacheSparesForeignOwner(t *testing.T) {
+	skipWithoutEnvtest(t)
+	s := fixture(t, "uidstale", &agentv1alpha1.HarnessSpec{})
+	waitRunning(t, s.Name)
+	nn := types.NamespacedName{Name: s.Name + "-harness", Namespace: "default"}
+	var stale corev1.Pod
+	eventually(t, 30*time.Second, func() bool {
+		return k8sClient.Get(ctx, nn, &stale) == nil
+	})
+	cleanup(t, &stale) // a foreign Pod is not GC'd by the session cleanup
+
+	// Adopt the Pod by a foreign owner: bumps resourceVersion, keeps the UID.
+	var adopted corev1.Pod
+	eventually(t, 10*time.Second, func() bool {
+		if k8sClient.Get(ctx, nn, &adopted) != nil {
+			return false
+		}
+		adopted.OwnerReferences[0].UID = types.UID("foreign-replacement-uid")
+		return k8sClient.Update(ctx, &adopted) == nil
+	})
+	require.Equal(t, stale.UID, adopted.UID) // adoption, not replacement
+
+	// Model informer lag: the reconciler's Pod Get returns the pre-adoption
+	// snapshot while Delete still hits the live API server.
+	ww, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme.Scheme})
+	require.NoError(t, err)
+	staleClient := interceptor.NewClient(ww, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if p, ok := obj.(*corev1.Pod); ok && key.Name == nn.Name {
+				stale.DeepCopyInto(p)
+				return nil
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	r := &Reconciler{Client: staleClient, Scheme: scheme.Scheme}
+	sessNN := types.NamespacedName{Name: s.Name, Namespace: "default"}
+	require.NoError(t, r.deleteChildren(ctx, sessNN, s.UID))
+
+	// The same foreign-owned Pod must survive: a delete+recreate would change
+	// its UID and reset the ownerRef to the session.
+	var live corev1.Pod
+	require.NoError(t, k8sClient.Get(ctx, nn, &live))
+	assert.Equal(t, adopted.UID, live.UID)
+	assert.Equal(t, types.UID("foreign-replacement-uid"), live.OwnerReferences[0].UID)
+
+	// Tear down so a repeated run starts clean: delete the session (the
+	// lifecycle controller releases its finalizer), then the orphaned foreign
+	// Pod that deleteChildren deliberately spares.
+	require.NoError(t, k8sClient.Delete(ctx, getSession(t, s.Name)))
+	eventually(t, 15*time.Second, func() bool {
+		return apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: s.Name, Namespace: "default"}, &agentv1alpha1.AgentSession{}))
+	})
+	require.NoError(t, client.IgnoreNotFound(k8sClient.Delete(ctx, &live)))
+	eventually(t, 15*time.Second, func() bool {
+		return apierrors.IsNotFound(k8sClient.Get(ctx, nn, &corev1.Pod{}))
 	})
 }
 

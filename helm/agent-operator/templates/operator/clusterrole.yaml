@@ -66,6 +66,14 @@ rules:
   - patch
   - update
 - apiGroups:
+  - agent.managed.io
+  resources:
+  - agentharnesses
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - agents.x-k8s.io
   resources:
   - sandboxes

@@ -1,0 +1,137 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: agentharnesses.agent.managed.io
+spec:
+  group: agent.managed.io
+  names:
+    kind: AgentHarness
+    listKind: AgentHarnessList
+    plural: agentharnesses
+    singular: agentharness
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.image
+      name: Image
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec defines the desired harness definition.
+            properties:
+              context:
+                description: context configures checkpointing and compaction.
+                properties:
+                  checkpointEveryTurns:
+                    description: checkpointEveryTurns sets the checkpoint cadence
+                      in model turns.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  compaction:
+                    description: |-
+                      compaction selects the context compaction strategy; unset takes
+                      automatic at config render, after ref merge.
+                    enum:
+                    - automatic
+                    - manual
+                    - "off"
+                    type: string
+                type: object
+              image:
+                description: image is the harness container image.
+                type: string
+              maxDurationSeconds:
+                description: maxDurationSeconds bounds active processing time per
+                  run.
+                format: int64
+                minimum: 1
+                type: integer
+              maxTurns:
+                description: maxTurns bounds model turns per harness run.
+                format: int32
+                minimum: 1
+                type: integer
+              recovery:
+                description: recovery configures restart-from-checkpoint behavior.
+                properties:
+                  backoff:
+                    description: |-
+                      backoff selects the retry backoff curve; unset takes exponential at
+                      config render, after ref merge.
+                    enum:
+                    - exponential
+                    - linear
+                    type: string
+                  enabled:
+                    description: |-
+                      enabled gates checkpoint-based recovery after harness failure; unset
+                      takes true at config render, after ref merge.
+                    type: boolean
+                  maxAttempts:
+                    description: |-
+                      maxAttempts bounds recovery retries; unset takes 5 at config render,
+                      after ref merge.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                type: object
+              streaming:
+                description: streaming configures progressive output events.
+                properties:
+                  enabled:
+                    description: |-
+                      enabled gates streaming output; unset takes true at config render,
+                      after ref merge.
+                    type: boolean
+                  protocol:
+                    description: |-
+                      protocol selects the stream protocol; unset takes sse at config
+                      render, after ref merge.
+                    enum:
+                    - sse
+                    type: string
+                type: object
+              version:
+                description: version records the harness version.
+                type: string
+            type: object
+          status:
+            description: status reports the observed harness definition state.
+            properties:
+              observedGeneration:
+                description: observedGeneration is the spec generation last observed.
+                format: int64
+                type: integer
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

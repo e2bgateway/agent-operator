@@ -26,6 +26,8 @@ import (
 type Interface interface {
 	// AgentEnvironments returns a AgentEnvironmentInformer.
 	AgentEnvironments() TypedAgentEnvironmentInformer
+	// AgentHarnesses returns a AgentHarnessInformer.
+	AgentHarnesses() TypedAgentHarnessInformer
 	// AgentPolicies returns a AgentPolicyInformer.
 	AgentPolicies() TypedAgentPolicyInformer
 	// AgentQuotas returns a AgentQuotaInformer.
@@ -58,6 +60,11 @@ func New(f internalinterfaces.SharedInformerFactory, namespace string, tweakList
 // AgentEnvironments returns a TypedAgentEnvironmentInformer.
 func (v *version) AgentEnvironments() TypedAgentEnvironmentInformer {
 	return &agentEnvironmentInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
+}
+
+// AgentHarnesses returns a TypedAgentHarnessInformer.
+func (v *version) AgentHarnesses() TypedAgentHarnessInformer {
+	return &agentHarnessInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
 }
 
 // AgentPolicies returns a TypedAgentPolicyInformer.

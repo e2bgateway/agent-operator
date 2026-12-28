@@ -412,3 +412,54 @@ func TestCatchUpAliasesAnsweredTrigger(t *testing.T) {
 	require.Len(t, aliases, 1)
 	requireAlias(t, aliases[0], task, initial)
 }
+
+// A recreated same-name task (new UID) with identical text is fresh work:
+// the creating-UID annotation scopes pairing, so it drives its own turn.
+func TestSameNameNewUIDTaskDrivesFreshTurn(t *testing.T) {
+	f := newLoopFixture(t, mockllm.Script{Text: "one reply"})
+	sess := f.session(t)
+	sess.Annotations = map[string]string{creatingTaskUIDAnnotation: "uid-t1"}
+	require.NoError(t, f.kube.Update(context.Background(), sess))
+	initial := f.appendKeyedUser(t, "initial:uid-s1", "", "hello world")
+	task := f.appendKeyedUser(t, "task:uid-t1", "t1", "hello world")
+	done := f.run(t, f.loop(Config{Harness: Limits{MaxTurns: 2}}))
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 1 })
+	task2 := f.appendKeyedUser(t, "task:uid-t2", "t1", "hello world")
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("loop did not exit at maxTurns")
+	}
+	require.Len(t, f.llm.Requests(), 2, "the new-UID task must drive a fresh turn")
+	msgs := f.eventsOfType(t, events.TypeAssistantMessage)
+	require.Len(t, msgs, 2)
+	require.Equal(t, task, msgs[0].CorrelationID)
+	require.Equal(t, task2, msgs[1].CorrelationID)
+	// Only the creating pair aliases (initial → task); task2 never aliases.
+	aliases := f.eventsOfType(t, events.TypeUserMessageAliased)
+	require.Len(t, aliases, 1)
+	requireAlias(t, aliases[0], initial, task)
+}
+
+// pairedWakes UID gate table (annotation present/absent).
+func TestPairedWakesUIDScope(t *testing.T) {
+	sess := &agentv1alpha1.AgentSession{}
+	sess.UID = "uid-s1"
+	sess.Labels = map[string]string{taskSessionLabel: "t1"}
+	initial := events.Event{IdempotencyKey: "initial:uid-s1"}
+	matching := events.Event{IdempotencyKey: "task:uid-t1", CorrelationID: "t1"}
+	other := events.Event{IdempotencyKey: "task:uid-t2", CorrelationID: "t1"}
+	require.True(t, pairedWakes(sess, initial, matching))
+	// Annotation-less (pre-upgrade) sessions keep name matching: a recreated
+	// same-name task still aliases to the earlier reply until the session is
+	// recreated with the creating-UID annotation.
+	require.True(t, pairedWakes(sess, initial, other))
+	sess.Annotations = map[string]string{creatingTaskUIDAnnotation: "uid-t1"}
+	require.True(t, pairedWakes(sess, initial, matching))
+	require.False(t, pairedWakes(sess, initial, other))
+	require.True(t, pairedWakes(sess, matching, initial), "argument order must not matter")
+	require.False(t, pairedWakes(sess, other, initial), "reversed order must not pair a foreign task")
+	foreign := events.Event{IdempotencyKey: "task:uid-t1", CorrelationID: "other-task"}
+	require.False(t, pairedWakes(sess, initial, foreign), "foreign correlation never pairs")
+}

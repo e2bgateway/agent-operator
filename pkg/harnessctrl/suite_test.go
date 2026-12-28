@@ -47,6 +47,9 @@ const (
 	// event API disabled (HarnessReady=False leg). The main manager's cache
 	// is scoped to "default" so the two never fight over the same agents.
 	harnessOffNamespace = "harness-off"
+	// harnessNoDefaultNamespace runs the full stack with an EMPTY operator
+	// harness image: only inline or ref-resolved images provision Pods.
+	harnessNoDefaultNamespace = "harness-nodefault"
 )
 
 var (
@@ -87,6 +90,11 @@ func TestMain(m *testing.M) {
 	}
 	if err := k8sClient.Create(context.Background(), &corev1.Namespace{
 		Name: harnessOffNamespace,
+	}); err != nil {
+		panic(err)
+	}
+	if err := k8sClient.Create(context.Background(), &corev1.Namespace{
+		Name: harnessNoDefaultNamespace,
 	}); err != nil {
 		panic(err)
 	}
@@ -147,6 +155,41 @@ func TestMain(m *testing.M) {
 	}).SetupWithManager(offMgr); err != nil {
 		panic(err)
 	}
+	// Empty-default leg: the full stack with no operator harness image, so
+	// harness.ref is the only image source (imageless-ref policy tests).
+	ndMgr, err := manager.New(cfg, manager.Options{
+		Scheme:     scheme.Scheme,
+		Metrics:    metricsserver.Options{BindAddress: "0"},
+		Cache:      cache.Options{DefaultNamespaces: map[string]cache.Config{harnessNoDefaultNamespace: {}}},
+		Controller: config.Controller{SkipNameValidation: new(true)},
+	})
+	if err != nil {
+		panic(err)
+	}
+	if err := (&Reconciler{
+		Client:      ndMgr.GetClient(),
+		Scheme:      ndMgr.GetScheme(),
+		EventAPIURL: suiteEventAPIURL,
+	}).SetupWithManager(ndMgr); err != nil {
+		panic(err)
+	}
+	if err := (&taskctrl.AgentSessionReconciler{
+		Client: ndMgr.GetClient(), Scheme: ndMgr.GetScheme(),
+		RESTMapper: ndMgr.GetRESTMapper(), Events: events.NewMemoryStore(),
+	}).SetupWithManager(ndMgr); err != nil {
+		panic(err)
+	}
+	if err := (&envctrl.AgentEnvironmentReconciler{
+		Client: ndMgr.GetClient(), Scheme: ndMgr.GetScheme(), RESTMapper: ndMgr.GetRESTMapper(),
+	}).SetupWithManager(ndMgr); err != nil {
+		panic(err)
+	}
+	if err := (&agentctrl.ManagedAgentReconciler{
+		Client: ndMgr.GetClient(), Scheme: ndMgr.GetScheme(), RESTMapper: ndMgr.GetRESTMapper(),
+		EventAPIEnabled: true,
+	}).SetupWithManager(ndMgr); err != nil {
+		panic(err)
+	}
 	ctx, cancel = context.WithCancel(context.Background())
 	go func() {
 		if err := mgr.Start(ctx); err != nil {
@@ -155,6 +198,11 @@ func TestMain(m *testing.M) {
 	}()
 	go func() {
 		if err := offMgr.Start(ctx); err != nil {
+			panic(err)
+		}
+	}()
+	go func() {
+		if err := ndMgr.Start(ctx); err != nil {
 			panic(err)
 		}
 	}()

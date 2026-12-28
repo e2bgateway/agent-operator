@@ -32,6 +32,10 @@ func (c *FakeAgentV1alpha1) AgentEnvironments(namespace string) v1alpha1.AgentEn
 	return newFakeAgentEnvironments(c, namespace)
 }
 
+func (c *FakeAgentV1alpha1) AgentHarnesses(namespace string) v1alpha1.AgentHarnessInterface {
+	return newFakeAgentHarnesses(c, namespace)
+}
+
 func (c *FakeAgentV1alpha1) AgentPolicies(namespace string) v1alpha1.AgentPolicyInterface {
 	return newFakeAgentPolicies(c, namespace)
 }

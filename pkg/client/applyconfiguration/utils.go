@@ -42,6 +42,12 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &agentv1alpha1.AgentEnvironmentSpecApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("AgentEnvironmentStatus"):
 		return &agentv1alpha1.AgentEnvironmentStatusApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("AgentHarness"):
+		return &agentv1alpha1.AgentHarnessApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("AgentHarnessSpec"):
+		return &agentv1alpha1.AgentHarnessSpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("AgentHarnessStatus"):
+		return &agentv1alpha1.AgentHarnessStatusApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("AgentPolicy"):
 		return &agentv1alpha1.AgentPolicyApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("AgentPolicySpec"):

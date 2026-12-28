@@ -46,6 +46,11 @@ const (
 	// taskSessionLabel links a create-session AgentSession back to its task.
 	taskSessionLabel = "agent.managed.io/task"
 
+	// creatingTaskUIDAnnotation records the creating task's UID on the session
+	// (set once at creation); wake pairing scopes to it so a recreated
+	// same-name task drives fresh work instead of aliasing to the old reply.
+	creatingTaskUIDAnnotation = "agent.managed.io/creating-task-uid"
+
 	// sessionModeSync is spec.execution.mode=sync on the session: appended
 	// tasks wait for the correlated assistant reply before succeeding.
 	sessionModeSync         = "sync"
@@ -404,17 +409,22 @@ func (r *AgentTaskReconciler) legitWakeAlias(ctx context.Context, sess *agentv1a
 	return pairedCreateSessionWakes(sess, *dup, *driven), nil
 }
 
-// pairedCreateSessionWakes mirrors pkg/harness pairedWakes: this session's
-// initial:<UID> enqueue and its creating task's task:<UID> wake (correlationId
-// = the session's task label). Distinct tasks never pair.
+// pairedCreateSessionWakes mirrors pkg/harness pairedWakes: initial:<UID> enqueue
+// plus the creating task's task:<UID> wake (correlationId = task label). UID-scoped
+// via the creating-task annotation; annotation-less sessions match by name.
 func pairedCreateSessionWakes(sess *agentv1alpha1.AgentSession, a, b events.Event) bool {
 	initial, task := a, b
 	if initial.IdempotencyKey != "initial:"+string(sess.UID) {
 		initial, task = task, initial
 	}
-	return initial.IdempotencyKey == "initial:"+string(sess.UID) &&
-		strings.HasPrefix(task.IdempotencyKey, "task:") &&
-		task.CorrelationID != "" && task.CorrelationID == sess.Labels[taskSessionLabel]
+	if initial.IdempotencyKey != "initial:"+string(sess.UID) ||
+		task.CorrelationID == "" || task.CorrelationID != sess.Labels[taskSessionLabel] {
+		return false
+	}
+	if uid := sess.Annotations[creatingTaskUIDAnnotation]; uid != "" {
+		return task.IdempotencyKey == "task:"+uid
+	}
+	return strings.HasPrefix(task.IdempotencyKey, "task:")
 }
 
 // syncWaitExpired reports whether the durable SyncWaiting condition has aged
@@ -584,9 +594,10 @@ func (r *AgentTaskReconciler) ensureTaskSession(ctx context.Context, t *agentv1a
 		envRef = a.Spec.EnvironmentRef
 	}
 	s = agentv1alpha1.AgentSession{
-		Name:      nn.Name,
-		Namespace: nn.Namespace,
-		Labels:    map[string]string{taskSessionLabel: t.Name},
+		Name:        nn.Name,
+		Namespace:   nn.Namespace,
+		Labels:      map[string]string{taskSessionLabel: t.Name},
+		Annotations: map[string]string{creatingTaskUIDAnnotation: string(t.UID)},
 		Spec: agentv1alpha1.AgentSessionSpec{
 			AgentRef:       t.Spec.AgentRef,
 			EnvironmentRef: envRef,

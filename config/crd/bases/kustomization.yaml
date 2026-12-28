@@ -8,3 +8,4 @@ resources:
   - agent.managed.io_agentquotas.yaml
   - agent.managed.io_agentenvironments.yaml
   - agent.managed.io_agentruntimes.yaml
+  - agent.managed.io_agentharnesses.yaml

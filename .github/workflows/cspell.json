@@ -21,6 +21,7 @@
     "agentenvironments",
     "agentgateway",
     "agentharness",
+    "agentharnesses",
     "agentpolicies",
     "agentpolicy",
     "agentquota",

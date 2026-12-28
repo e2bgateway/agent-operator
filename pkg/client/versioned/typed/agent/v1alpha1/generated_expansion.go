@@ -20,6 +20,8 @@ package v1alpha1
 
 type AgentEnvironmentExpansion interface{}
 
+type AgentHarnessExpansion interface{}
+
 type AgentPolicyExpansion interface{}
 
 type AgentQuotaExpansion interface{}

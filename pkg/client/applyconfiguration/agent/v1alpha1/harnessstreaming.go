@@ -23,9 +23,11 @@ package v1alpha1
 //
 // HarnessStreaming configures harness event streaming.
 type HarnessStreamingApplyConfiguration struct {
-	// enabled gates streaming output.
+	// enabled gates streaming output; unset takes true at config render,
+	// after ref merge.
 	Enabled *bool `json:"enabled,omitempty"`
-	// protocol selects the stream protocol.
+	// protocol selects the stream protocol; unset takes sse at config
+	// render, after ref merge.
 	Protocol *string `json:"protocol,omitempty"`
 }
 

@@ -20,6 +20,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/e2bgateway/agent-operator/pkg/modeladapter"
 )
 
 const fullConfigYAML = `systemPrompt: be helpful
@@ -132,8 +134,32 @@ tools:
 
 func TestNewAdapter(t *testing.T) {
 	cfg := Config{Model: ModelConfig{Name: "m", Endpoint: "http://e", APIKey: "k"}}
-	a := cfg.NewAdapter()
-	require.Equal(t, "http://e", a.Endpoint)
-	require.Equal(t, "m", a.Model)
-	require.Equal(t, "k", a.APIKey)
+	a, err := cfg.NewAdapter()
+	require.NoError(t, err)
+	ac, ok := a.(*modeladapter.Client)
+	require.True(t, ok)
+	require.Equal(t, "http://e", ac.Endpoint)
+	require.Equal(t, "m", ac.Model)
+	require.Equal(t, "k", ac.APIKey)
+}
+
+func TestNewAdapterProvider(t *testing.T) {
+	cfg := Config{Model: ModelConfig{Name: "m", Endpoint: "http://e", APIKey: "k"}}
+	for _, provider := range []string{"", "anthropic"} {
+		cfg.Model.Provider = provider
+		a, err := cfg.NewAdapter()
+		require.NoError(t, err)
+		require.IsType(t, &modeladapter.Client{}, a)
+	}
+	cfg.Model.Provider = "openai"
+	a, err := cfg.NewAdapter()
+	require.NoError(t, err)
+	oc, ok := a.(*modeladapter.OpenAIClient)
+	require.True(t, ok)
+	require.Equal(t, "http://e", oc.Endpoint)
+	require.Equal(t, "m", oc.Model)
+	require.Equal(t, "k", oc.APIKey)
+	cfg.Model.Provider = "bogus"
+	_, err = cfg.NewAdapter()
+	require.ErrorContains(t, err, `unsupported model provider "bogus"`)
 }

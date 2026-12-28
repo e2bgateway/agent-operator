@@ -199,6 +199,119 @@ func TestBuildConfigRendersStreaming(t *testing.T) {
 	assert.Contains(t, string(data), "streaming: {}")
 }
 
+func TestBuildConfigRendersCompaction(t *testing.T) {
+	a := testAgent()
+	a.Spec.Harness.Context = &agentv1alpha1.HarnessContext{Compaction: "manual"}
+	cfg, err := BuildConfig(a, nil, RenderOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "manual", cfg.Harness.Compaction)
+
+	// Unset compaction stays empty (off): legacy configs render byte-identical.
+	cfg, err = BuildConfig(testAgent(), nil, RenderOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, cfg.Harness.Compaction)
+}
+
+// Unset subfields of a PRESENT context/recovery/streaming object take the
+// schema fallbacks at render time (after ref merge); explicit values win.
+func TestBuildConfigSubfieldRenderDefaults(t *testing.T) {
+	a := testAgent()
+	a.Spec.Harness.Context = &agentv1alpha1.HarnessContext{CheckpointEveryTurns: new(int32(2))}
+	a.Spec.Harness.Recovery = &agentv1alpha1.HarnessRecovery{MaxAttempts: new(int32(7))}
+	a.Spec.Harness.Streaming = &agentv1alpha1.HarnessStreaming{}
+	cfg, err := BuildConfig(a, nil, RenderOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "automatic", cfg.Harness.Compaction)
+	assert.Equal(t, int32(2), cfg.Harness.CheckpointEveryTurns)
+	require.NotNil(t, cfg.Harness.Recovery.Enabled)
+	assert.True(t, *cfg.Harness.Recovery.Enabled)
+	assert.Equal(t, int32(7), cfg.Harness.Recovery.MaxAttempts)
+	assert.Equal(t, "exponential", cfg.Harness.Recovery.Backoff)
+	require.NotNil(t, cfg.Harness.Streaming.Enabled)
+	assert.True(t, *cfg.Harness.Streaming.Enabled)
+	assert.Equal(t, "sse", cfg.Harness.Streaming.Protocol)
+}
+
+// The reference-free rendered config is pinned byte-for-byte: the legacy
+// admission-defaulted shape and the presence-preserving shape (fallbacks
+// applied at render) must produce identical bytes.
+func TestBuildConfigLegacyRenderByteIdentical(t *testing.T) {
+	const golden = `harness:
+  checkpointEveryTurns: 2
+  compaction: automatic
+  maxDurationSeconds: 60
+  maxTurns: 3
+  recovery:
+    backoff: exponential
+    enabled: true
+    maxAttempts: 5
+  streaming:
+    enabled: true
+    protocol: sse
+model:
+  endpoint: http://llm:8000
+  name: test-model
+  parameters:
+    maxOutputTokens: 256
+    temperature: "0.2"
+  provider: anthropic
+systemPrompt: You are helpful.
+`
+	every := int32(2)
+	defaulted := testAgent()
+	defaulted.Spec.Harness.Context = &agentv1alpha1.HarnessContext{Compaction: "automatic", CheckpointEveryTurns: &every}
+	defaulted.Spec.Harness.Recovery = &agentv1alpha1.HarnessRecovery{Enabled: new(true), MaxAttempts: new(int32(5)), Backoff: "exponential"}
+	defaulted.Spec.Harness.Streaming = &agentv1alpha1.HarnessStreaming{Enabled: new(true), Protocol: "sse"}
+
+	presence := testAgent()
+	presence.Spec.Harness.Context = &agentv1alpha1.HarnessContext{CheckpointEveryTurns: &every}
+	presence.Spec.Harness.Recovery = &agentv1alpha1.HarnessRecovery{}
+	presence.Spec.Harness.Streaming = &agentv1alpha1.HarnessStreaming{}
+
+	for _, tc := range []struct {
+		name string
+		a    *agentv1alpha1.ManagedAgent
+	}{
+		{"admission-defaulted", defaulted},
+		{"presence-preserving", presence},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := BuildConfig(tc.a, nil, RenderOptions{})
+			require.NoError(t, err)
+			data, err := yaml.Marshal(cfg)
+			require.NoError(t, err)
+			assert.Equal(t, golden, string(data))
+		})
+	}
+}
+
+// After resolveHarness, unset inline subfields inherit the ref and only
+// still-unset values take the render defaults; explicit inline values win.
+func TestBuildConfigMergedRefInheritance(t *testing.T) {
+	ref := &agentv1alpha1.AgentHarnessSpec{
+		Context:   &agentv1alpha1.HarnessContext{Compaction: "off", CheckpointEveryTurns: new(int32(4))},
+		Recovery:  &agentv1alpha1.HarnessRecovery{Enabled: new(false), MaxAttempts: new(int32(2)), Backoff: "linear"},
+		Streaming: &agentv1alpha1.HarnessStreaming{Enabled: new(false)},
+	}
+	inline := &agentv1alpha1.HarnessSpec{
+		Context:  &agentv1alpha1.HarnessContext{CheckpointEveryTurns: new(int32(2))},
+		Recovery: &agentv1alpha1.HarnessRecovery{MaxAttempts: new(int32(7))},
+	}
+	a := testAgent()
+	a.Spec.Harness = resolveHarness(inline, ref)
+	cfg, err := BuildConfig(a, nil, RenderOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "off", cfg.Harness.Compaction)              // ref inherited
+	assert.Equal(t, int32(2), cfg.Harness.CheckpointEveryTurns) // inline wins
+	require.NotNil(t, cfg.Harness.Recovery.Enabled)
+	assert.False(t, *cfg.Harness.Recovery.Enabled)              // ref inherited
+	assert.Equal(t, int32(7), cfg.Harness.Recovery.MaxAttempts) // inline wins
+	assert.Equal(t, "linear", cfg.Harness.Recovery.Backoff)     // ref inherited
+	require.NotNil(t, cfg.Harness.Streaming.Enabled)
+	assert.False(t, *cfg.Harness.Streaming.Enabled)        // ref inherited
+	assert.Equal(t, "sse", cfg.Harness.Streaming.Protocol) // render default fills the ref gap
+}
+
 func TestBuildPodShape(t *testing.T) {
 	a := testAgent()
 	s := testSession()
@@ -330,4 +443,115 @@ func TestBuildRoleGrantsUpdate(t *testing.T) {
 	// Least privilege: name-scoped rules (list/watch ignore resourceNames).
 	assert.Equal(t, []string{"sess"}, sessions.ResourceNames)
 	assert.Equal(t, []string{"sess"}, status.ResourceNames)
+}
+
+func TestResolveHarness(t *testing.T) {
+	ref := &agentv1alpha1.AgentHarnessSpec{
+		Image:              "h:ref",
+		Version:            "ref-v1",
+		MaxTurns:           new(int32(9)),
+		MaxDurationSeconds: new(int64(120)),
+		Context: &agentv1alpha1.HarnessContext{
+			Compaction:           "manual",
+			CheckpointEveryTurns: new(int32(4)),
+		},
+		Recovery: &agentv1alpha1.HarnessRecovery{
+			Enabled:     new(false),
+			MaxAttempts: new(int32(2)),
+			Backoff:     "linear",
+		},
+		Streaming: &agentv1alpha1.HarnessStreaming{
+			Enabled:  new(false),
+			Protocol: "sse",
+		},
+	}
+
+	t.Run("nil ref returns an inline copy", func(t *testing.T) {
+		inline := &agentv1alpha1.HarnessSpec{Image: "h:inline"}
+		out := resolveHarness(inline, nil)
+		assert.Equal(t, inline, out)
+		assert.NotSame(t, inline, out)
+	})
+
+	t.Run("empty inline takes ref values", func(t *testing.T) {
+		out := resolveHarness(&agentv1alpha1.HarnessSpec{}, ref)
+		assert.Equal(t, "h:ref", out.Image)
+		assert.Equal(t, "ref-v1", out.Version)
+		require.NotNil(t, out.MaxTurns)
+		assert.Equal(t, int32(9), *out.MaxTurns)
+		require.NotNil(t, out.MaxDurationSeconds)
+		assert.Equal(t, int64(120), *out.MaxDurationSeconds)
+		require.NotNil(t, out.Context)
+		assert.Equal(t, "manual", out.Context.Compaction)
+		require.NotNil(t, out.Context.CheckpointEveryTurns)
+		assert.Equal(t, int32(4), *out.Context.CheckpointEveryTurns)
+		require.NotNil(t, out.Recovery)
+		require.NotNil(t, out.Recovery.Enabled)
+		assert.False(t, *out.Recovery.Enabled)
+		require.NotNil(t, out.Recovery.MaxAttempts)
+		assert.Equal(t, int32(2), *out.Recovery.MaxAttempts)
+		assert.Equal(t, "linear", out.Recovery.Backoff)
+		require.NotNil(t, out.Streaming)
+		require.NotNil(t, out.Streaming.Enabled)
+		assert.False(t, *out.Streaming.Enabled)
+		assert.Equal(t, "sse", out.Streaming.Protocol)
+	})
+
+	t.Run("inline wins field by field incl. nested", func(t *testing.T) {
+		inline := &agentv1alpha1.HarnessSpec{
+			Image:              "h:inline",
+			Version:            "inline-v1",
+			MaxTurns:           new(int32(3)),
+			MaxDurationSeconds: new(int64(60)),
+			Context: &agentv1alpha1.HarnessContext{
+				Compaction:           "off",
+				CheckpointEveryTurns: new(int32(1)),
+			},
+			Recovery: &agentv1alpha1.HarnessRecovery{
+				Enabled:     new(true),
+				MaxAttempts: new(int32(7)),
+				Backoff:     "exponential",
+			},
+			Streaming: &agentv1alpha1.HarnessStreaming{Enabled: new(true), Protocol: "sse"},
+		}
+		out := resolveHarness(inline, ref)
+		assert.Equal(t, inline, out)
+	})
+
+	t.Run("nested context merge keeps both sides", func(t *testing.T) {
+		inline := &agentv1alpha1.HarnessSpec{
+			Context: &agentv1alpha1.HarnessContext{CheckpointEveryTurns: new(int32(2))},
+		}
+		out := resolveHarness(inline, ref)
+		require.NotNil(t, out.Context)
+		assert.Equal(t, "manual", out.Context.Compaction) // ref fills the gap
+		require.NotNil(t, out.Context.CheckpointEveryTurns)
+		assert.Equal(t, int32(2), *out.Context.CheckpointEveryTurns) // inline wins
+	})
+
+	t.Run("output does not alias ref pointers", func(t *testing.T) {
+		out := resolveHarness(&agentv1alpha1.HarnessSpec{}, ref)
+		*out.MaxTurns = 99
+		*out.MaxDurationSeconds = 999
+		*out.Context.CheckpointEveryTurns = 99
+		*out.Recovery.Enabled = true
+		*out.Recovery.MaxAttempts = 99
+		*out.Streaming.Enabled = true
+		assert.Equal(t, int32(9), *ref.MaxTurns)
+		assert.Equal(t, int64(120), *ref.MaxDurationSeconds)
+		assert.Equal(t, int32(4), *ref.Context.CheckpointEveryTurns)
+		assert.False(t, *ref.Recovery.Enabled)
+		assert.Equal(t, int32(2), *ref.Recovery.MaxAttempts)
+		assert.False(t, *ref.Streaming.Enabled)
+	})
+
+	t.Run("inputs are never mutated", func(t *testing.T) {
+		inline := &agentv1alpha1.HarnessSpec{
+			Context: &agentv1alpha1.HarnessContext{CheckpointEveryTurns: new(int32(2))},
+		}
+		inlineBefore, refBefore := inline.DeepCopy(), ref.DeepCopy()
+		_ = resolveHarness(inline, ref)
+		assert.Equal(t, inlineBefore, inline)
+		assert.Equal(t, refBefore, ref)
+	})
 }

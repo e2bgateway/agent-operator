@@ -29,8 +29,8 @@ import (
 // mode). When set, the agent opts into Session/Event semantics; when absent,
 // the legacy POST /tasks runtime contract applies.
 type HarnessSpecApplyConfiguration struct {
-	// ref references a reusable AgentHarness (reserved; the AgentHarness CRD
-	// arrives in a later phase). Inline fields below are the phase-1 path.
+	// ref references a reusable AgentHarness; inline fields below override it
+	// field by field.
 	Ref *v1.LocalObjectReference `json:"ref,omitempty"`
 	// image is the harness container image.
 	Image *string `json:"image,omitempty"`

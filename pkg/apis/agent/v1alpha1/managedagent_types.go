@@ -79,8 +79,8 @@ type ModelParameters struct {
 // mode). When set, the agent opts into Session/Event semantics; when absent,
 // the legacy POST /tasks runtime contract applies.
 type HarnessSpec struct {
-	// ref references a reusable AgentHarness (reserved; the AgentHarness CRD
-	// arrives in a later phase). Inline fields below are the phase-1 path.
+	// ref references a reusable AgentHarness; inline fields below override it
+	// field by field.
 	// +optional
 	Ref *corev1.LocalObjectReference `json:"ref,omitempty"`
 	// image is the harness container image.
@@ -110,9 +110,9 @@ type HarnessSpec struct {
 
 // HarnessContext configures context-window management for the harness.
 type HarnessContext struct {
-	// compaction selects the context compaction strategy.
+	// compaction selects the context compaction strategy; unset takes
+	// automatic at config render, after ref merge.
 	// +kubebuilder:validation:Enum=automatic;manual;off
-	// +kubebuilder:default=automatic
 	// +optional
 	Compaction string `json:"compaction,omitempty"`
 	// checkpointEveryTurns sets the checkpoint cadence in model turns.
@@ -123,31 +123,31 @@ type HarnessContext struct {
 
 // HarnessRecovery configures harness restart recovery.
 type HarnessRecovery struct {
-	// enabled gates checkpoint-based recovery after harness failure.
-	// +kubebuilder:default=true
+	// enabled gates checkpoint-based recovery after harness failure; unset
+	// takes true at config render, after ref merge.
 	// +optional
 	Enabled *bool `json:"enabled,omitempty"`
-	// maxAttempts bounds recovery retries.
+	// maxAttempts bounds recovery retries; unset takes 5 at config render,
+	// after ref merge.
 	// +kubebuilder:validation:Minimum=1
-	// +kubebuilder:default=5
 	// +optional
 	MaxAttempts *int32 `json:"maxAttempts,omitempty"`
-	// backoff selects the retry backoff curve.
+	// backoff selects the retry backoff curve; unset takes exponential at
+	// config render, after ref merge.
 	// +kubebuilder:validation:Enum=exponential;linear
-	// +kubebuilder:default=exponential
 	// +optional
 	Backoff string `json:"backoff,omitempty"`
 }
 
 // HarnessStreaming configures harness event streaming.
 type HarnessStreaming struct {
-	// enabled gates streaming output.
-	// +kubebuilder:default=true
+	// enabled gates streaming output; unset takes true at config render,
+	// after ref merge.
 	// +optional
 	Enabled *bool `json:"enabled,omitempty"`
-	// protocol selects the stream protocol.
+	// protocol selects the stream protocol; unset takes sse at config
+	// render, after ref merge.
 	// +kubebuilder:validation:Enum=sse
-	// +kubebuilder:default=sse
 	// +optional
 	Protocol string `json:"protocol,omitempty"`
 }
@@ -230,7 +230,7 @@ type StorageSpec struct {
 	RetainOnDelete bool `json:"retainOnDelete,omitempty"`
 }
 
-// +kubebuilder:validation:XValidation:rule="(has(self.image) && self.image != '') || has(self.harness)",message="at least one of non-empty image or harness must be set"
+// +kubebuilder:validation:XValidation:rule="(has(self.image) && self.image != \"\") || has(self.harness)",message="at least one of non-empty image or harness must be set"
 type ManagedAgentSpec struct {
 	// image is the agent runtime container image. Optional for harness-only
 	// agents (spec.harness set): no runtime StatefulSet is rendered then.
