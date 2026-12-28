@@ -348,7 +348,7 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 	// Pause keeps sandbox and event state; reachable regardless of env
 	// readiness or quota.
 	if s.Spec.DesiredState == agentv1alpha1.DesiredStatePaused {
-		return publish(agentv1alpha1.SessionPhasePaused, 0)
+		return publish(agentv1alpha1.SessionPhasePaused, expiryRequeue(s))
 	}
 	// Leaving Paused with desiredState=Running happens two ways:
 	//   - wake-on-task: the task controller refreshed LastActiveTime, so the
@@ -376,7 +376,7 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 	// A non-resumable session holds Paused until task activity: neither the
 	// generation-bump wake nor the Running fall-through may resume it.
 	if s.Status.Phase == agentv1alpha1.SessionPhasePaused && !waking && !executionResumable(s) {
-		return publish(agentv1alpha1.SessionPhasePaused, 0)
+		return publish(agentv1alpha1.SessionPhasePaused, expiryRequeue(s))
 	}
 	if env.Status.Phase != agentv1alpha1.PhaseReady {
 		setCond(agentv1alpha1.ConditionEnvironmentNotReady, "EnvironmentNotReady", "environment phase is "+env.Status.Phase)
@@ -420,7 +420,7 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 		// No sandbox gate (no env sandbox, or sandbox-unaware registration):
 		// the same idle deadline semantics as the sandbox path apply.
 		if idleExpired(s, &a, &env) {
-			return publish(agentv1alpha1.SessionPhasePaused, 0)
+			return publish(agentv1alpha1.SessionPhasePaused, expiryRequeue(s))
 		}
 		// Store failure → controller backoff retry; the phase is not demoted
 		// (initialMessage is not a lifecycle event).
@@ -428,9 +428,9 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 			return ctrl.Result{}, err
 		}
 		if !executionAutoStart(s) && s.Status.LastActiveTime == nil {
-			return publish(agentv1alpha1.SessionPhasePaused, 0)
+			return publish(agentv1alpha1.SessionPhasePaused, expiryRequeue(s))
 		}
-		return publish(agentv1alpha1.SessionPhaseRunning, idleRequeue(s, &a, &env))
+		return publish(agentv1alpha1.SessionPhaseRunning, mergeRequeue(idleRequeue(s, &a, &env), expiryRequeue(s)))
 	}
 	// Resume: persist Resuming before sandbox verification so
 	// a resume waiting on its sandbox stays observably Resuming. A stale
@@ -473,7 +473,7 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 
 	// Idle auto-pause (session spec > agent sessionDefaults > env lifecycle).
 	if idleExpired(s, &a, &env) {
-		return publish(agentv1alpha1.SessionPhasePaused, 0)
+		return publish(agentv1alpha1.SessionPhasePaused, expiryRequeue(s))
 	}
 	// Store failure → controller backoff retry; the phase is not demoted
 	// (initialMessage is not a lifecycle event).
@@ -481,9 +481,9 @@ func (r *AgentSessionReconciler) reconcileEventMode(ctx context.Context, s *agen
 		return ctrl.Result{}, err
 	}
 	if !executionAutoStart(s) && s.Status.LastActiveTime == nil {
-		return publish(agentv1alpha1.SessionPhasePaused, 0)
+		return publish(agentv1alpha1.SessionPhasePaused, expiryRequeue(s))
 	}
-	return publish(agentv1alpha1.SessionPhaseRunning, idleRequeue(s, &a, &env))
+	return publish(agentv1alpha1.SessionPhaseRunning, mergeRequeue(idleRequeue(s, &a, &env), expiryRequeue(s)))
 }
 
 // activityAfterPause reports whether activity is strictly post-pause. The
@@ -649,6 +649,16 @@ func idleRequeue(s *agentv1alpha1.AgentSession, a *agentv1alpha1.ManagedAgent, e
 		return 0
 	}
 	return d
+}
+
+// expiryRequeue schedules a wake at the lifetime-expiry deadline so
+// Running/Paused sessions expire even without an idle deadline (0 = unset).
+func expiryRequeue(s *agentv1alpha1.AgentSession) time.Duration {
+	if s.Status.ExpiryTime == nil {
+		return 0
+	}
+	// A past deadline wakes promptly; the next pass publishes Expired.
+	return max(time.Until(s.Status.ExpiryTime.Time), time.Second)
 }
 
 // phaseToEventType maps a phase transition to its lifecycle event type
