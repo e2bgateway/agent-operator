@@ -40,7 +40,8 @@ func messageBytes(m modeladapter.Message) int {
 
 // compactConversation trims the oldest trigger-aligned groups when the mode's
 // budget is exceeded. The first user message always survives; a pending
-// (unanswered) trigger group never drops — restart catch-up needs its input.
+// (unanswered) trigger group never drops — restart catch-up needs its input,
+// and a pending first group keeps its full tool transcript for resume.
 // A synthetic assistant note marks each dropped gap; kept trigger indices are
 // remapped. Without trigger metadata nothing is dropped.
 func compactConversation(msgs []modeladapter.Message, triggers []TriggerRef, mode string, pending func(string) bool) ([]modeladapter.Message, []TriggerRef) {
@@ -90,17 +91,26 @@ func compactConversation(msgs []modeladapter.Message, triggers []TriggerRef, mod
 		return msgs, triggers
 	}
 	out := make([]modeladapter.Message, 0, len(msgs))
-	out = append(out, msgs[0])
 	var outTriggers []TriggerRef
+	firstID := ""
 	for _, tr := range triggers {
 		if tr.Index == 0 {
 			outTriggers = append(outTriggers, TriggerRef{Index: 0, EventID: tr.EventID})
+			firstID = tr.EventID
 			break
 		}
 	}
-	// Group 0 keeps only its first message; older answered groups drop, but a
-	// pending group survives even past the budget (its input must survive).
+	// A pending first group keeps its FULL transcript (resume needs its
+	// completed tool rounds); an answered one keeps only its first message.
+	// Older answered groups drop, but a pending group survives even past the
+	// budget (its input must survive).
 	dropped := starts[1] - 1
+	if firstID != "" && pending != nil && pending(firstID) {
+		out = append(out, msgs[:starts[1]]...)
+		dropped = 0
+	} else {
+		out = append(out, msgs[0])
+	}
 	flushNote := func() {
 		if dropped > 0 {
 			out = append(out, modeladapter.Message{Role: "assistant",

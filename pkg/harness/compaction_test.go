@@ -164,6 +164,30 @@ func TestCompactConversationKeepsPendingGroups(t *testing.T) {
 		}, tr)
 	})
 
+	t.Run("pending first group keeps its full transcript", func(t *testing.T) {
+		msgs := []modeladapter.Message{
+			bigUser(unit, 1), {Role: "assistant", Content: "a1"}, {Role: "assistant", Content: "a1b"},
+			bigUser(unit, 1), {Role: "assistant", Content: "a2"},
+			bigUser(unit, 1), {Role: "assistant", Content: "a3"},
+			bigUser(unit, 1), {Role: "assistant", Content: "a4"},
+		}
+		triggers := []TriggerRef{
+			{Index: 0, EventID: "e1"}, {Index: 3, EventID: "e2"},
+			{Index: 5, EventID: "e3"}, {Index: 7, EventID: "e4"},
+		}
+		pending := func(id string) bool { return id == "e1" || id == "e3" }
+		out, tr := compactConversation(msgs, triggers, "automatic", pending)
+		// Group 0 survives whole (no note for it); answered e2 drops alone.
+		require.Equal(t, []modeladapter.Message{
+			msgs[0], msgs[1], msgs[2],
+			{Role: "assistant", Content: "[context compaction: 2 earlier messages dropped]"},
+			msgs[5], msgs[6], msgs[7], msgs[8],
+		}, out)
+		require.Equal(t, []TriggerRef{
+			{Index: 0, EventID: "e1"}, {Index: 4, EventID: "e3"}, {Index: 6, EventID: "e4"},
+		}, tr)
+	})
+
 	t.Run("all middle groups pending keeps them all", func(t *testing.T) {
 		pending := func(id string) bool { return id == "e2" || id == "e3" }
 		out, tr := compactConversation(msgs[:6], triggers[:3], "automatic", pending)

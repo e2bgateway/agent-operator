@@ -196,6 +196,104 @@ func TestEmptyReplyWakeKeepsInputAcrossCompaction(t *testing.T) {
 		"the re-driven empty-reply wake must carry its own request text")
 }
 
+// TestRecoveryKeepsPendingFirstGroupToolTranscript: wake A is interrupted
+// mid-tool-turn (round 1 executed, round-2 plan stored) while large wakes B/C
+// force compaction at the turn-2 checkpoint. A's group is FIRST and pending:
+// its completed round-1 tool_use/tool_result must survive, and the resumed
+// model request must carry them (I1: the F2 fix protected only middle groups).
+func TestRecoveryKeepsPendingFirstGroupToolTranscript(t *testing.T) {
+	url, keys := headerToolServer(t)
+	big := strings.Repeat("x", 300<<10)
+	f := newLoopFixture(t,
+		mockllm.Script{Text: "calling", ToolUses: []modeladapter.ToolUse{
+			{ID: "tu1", Name: "echo", Input: json.RawMessage(`{"text":"a"}`)},
+		}},
+		mockllm.Script{Text: "more", ToolUses: []modeladapter.ToolUse{
+			{ID: "tu2", Name: "echo", Input: json.RawMessage(`{"text":"b"}`)},
+		}},
+		mockllm.Script{Text: "done A"},
+		mockllm.Script{Text: "reply B"},
+		mockllm.Script{Text: "reply C"},
+	)
+	cfg := Config{
+		Harness: Limits{CheckpointEveryTurns: 1, Compaction: "automatic"},
+		Tools:   []ToolEntry{{Name: "echo", Endpoint: url}},
+	}
+	aID := f.appendUser(t, "message A")
+	bID := f.appendUser(t, "second "+big)
+	cID := f.appendUser(t, "third "+big)
+	l1 := f.loop(cfg)
+	// Round 1 runs; crash after the turn-2 checkpoint, before round 2's tool.
+	l1.Store = &failKeyPrefixStore{EventStore: f.store, prefix: "harness-tool-started:uid-s1:2:"}
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	t.Cleanup(cancel1)
+	done1 := make(chan error, 1)
+	go func() { done1 <- l1.Run(ctx1) }()
+	waitFor(t, func() bool {
+		cp := f.checkpoint(t)
+		return cp != nil && cp.CheckpointID == harnessCheckpointID("uid-s1", 2)
+	})
+	cancel1()
+	select {
+	case err := <-done1:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("first run did not exit")
+	}
+	f.setDesiredState(t, agentv1alpha1.DesiredStateRunning)
+	require.Equal(t, []string{"tu1"}, keys(), "only round 1 executed before the crash")
+
+	// The checkpoint keeps A's FULL group beside the pending wakes B/C.
+	// Marker assertions keep testify's differ away from the 300 KiB text.
+	var cs conversationState
+	require.NoError(t, json.Unmarshal(f.checkpoint(t).State, &cs))
+	require.Len(t, cs.Messages, 6, "pending first group keeps its full transcript")
+	require.Equal(t, "message A", cs.Messages[0].Content)
+	require.True(t, hasToolUseID(cs.Messages, "tu1"), "round-1 tool_use must survive compaction")
+	require.True(t, carriesToolResult(cs.Messages, "tu1"), "round-1 tool_result must survive compaction")
+	require.True(t, hasToolUseID(cs.Messages, "tu2"), "round-2 plan must survive compaction")
+	require.Equal(t, contentMarker("second "+big), contentMarker(cs.Messages[4].Content))
+	require.Equal(t, contentMarker("third "+big), contentMarker(cs.Messages[5].Content))
+	require.Equal(t, []TriggerRef{
+		{Index: 0, EventID: aID}, {Index: 4, EventID: bID}, {Index: 5, EventID: cID},
+	}, cs.Triggers)
+
+	// Restart: A's stored round-2 plan resumes; the next model request carries
+	// round 1's tool_use + tool_result ahead of the resumed round-2 result.
+	f.run(t, f.loop(cfg))
+	waitFor(t, func() bool { return len(f.eventsOfType(t, events.TypeAssistantMessage)) == 5 })
+	msgs := f.eventsOfType(t, events.TypeAssistantMessage)
+	require.Equal(t, aID, msgs[2].CorrelationID)
+	require.Equal(t, bID, msgs[3].CorrelationID)
+	require.Equal(t, cID, msgs[4].CorrelationID)
+	reqs := f.llm.Requests()
+	require.Len(t, reqs, 5, "the stored plan resumes without a new model call for round 2")
+	require.Equal(t, []modeladapter.Message{
+		{Role: "user", Content: "message A"},
+		{Role: "assistant", Content: "calling", Blocks: []modeladapter.ContentBlock{
+			{Type: "text", Text: "calling"},
+			{Type: "tool_use", ID: "tu1", Name: "echo", Input: json.RawMessage(`{"text":"a"}`)},
+		}},
+		{Role: "user", Blocks: []modeladapter.ContentBlock{
+			{Type: "tool_result", ToolUseID: "tu1", Content: `{"echo":"a"}`},
+		}},
+		{Role: "assistant", Content: "more", Blocks: []modeladapter.ContentBlock{
+			{Type: "text", Text: "more"},
+			{Type: "tool_use", ID: "tu2", Name: "echo", Input: json.RawMessage(`{"text":"b"}`)},
+		}},
+		{Role: "user", Blocks: []modeladapter.ContentBlock{
+			{Type: "tool_result", ToolUseID: "tu2", Content: `{"echo":"b"}`},
+		}},
+	}, reqs[2].Messages, "the resumed request must carry round 1's tool call and feedback")
+	requireNoDuplicateToolUseIDs(t, reqs[2].Messages)
+	requireNoOrphanToolResults(t, reqs[2].Messages)
+	require.Equal(t, []string{"tu1", "tu2"}, keys(), "each tool executes exactly once")
+	lastB := reqs[3].Messages[len(reqs[3].Messages)-1].Content
+	require.Equal(t, contentMarker("second "+big), contentMarker(lastB))
+	lastC := reqs[4].Messages[len(reqs[4].Messages)-1].Content
+	require.Equal(t, contentMarker("third "+big), contentMarker(lastC))
+}
+
 // TestResumeKeepsToolTranscriptContiguous: the turn-1 checkpoint carries a
 // later wake B after A's partial tool turn (plan + assistant landed, no tool
 // ran). On restart A's stored plan resumes: its tool_result must follow its
