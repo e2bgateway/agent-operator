@@ -1,10 +1,10 @@
 # CRD Relationships (agent.managed.io/v1alpha1)
 
-Reference guide to the nine CRDs and how they reference each other. The
-platform shipped eight kinds through Phase 2; **AgentRuntime is the Phase 2.5
-addition**, bringing the surface to nine. All kinds are namespaced, and every
-CRD-to-CRD spec reference below is a same-namespace `LocalObjectReference`
-(name only).
+Reference guide to the ten CRDs and how they reference each other. All kinds
+are namespaced, and every CRD-to-CRD spec reference below is a same-namespace
+`LocalObjectReference` (name only). `AgentRuntime` and `AgentHarness` are
+reusable description kinds: they render no children of their own and are
+consumed by the agent/harness controllers.
 
 Companion docs: [architecture.md](architecture.md) (control loops, event
 store), [managed-agents-spec.md](managed-agents-spec.md) (capability model),
@@ -42,6 +42,8 @@ Legend: ──►  spec reference (LocalObjectReference, same namespace)
 │                  │──────────────────────────►│ AgentEnvironment │
 │                  │ spec.quotaRef             ┌────────────┐
 │                  │──────────────────────────►│ AgentQuota │ (recorded only)
+│                  │ spec.harness.ref          ┌──────────────┐
+│                  │──────────────────────────►│ AgentHarness │
 │                  │ spec.sandbox.templateRef  ┌─────────────────┐
 │                  │──────────────────────────►│ SandboxTemplate │ [external]
 └──────────────────┘                           └─────────────────┘
@@ -110,10 +112,19 @@ without the sandbox CRDs installed.
 - **Idle timeout (event-mode sessions)**: `session.spec.idleTimeoutSeconds` >
   `agent.spec.sessionDefaults.idleTimeoutSeconds` >
   `environment.spec.lifecycle.idleTimeoutSeconds`.
+- **harness.ref (platform-harness agents)**: inline `agent.spec.harness`
+  fields override the referenced `AgentHarness` field by field (including
+  nested `context`/`recovery`/`streaming` subfields); fallback defaults are
+  applied after the merge, so an unset inline subfield inherits the ref.
+  Implemented by `resolveHarness` + `withRenderDefaults`
+  (`pkg/harnessctrl/builders.go`). A missing ref target defers provisioning
+  (`HarnessRefNotFound`) while policy is still enforced against any live Pod.
+  Objects admitted under an older CRD keep defaulted subfield values in etcd
+  that override the ref until explicitly removed.
 
 **Reserved fields** validate, default, and enter AgentRevision snapshots but
-no controller reads them yet (e.g. `ManagedAgent.spec.harness`,
-`systemPromptRef`, `quotaRef`). The full inventory is in
+no controller reads them yet (e.g. `ManagedAgent.spec.systemPromptRef`,
+`quotaRef`). The full inventory is in
 [unimplemented-features.md](unimplemented-features.md).
 
 ## Per-kind reference
@@ -124,31 +135,40 @@ Declarative agent workload. The controller renders a StatefulSet, headless +
 ClusterIP Services, a runtime config ConfigMap (`<agent>-config`), and a
 shared session PVC, and writes AgentRevision snapshots.
 
-- Key spec fields: `image` (required), `replicas`, `model`
-  (`endpoint`/`name`/`apiKeySecretRef`), `systemPrompt`, `tools`, `sandbox`,
-  `policyRef`, `storage`, `resources`, `revisionHistoryLimit`, `runtimeRef`,
-  `environmentRef`, `sessionDefaults`. Reserved: `harness`, `systemPromptRef`,
-  `quotaRef` (recorded only), `model.provider`/`model.parameters`.
+- Key spec fields: `image`, `replicas`, `model`
+  (`endpoint`/`name`/`apiKeySecretRef`/`provider`/`parameters`), `systemPrompt`,
+  `tools`, `sandbox`, `policyRef`, `storage`, `resources`,
+  `revisionHistoryLimit`, `runtimeRef`, `environmentRef`, `sessionDefaults`,
+  `harness` (platform-harness mode: `image`/`version`/`maxTurns`/
+  `maxDurationSeconds`/`context`/`recovery`/`streaming`/`ref`). `image` is
+  required unless `harness` is set (CEL: at least one of non-empty `image` or
+  `harness`). `model.provider` selects the harness model adapter
+  (empty/`anthropic` → Anthropic messages, `openai` → chat-completions);
+  `model.parameters` (temperature/maxOutputTokens) render into the harness
+  config. Reserved: `systemPromptRef`, `quotaRef` (recorded only).
 - References out: `tools[].toolRef` → AgentTool; `policyRef` → AgentPolicy;
   `runtimeRef` → AgentRuntime; `environmentRef` → AgentEnvironment (default
   for sessions); `quotaRef` → AgentQuota (recorded only — admission reads the
-  namespace `default` quota); `sandbox.templateRef` → SandboxTemplate
-  [external].
+  namespace `default` quota); `harness.ref` → AgentHarness;
+  `sandbox.templateRef` → SandboxTemplate [external].
 - Referenced by: `AgentTask.spec.agentRef`, `AgentSession.spec.agentRef`,
   `AgentRevision.spec.agentRef`; `AgentPolicy.spec.selector` (label match).
-- Controller: `pkg/agent` (`ManagedAgentReconciler`).
+- Controller: `pkg/agent` (`ManagedAgentReconciler`). Platform-harness agents
+  (`spec.harness` set) get per-session harness Pods from `pkg/harnessctrl`
+  instead of the legacy StatefulSet dispatch.
 - Status: `phase` (Pending/Ready/Degraded), `readyReplicas`,
   `currentRevision`, `observedGeneration`; conditions `ToolNotFound`,
-  `SandboxCRDNotInstalled`, `QuotaExceeded`, and `RuntimeReady` (present only
-  when `runtimeRef` is set). Ready requires `readyReplicas == spec.replicas`
-  and the RuntimeReady gate. The `harness`/`environment`/`endpoints`
-  summaries are reserved (never populated).
+  `SandboxCRDNotInstalled`, `QuotaExceeded`, `RuntimeReady` (present only when
+  `runtimeRef` is set), and `HarnessReady` (present only when `harness` is
+  set). Ready requires `readyReplicas == spec.replicas` and the RuntimeReady
+  gate. `status.harness` (Ready/Version) is populated for harness agents;
+  the `environment`/`endpoints` summaries are reserved (never populated).
 
 ### AgentRuntime
 
-Reusable description of the wire protocol spoken to an agent implementation
-(Phase 2.5). Description-only: the controller renders no children, it
-validates the shape and publishes Ready.
+Reusable description of the wire protocol spoken to an agent implementation.
+Description-only: the controller renders no children, it validates the shape
+and publishes Ready.
 
 - Key spec fields: `protocol` (`legacy-http` | `a2a` | `agentscope` |
   `custom`, default `legacy-http`), `port` (pod mode) XOR `endpoint`
@@ -164,6 +184,28 @@ validates the shape and publishes Ready.
 - Status: `Ready` condition (True/Valid or False/InvalidSpec),
   `observedGeneration`.
 
+### AgentHarness
+
+Reusable platform-harness definition referenced by
+`ManagedAgent.spec.harness.ref`. Description-only: it renders no children;
+the harness controller reads it to render per-session harness config, and the
+agent controller reads it for `HarnessReady` readiness.
+
+- Key spec fields: `image`, `version`, `maxTurns`, `maxDurationSeconds`,
+  `context` (`compaction` automatic/manual/off, `checkpointEveryTurns`),
+  `recovery` (`enabled`/`maxAttempts`/`backoff`), `streaming`
+  (`enabled`/`protocol`). All optional; inline `ManagedAgent.spec.harness`
+  fields override the ref field by field, with fallback defaults applied
+  after the merge.
+- References out: none.
+- Referenced by: `ManagedAgent.spec.harness.ref`.
+- Controller: none dedicated — read and watched by `pkg/harnessctrl` (config
+  rendering, Pod rolls on edit) and `pkg/agent` (readiness). A missing target
+  defers provisioning (`HarnessRefNotFound`) while policy is still enforced
+  against any live Pod.
+- Status: `observedGeneration` declared but not populated (no controller
+  writes its status yet).
+
 ### AgentSession
 
 Conversation/work context bound to an agent. Dual-track: legacy sessions
@@ -177,9 +219,11 @@ machine driven by `desiredState`.
   client/harness-driven), `input.initialMessage` (enqueued as
   `user.message` at first Running), `execution.autoStart`/`interruptible`/
   `resumable` gates, `retention.eventRetentionSeconds` (per-pass event
-  sweep), `callback` (terminal-event POST). Reserved:
-  `execution.mode`/`streamProtocol` (presence of `execution` alone opts
-  into event-mode), `retention.artifactRetentionSeconds`.
+  sweep), `callback` (terminal-event POST), `execution.mode`
+  (asynchronous fire-and-forget, or `sync` — append-to-session tasks wait for
+  the correlated assistant reply) and `execution.streamProtocol` (`sse`).
+  Presence of `execution` alone opts into event-mode. Reserved:
+  `retention.artifactRetentionSeconds`.
 - References out: `agentRef` → ManagedAgent; `environmentRef` →
   AgentEnvironment; `runtimeRef` → AgentRuntime.
 - Referenced by: `AgentTask.spec.sessionRef`.
@@ -288,13 +332,16 @@ output filter, resource caps, and CIDR egress rendered as NetworkPolicies.
 
 - Key spec fields: `selector` (required LabelSelector), `allowedTools`,
   `deniedTools` (denied wins in config rendering), `egress`
-  (`cidr`/`ports`), `resourceCaps`, `outputFilter`. Reserved:
-  `allowedEgressDomains`, `session`, `harness`, `credentials`, `approvals`.
+  (`cidr`/`ports`), `resourceCaps`, `outputFilter`, `harness`
+  (`allowedImages`/`maxTurns`/`maxToolCalls`, enforced by the harness
+  controller). Reserved: `allowedEgressDomains`, `session`, `credentials`,
+  `approvals`.
 - References out: no name references — `selector` label-matches
   ManagedAgents in the namespace and renders `<agent>-egress`
   NetworkPolicies owned by each matched agent.
 - Referenced by: `ManagedAgent.spec.policyRef` (the agent controller reads
-  allowedTools/deniedTools/outputFilter/resourceCaps from it).
+  allowedTools/deniedTools/outputFilter/resourceCaps from it; the harness
+  controller reads the harness caps and allowedImages).
 - Controller: `pkg/governance` (`AgentPolicyReconciler`).
 - Status: `appliedAgents` (matched-agent count); `conditions` declared but
   not set. Declared limitation: the cleanup pass removes unmatched
@@ -307,15 +354,16 @@ Namespace consumption budgets with admission gates. Only the object named
 `default` is enforced; other names are aggregated but not enforced.
 
 - Key spec fields: `hard` — enforced counters `agents`, `concurrentTasks`,
-  `tokensPerDay` (rolling 24h), `gpu`, `sessions`, `concurrentSessions`;
-  recorded only: `harnessPods`, `sandboxes`, `toolCallsPerHour`,
+  `tokensPerDay` (rolling 24h), `gpu`, `sessions`, `concurrentSessions`,
+  `harnessPods`; recorded only: `sandboxes`, `toolCallsPerHour`,
   `eventsPerSession`, `storageBytes`, `estimatedCostPerDay`. A value of 0
   means unlimited.
 - References out: none.
 - Referenced by: `ManagedAgent.spec.quotaRef` records a governance pointer,
   but admission always reads the namespace `default` quota:
-  `CheckQuota` gates agent creation and task dispatch;
-  `CheckSessionAdmission` gates session admission (once, at ""/Pending).
+  `CheckQuota` gates agent creation, task dispatch, and harness Pod creation
+  (`harnessPods`); `CheckSessionAdmission` gates session admission (once, at
+  ""/Pending).
 - Controller: `pkg/governance` (`AgentQuotaReconciler`) — live usage
   aggregation every 30s (admission reads live counts, not status).
 - Status: `used` counters; `conditions` declared but not set.
