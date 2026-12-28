@@ -145,6 +145,7 @@ func TestRuntimeNotReadyGate(t *testing.T) {
 	ctx := context.Background()
 	agentName := "e2e-rt-gate-agent"
 	require.NoError(t, f.CreateAgent(ctx, agentName, nil))
+	cleanupAgent(t, agentName)
 	require.NoError(t, f.WaitForAgentReady(ctx, agentName, 3*time.Minute))
 	sessName := "e2e-rt-gate-sess"
 	s := &agentv1alpha1.AgentSession{
@@ -165,6 +166,7 @@ func TestRuntimeNotReadyGate(t *testing.T) {
 	require.Empty(t, tk.Status.AssignedPod)
 	// Creating the runtime lets the task proceed.
 	require.NoError(t, f.CreateRuntime(ctx, "e2e-rt-missing", agentv1alpha1.RuntimeProtocolLegacyHTTP, 8080, ""))
+	cleanupRuntime(t, "e2e-rt-missing")
 	_, err := f.WaitForTaskPhase(ctx, taskName, agentv1alpha1.TaskPhaseSucceeded, 3*time.Minute)
 	require.NoError(t, err)
 
@@ -177,6 +179,11 @@ func TestRuntimeNotReadyGate(t *testing.T) {
 		require.NoError(t, f.CreateRuntime(ctx, "e2e-rt-ov-custom", agentv1alpha1.RuntimeProtocolCustom, 0, customURL))
 		agentName := "e2e-rt-ov-agent"
 		require.NoError(t, f.CreateAgentWithRuntime(ctx, agentName, "e2e-rt-ov-a2a", 0))
+		cleanupMockDeployment(t, "e2e-rt-ov-a2a")
+		cleanupMockDeployment(t, "e2e-rt-ov-custom")
+		cleanupRuntime(t, "e2e-rt-ov-a2a")
+		cleanupRuntime(t, "e2e-rt-ov-custom")
+		cleanupAgent(t, agentName)
 		require.NoError(t, f.WaitForAgentReady(ctx, agentName, 3*time.Minute))
 		sessName := "e2e-rt-ov-sess"
 		s := &agentv1alpha1.AgentSession{

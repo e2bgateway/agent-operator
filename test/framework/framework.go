@@ -47,6 +47,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/tools/portforward"
 	"k8s.io/client-go/transport/spdy"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/yaml"
@@ -221,24 +222,28 @@ func (f *Framework) CreateAgent(ctx context.Context, name string, toolNames []st
 func ptrInt32(i int32) *int32 { return new(i) }
 
 func (f *Framework) UpdateAgentPrompt(ctx context.Context, name, prompt string) error {
-	var a agentv1alpha1.ManagedAgent
-	if err := f.Client.Get(ctx, types.NamespacedName{Name: name, Namespace: f.Namespace}, &a); err != nil {
-		return err
-	}
-	a.Spec.SystemPrompt = prompt
-	return f.Client.Update(ctx, &a)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var a agentv1alpha1.ManagedAgent
+		if err := f.Client.Get(ctx, types.NamespacedName{Name: name, Namespace: f.Namespace}, &a); err != nil {
+			return err
+		}
+		a.Spec.SystemPrompt = prompt
+		return f.Client.Update(ctx, &a)
+	})
 }
 
 func (f *Framework) AnnotateAgent(ctx context.Context, name, key, value string) error {
-	var a agentv1alpha1.ManagedAgent
-	if err := f.Client.Get(ctx, types.NamespacedName{Name: name, Namespace: f.Namespace}, &a); err != nil {
-		return err
-	}
-	if a.Annotations == nil {
-		a.Annotations = map[string]string{}
-	}
-	a.Annotations[key] = value
-	return f.Client.Update(ctx, &a)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var a agentv1alpha1.ManagedAgent
+		if err := f.Client.Get(ctx, types.NamespacedName{Name: name, Namespace: f.Namespace}, &a); err != nil {
+			return err
+		}
+		if a.Annotations == nil {
+			a.Annotations = map[string]string{}
+		}
+		a.Annotations[key] = value
+		return f.Client.Update(ctx, &a)
+	})
 }
 
 func (f *Framework) WaitForRevision(ctx context.Context, agentName string, n int64, timeout time.Duration) error {
@@ -259,12 +264,14 @@ func (f *Framework) CreateQuota(ctx context.Context, ns string, hard agentv1alph
 	}
 	err := f.Client.Create(ctx, q)
 	if apierrors.IsAlreadyExists(err) {
-		var existing agentv1alpha1.AgentQuota
-		if err := f.Client.Get(ctx, types.NamespacedName{Name: "default", Namespace: ns}, &existing); err != nil {
-			return err
-		}
-		existing.Spec.Hard = hard
-		return f.Client.Update(ctx, &existing)
+		return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			var existing agentv1alpha1.AgentQuota
+			if err := f.Client.Get(ctx, types.NamespacedName{Name: "default", Namespace: ns}, &existing); err != nil {
+				return err
+			}
+			existing.Spec.Hard = hard
+			return f.Client.Update(ctx, &existing)
+		})
 	}
 	return err
 }
@@ -462,12 +469,14 @@ func (f *Framework) WaitForSessionPhase(ctx context.Context, name, phase string,
 
 // SetSessionDesiredState updates spec.desiredState (Running/Paused/Cancelled/Completed).
 func (f *Framework) SetSessionDesiredState(ctx context.Context, name, state string) error {
-	var s agentv1alpha1.AgentSession
-	if err := f.Client.Get(ctx, types.NamespacedName{Name: name, Namespace: f.Namespace}, &s); err != nil {
-		return err
-	}
-	s.Spec.DesiredState = state
-	return f.Client.Update(ctx, &s)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var s agentv1alpha1.AgentSession
+		if err := f.Client.Get(ctx, types.NamespacedName{Name: name, Namespace: f.Namespace}, &s); err != nil {
+			return err
+		}
+		s.Spec.DesiredState = state
+		return f.Client.Update(ctx, &s)
+	})
 }
 
 // CreateAppendTask creates an append-to-session AgentTask: the task succeeds
@@ -1113,16 +1122,36 @@ func (f *Framework) CreateMockLLMDeployment(ctx context.Context, name, text stri
 	if err := f.Client.Create(ctx, svc); err != nil && !apierrors.IsAlreadyExists(err) {
 		return "", err
 	}
-	if err := f.poll(ctx, 2*time.Minute, func() bool {
+	if err := f.poll(ctx, 3*time.Minute, func() bool {
 		var live appsv1.Deployment
 		if err := f.Client.Get(ctx, types.NamespacedName{Name: name, Namespace: f.Namespace}, &live); err != nil {
 			return false
 		}
 		return live.Status.ReadyReplicas >= 1
 	}); err != nil {
-		return "", fmt.Errorf("mock LLM deployment not ready: %w", err)
+		return "", fmt.Errorf("mock LLM deployment %s not ready: %w%s", name, err, f.podDiagnostics(ctx, name))
 	}
 	return "http://" + name + "." + f.Namespace + ".svc:8000", nil
+}
+
+// podDiagnostics summarizes the phase and PodReady condition of the pods
+// labeled app=<name> so a readiness failure is diagnosable from the log.
+func (f *Framework) podDiagnostics(ctx context.Context, name string) string {
+	var pods corev1.PodList
+	if err := f.Client.List(ctx, &pods,
+		client.InNamespace(f.Namespace), client.MatchingLabels{"app": name}); err != nil {
+		return "; list pods: " + err.Error()
+	}
+	var b strings.Builder
+	for _, p := range pods.Items {
+		fmt.Fprintf(&b, "; pod %s phase=%s", p.Name, p.Status.Phase)
+		for _, c := range p.Status.Conditions {
+			if c.Type == corev1.PodReady {
+				fmt.Fprintf(&b, " ready=%s reason=%s message=%s", c.Status, c.Reason, c.Message)
+			}
+		}
+	}
+	return b.String()
 }
 
 // ProvisionHarness manually provisions the harness shape for a session:

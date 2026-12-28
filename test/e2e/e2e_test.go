@@ -335,6 +335,7 @@ func TestEnvironmentRecovery(t *testing.T) {
 		return env.Status.Phase == agentv1alpha1.PhaseDegraded && c != nil && c.Status == metav1.ConditionTrue
 	}, 2*time.Minute, 2*time.Second)
 	require.NoError(t, f.CreateSandboxTemplate(ctx, "e2e-env-recover-tmpl"))
+	cleanupTemplate(t, "e2e-env-recover-tmpl")
 	// Ready within the 30s revalidation cadence.
 	require.Eventually(t, func() bool {
 		var env agentv1alpha1.AgentEnvironment

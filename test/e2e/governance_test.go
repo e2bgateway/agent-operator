@@ -29,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 )
@@ -39,6 +40,9 @@ func TestQuotaSessionCounters(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.CreateHarnessAgent(ctx, "e2e-gov-q-agent", llmURL, &agentv1alpha1.HarnessSpec{}))
 	require.NoError(t, f.CreateBareEnvironment(ctx, "e2e-gov-q-env"))
+	cleanupMockDeployment(t, "e2e-gov-q-llm")
+	cleanupAgent(t, "e2e-gov-q-agent")
+	cleanupEnv(t, "e2e-gov-q-env")
 	t.Cleanup(func() {
 		if err := f.DeleteQuota(context.Background(), f.Namespace); err != nil {
 			t.Errorf("cleanup quota: %v", err)
@@ -113,6 +117,7 @@ func TestPolicyToolGovernance(t *testing.T) {
 	ctx := context.Background()
 	agentName := "e2e-gov-pol-agent"
 	require.NoError(t, f.CreateAgent(ctx, agentName, []string{"bash", "write"}))
+	cleanupAgent(t, agentName)
 	pol := &agentv1alpha1.AgentPolicy{
 		Name: "e2e-gov-pol", Namespace: f.Namespace,
 		Spec: agentv1alpha1.AgentPolicySpec{
@@ -123,13 +128,17 @@ func TestPolicyToolGovernance(t *testing.T) {
 	}
 	require.NoError(t, f.Client.Create(ctx, pol))
 	t.Cleanup(func() { _ = f.Client.Delete(context.Background(), pol) })
-	var a agentv1alpha1.ManagedAgent
-	require.NoError(t, f.Client.Get(ctx, types.NamespacedName{Name: agentName, Namespace: f.Namespace}, &a))
-	a.Labels = map[string]string{"e2e-tier": "restricted"}
-	// Config tool filtering resolves the policy only via spec.policyRef;
-	// the selector drives NetworkPolicy rendering only.
-	a.Spec.PolicyRef = &corev1.LocalObjectReference{Name: "e2e-gov-pol"}
-	require.NoError(t, f.Client.Update(ctx, &a))
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var a agentv1alpha1.ManagedAgent
+		if err := f.Client.Get(ctx, types.NamespacedName{Name: agentName, Namespace: f.Namespace}, &a); err != nil {
+			return err
+		}
+		a.Labels = map[string]string{"e2e-tier": "restricted"}
+		// Config tool filtering resolves the policy only via spec.policyRef;
+		// the selector drives NetworkPolicy rendering only.
+		a.Spec.PolicyRef = &corev1.LocalObjectReference{Name: "e2e-gov-pol"}
+		return f.Client.Update(ctx, &a)
+	}))
 	// denied wins: bash dropped from the rendered config, write kept.
 	require.Eventually(t, func() bool {
 		var cm corev1.ConfigMap
@@ -146,15 +155,25 @@ func TestPolicyToolGovernance(t *testing.T) {
 			t.Skip("TOOLSERVER_URL not set")
 		}
 		// grep is in the builtin catalog and unused by other tests.
-		var tool agentv1alpha1.AgentTool
-		require.NoError(t, f.Client.Get(ctx, types.NamespacedName{Name: "grep", Namespace: f.Namespace}, &tool))
-		tool.Spec.Enabled = new(false)
-		require.NoError(t, f.Client.Update(ctx, &tool))
+		require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			var tool agentv1alpha1.AgentTool
+			if err := f.Client.Get(ctx, types.NamespacedName{Name: "grep", Namespace: f.Namespace}, &tool); err != nil {
+				return err
+			}
+			tool.Spec.Enabled = new(false)
+			return f.Client.Update(ctx, &tool)
+		}))
 		t.Cleanup(func() {
-			var tl agentv1alpha1.AgentTool
-			if err := f.Client.Get(context.Background(), types.NamespacedName{Name: "grep", Namespace: f.Namespace}, &tl); err == nil {
+			err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				var tl agentv1alpha1.AgentTool
+				if err := f.Client.Get(context.Background(), types.NamespacedName{Name: "grep", Namespace: f.Namespace}, &tl); err != nil {
+					return err
+				}
 				tl.Spec.Enabled = new(true)
-				_ = f.Client.Update(context.Background(), &tl)
+				return f.Client.Update(context.Background(), &tl)
+			})
+			if err != nil {
+				t.Errorf("cleanup restore grep tool: %v", err)
 			}
 		})
 		// Configmap volume propagation can exceed 60s (kubelet sync + cache TTL).
@@ -175,10 +194,16 @@ func TestEgressNetworkPolicy(t *testing.T) {
 	require.NoError(t, err)
 	agentName := "e2e-gov-egress-agent"
 	require.NoError(t, f.CreateHarnessAgent(ctx, agentName, llmURL, &agentv1alpha1.HarnessSpec{}))
-	var a agentv1alpha1.ManagedAgent
-	require.NoError(t, f.Client.Get(ctx, types.NamespacedName{Name: agentName, Namespace: f.Namespace}, &a))
-	a.Labels = map[string]string{"e2e-tier": "egress"}
-	require.NoError(t, f.Client.Update(ctx, &a))
+	cleanupMockDeployment(t, "e2e-gov-egress-llm")
+	cleanupAgent(t, agentName)
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var a agentv1alpha1.ManagedAgent
+		if err := f.Client.Get(ctx, types.NamespacedName{Name: agentName, Namespace: f.Namespace}, &a); err != nil {
+			return err
+		}
+		a.Labels = map[string]string{"e2e-tier": "egress"}
+		return f.Client.Update(ctx, &a)
+	}))
 	pol := &agentv1alpha1.AgentPolicy{
 		Name: "e2e-gov-egress", Namespace: f.Namespace,
 		Spec: agentv1alpha1.AgentPolicySpec{
@@ -205,6 +230,7 @@ func TestEgressNetworkPolicy(t *testing.T) {
 
 	// The selector matches a live operator-provisioned harness pod.
 	require.NoError(t, f.CreateBareEnvironment(ctx, "e2e-gov-egress-env"))
+	cleanupEnv(t, "e2e-gov-egress-env")
 	sessName := "e2e-gov-egress-sess"
 	require.NoError(t, f.CreateEventSession(ctx, sessName, agentName, "e2e-gov-egress-env"))
 	t.Cleanup(func() { cleanupSession(t, sessName) })

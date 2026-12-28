@@ -243,6 +243,9 @@ func TestEventRedactionAndOffload(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.CreateHarnessAgent(ctx, "e2e-ev-redact-agent", llmURL, &agentv1alpha1.HarnessSpec{}))
 	require.NoError(t, f.CreateBareEnvironment(ctx, "e2e-ev-redact-env"))
+	cleanupMockDeployment(t, "e2e-ev-redact-llm")
+	cleanupAgent(t, "e2e-ev-redact-agent")
+	cleanupEnv(t, "e2e-ev-redact-env")
 	base, err := f.EventAPIBaseURL(ctx)
 	require.NoError(t, err)
 	sessName := "e2e-ev-redact-sess"
@@ -295,6 +298,9 @@ func TestEventCursorPagination(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.CreateHarnessAgent(ctx, "e2e-ev-page-agent", llmURL, &agentv1alpha1.HarnessSpec{}))
 	require.NoError(t, f.CreateBareEnvironment(ctx, "e2e-ev-page-env"))
+	cleanupMockDeployment(t, "e2e-ev-page-llm")
+	cleanupAgent(t, "e2e-ev-page-agent")
+	cleanupEnv(t, "e2e-ev-page-env")
 	base, err := f.EventAPIBaseURL(ctx)
 	require.NoError(t, err)
 	sessName := "e2e-ev-page-sess"

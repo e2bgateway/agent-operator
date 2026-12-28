@@ -24,6 +24,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 	"github.com/e2bgateway/agent-operator/pkg/events"
@@ -36,11 +37,18 @@ func TestSessionIdleAutoPause(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.CreateHarnessAgent(ctx, "e2e-lc-idle-agent", llmURL, &agentv1alpha1.HarnessSpec{}))
 	require.NoError(t, f.CreateBareEnvironment(ctx, "e2e-lc-idle-env"))
+	cleanupMockDeployment(t, "e2e-lc-idle-llm")
+	cleanupAgent(t, "e2e-lc-idle-agent")
+	cleanupEnv(t, "e2e-lc-idle-env")
 	// Env-level idle 60s: the session-level 5s below must win over it.
-	var env agentv1alpha1.AgentEnvironment
-	require.NoError(t, f.Client.Get(ctx, types.NamespacedName{Name: "e2e-lc-idle-env", Namespace: f.Namespace}, &env))
-	env.Spec.Lifecycle = &agentv1alpha1.EnvironmentLifecycle{IdleTimeoutSeconds: new(int64(60))}
-	require.NoError(t, f.Client.Update(ctx, &env))
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var env agentv1alpha1.AgentEnvironment
+		if err := f.Client.Get(ctx, types.NamespacedName{Name: "e2e-lc-idle-env", Namespace: f.Namespace}, &env); err != nil {
+			return err
+		}
+		env.Spec.Lifecycle = &agentv1alpha1.EnvironmentLifecycle{IdleTimeoutSeconds: new(int64(60))}
+		return f.Client.Update(ctx, &env)
+	}))
 	base, err := f.EventAPIBaseURL(ctx)
 	require.NoError(t, err)
 
@@ -92,10 +100,15 @@ func TestSessionIdleAutoPause(t *testing.T) {
 	t.Run("AgentSessionDefaults", func(t *testing.T) {
 		agentName := "e2e-lc-idle-defaults"
 		require.NoError(t, f.CreateHarnessAgent(ctx, agentName, llmURL, &agentv1alpha1.HarnessSpec{}))
-		var a agentv1alpha1.ManagedAgent
-		require.NoError(t, f.Client.Get(ctx, types.NamespacedName{Name: agentName, Namespace: f.Namespace}, &a))
-		a.Spec.SessionDefaults = &agentv1alpha1.SessionDefaults{IdleTimeoutSeconds: new(int64(5))}
-		require.NoError(t, f.Client.Update(ctx, &a))
+		cleanupAgent(t, agentName)
+		require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			var a agentv1alpha1.ManagedAgent
+			if err := f.Client.Get(ctx, types.NamespacedName{Name: agentName, Namespace: f.Namespace}, &a); err != nil {
+				return err
+			}
+			a.Spec.SessionDefaults = &agentv1alpha1.SessionDefaults{IdleTimeoutSeconds: new(int64(5))}
+			return f.Client.Update(ctx, &a)
+		}))
 		sessName := "e2e-lc-idle-defaults-sess"
 		// No session-level idle: agent defaults (5s) beat env lifecycle (60s).
 		require.NoError(t, f.CreateEventSession(ctx, sessName, agentName, "e2e-lc-idle-env"))
@@ -111,10 +124,15 @@ func TestSessionIdleAutoPause(t *testing.T) {
 	t.Run("EnvironmentLifecycle", func(t *testing.T) {
 		envName := "e2e-lc-idle-envlc"
 		require.NoError(t, f.CreateBareEnvironment(ctx, envName))
-		var env agentv1alpha1.AgentEnvironment
-		require.NoError(t, f.Client.Get(ctx, types.NamespacedName{Name: envName, Namespace: f.Namespace}, &env))
-		env.Spec.Lifecycle = &agentv1alpha1.EnvironmentLifecycle{IdleTimeoutSeconds: new(int64(5))}
-		require.NoError(t, f.Client.Update(ctx, &env))
+		cleanupEnv(t, envName)
+		require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			var env agentv1alpha1.AgentEnvironment
+			if err := f.Client.Get(ctx, types.NamespacedName{Name: envName, Namespace: f.Namespace}, &env); err != nil {
+				return err
+			}
+			env.Spec.Lifecycle = &agentv1alpha1.EnvironmentLifecycle{IdleTimeoutSeconds: new(int64(5))}
+			return f.Client.Update(ctx, &env)
+		}))
 		sessName := "e2e-lc-idle-envlc-sess"
 		require.NoError(t, f.CreateEventSession(ctx, sessName, "e2e-lc-idle-agent", envName))
 		t.Cleanup(func() { cleanupSession(t, sessName) })
@@ -134,6 +152,9 @@ func TestSessionExecutionGates(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.CreateHarnessAgent(ctx, "e2e-lc-gates-agent", llmURL, &agentv1alpha1.HarnessSpec{}))
 	require.NoError(t, f.CreateBareEnvironment(ctx, "e2e-lc-gates-env"))
+	cleanupMockDeployment(t, "e2e-lc-gates-llm")
+	cleanupAgent(t, "e2e-lc-gates-agent")
+	cleanupEnv(t, "e2e-lc-gates-env")
 
 	t.Run("AutoStartFalse", func(t *testing.T) {
 		sessName := "e2e-lc-gates-autostart"
@@ -192,6 +213,9 @@ func TestSessionCancelled(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.CreateHarnessAgent(ctx, "e2e-lc-cancel-agent", llmURL, &agentv1alpha1.HarnessSpec{}))
 	require.NoError(t, f.CreateBareEnvironment(ctx, "e2e-lc-cancel-env"))
+	cleanupMockDeployment(t, "e2e-lc-cancel-llm")
+	cleanupAgent(t, "e2e-lc-cancel-agent")
+	cleanupEnv(t, "e2e-lc-cancel-env")
 	base, err := f.EventAPIBaseURL(ctx)
 	require.NoError(t, err)
 
@@ -232,6 +256,7 @@ func TestSessionCancelled(t *testing.T) {
 func TestSessionExpiryAndCleanup(t *testing.T) {
 	ctx := context.Background()
 	require.NoError(t, f.CreateSandboxTemplate(ctx, "e2e-lc-exp-tmpl"))
+	cleanupTemplate(t, "e2e-lc-exp-tmpl")
 	base, err := f.EventAPIBaseURL(ctx)
 	require.NoError(t, err)
 	for _, policy := range []string{"delete", "retain"} {
@@ -243,6 +268,7 @@ func TestSessionExpiryAndCleanup(t *testing.T) {
 					CleanupPolicy:      policy,
 				}
 			}))
+			cleanupEnv(t, envName)
 			sessName := "e2e-lc-exp-" + policy + "-sess"
 			require.NoError(t, f.CreateEventSession(ctx, sessName, "demo", envName))
 			sess, err := f.WaitForSessionPhase(ctx, sessName, agentv1alpha1.SessionPhaseRunning, 5*time.Minute)
@@ -288,6 +314,9 @@ func TestSessionRetentionSweep(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.CreateHarnessAgent(ctx, "e2e-lc-ret-agent", llmURL, &agentv1alpha1.HarnessSpec{}))
 	require.NoError(t, f.CreateBareEnvironment(ctx, "e2e-lc-ret-env"))
+	cleanupMockDeployment(t, "e2e-lc-ret-llm")
+	cleanupAgent(t, "e2e-lc-ret-agent")
+	cleanupEnv(t, "e2e-lc-ret-env")
 	base, err := f.EventAPIBaseURL(ctx)
 	require.NoError(t, err)
 	sessName := "e2e-lc-ret-sess"

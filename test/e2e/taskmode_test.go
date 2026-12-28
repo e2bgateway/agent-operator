@@ -40,6 +40,13 @@ func TestCreateSessionTask(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.CreateHarnessAgent(ctx, "e2e-tm-cs-agent", llmURL, &agentv1alpha1.HarnessSpec{}))
 	require.NoError(t, f.CreateBareEnvironment(ctx, "e2e-tm-cs-env"))
+	// One-turn agent shared by PairedWakeDedup and SyncCreateSession: created
+	// here (not in a subtest) so it outlives the first subtest's cleanup.
+	require.NoError(t, f.CreateHarnessAgent(ctx, "e2e-tm-cs-oneturn", llmURL, &agentv1alpha1.HarnessSpec{MaxTurns: new(int32(1))}))
+	cleanupMockDeployment(t, "e2e-tm-cs-llm")
+	cleanupAgent(t, "e2e-tm-cs-agent")
+	cleanupAgent(t, "e2e-tm-cs-oneturn")
+	cleanupEnv(t, "e2e-tm-cs-env")
 	base, err := f.EventAPIBaseURL(ctx)
 	require.NoError(t, err)
 	envRef := func(tk *agentv1alpha1.AgentTask) {
@@ -102,8 +109,7 @@ func TestCreateSessionTask(t *testing.T) {
 		require.Contains(t, c.Message, "session reuse mismatch")
 	})
 	t.Run("PairedWakeDedup", func(t *testing.T) {
-		agentName := "e2e-tm-cs-oneturn"
-		require.NoError(t, f.CreateHarnessAgent(ctx, agentName, llmURL, &agentv1alpha1.HarnessSpec{MaxTurns: new(int32(1))}))
+		agentName := "e2e-tm-cs-oneturn" // created in the parent scope
 		taskName := "e2e-tm-cs-oneturn-task"
 		sessName := taskName + "-sess"
 		t.Cleanup(func() { cleanupSession(t, sessName) })
@@ -198,6 +204,8 @@ func TestSyncWaitTimeout(t *testing.T) {
 	// A sync session on the legacy demo agent: nobody ever answers.
 	require.NoError(t, f.CreateSandboxTemplate(ctx, "e2e-tm-sync-tmpl"))
 	require.NoError(t, f.CreateEnvironment(ctx, "e2e-tm-sync-env", "e2e-tm-sync-tmpl"))
+	cleanupTemplate(t, "e2e-tm-sync-tmpl")
+	cleanupEnv(t, "e2e-tm-sync-env")
 	sessName := "e2e-tm-sync-sess"
 	require.NoError(t, f.CreateEventSession(ctx, sessName, "demo", "e2e-tm-sync-env", func(s *agentv1alpha1.AgentSession) {
 		s.Spec.Execution.Mode = "sync"
@@ -243,6 +251,9 @@ func TestCallbackFailure(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, f.CreateHarnessAgent(ctx, "e2e-tm-cb-agent", llmURL, &agentv1alpha1.HarnessSpec{}))
 		require.NoError(t, f.CreateBareEnvironment(ctx, "e2e-tm-cb-env"))
+		cleanupMockDeployment(t, "e2e-tm-cb-llm")
+		cleanupAgent(t, "e2e-tm-cb-agent")
+		cleanupEnv(t, "e2e-tm-cb-env")
 		sessName := "e2e-tm-cb-sess"
 		require.NoError(t, f.CreateEventSession(ctx, sessName, "e2e-tm-cb-agent", "e2e-tm-cb-env", func(s *agentv1alpha1.AgentSession) {
 			s.Spec.Callback = &agentv1alpha1.SessionCallback{URL: cbURL}
