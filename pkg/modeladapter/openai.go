@@ -65,6 +65,7 @@ func (c *OpenAIClient) Complete(ctx context.Context, req Request) (Response, err
 		Choices []struct {
 			Message struct {
 				Content   string `json:"content"`
+				Refusal   string `json:"refusal"`
 				ToolCalls []struct {
 					ID       string `json:"id"`
 					Function struct {
@@ -85,6 +86,9 @@ func (c *OpenAIClient) Complete(ctx context.Context, req Request) (Response, err
 	r := Response{InputTokens: out.Usage.PromptTokens, OutputTokens: out.Usage.CompletionTokens}
 	if len(out.Choices) > 0 {
 		r.Text = out.Choices[0].Message.Content
+		if r.Text == "" {
+			r.Text = out.Choices[0].Message.Refusal // refused: content null, text in refusal
+		}
 		for _, tc := range out.Choices[0].Message.ToolCalls {
 			args := tc.Function.Arguments
 			if args == "" {
@@ -97,8 +101,8 @@ func (c *OpenAIClient) Complete(ctx context.Context, req Request) (Response, err
 }
 
 // CompleteStream posts a stream:true chat-completions request, invokes
-// onDelta for each content chunk (a callback error aborts the call) and
-// aggregates the response as Complete does; EOF before [DONE] is an error.
+// onDelta for each content/refusal chunk (a callback error aborts the call)
+// and aggregates the response as Complete does; EOF before [DONE] is an error.
 func (c *OpenAIClient) CompleteStream(ctx context.Context, req Request, onDelta func(Delta) error) (Response, error) {
 	body, err := c.requestBody(req)
 	if err != nil {
@@ -217,8 +221,8 @@ func openAIMessages(system string, msgs []Message) []map[string]any {
 	return out
 }
 
-// parseOpenAISSE consumes chat.completion.chunk SSE: content deltas emit,
-// tool_calls accumulate by index, usage lands in the final chunk; error
+// parseOpenAISSE consumes chat.completion.chunk SSE: content/refusal deltas
+// emit, tool_calls accumulate by index, usage lands in the final chunk; error
 // chunks and EOF before [DONE] abort (partial text is not a response).
 func parseOpenAISSE(r io.Reader, onDelta func(Delta) error) (Response, error) {
 	var text strings.Builder
@@ -242,6 +246,7 @@ func parseOpenAISSE(r io.Reader, onDelta func(Delta) error) (Response, error) {
 			Choices []struct {
 				Delta struct {
 					Content   string `json:"content"`
+					Refusal   string `json:"refusal"`
 					ToolCalls []struct {
 						Index    int    `json:"index"`
 						ID       string `json:"id"`
@@ -279,6 +284,15 @@ func parseOpenAISSE(r io.Reader, onDelta func(Delta) error) (Response, error) {
 			text.WriteString(d.Content)
 			if onDelta != nil {
 				if err := onDelta(Delta{Kind: "text", Text: d.Content}); err != nil {
+					return Response{}, err
+				}
+			}
+		}
+		// Refusal chunks carry the text when content is null; emit like content.
+		if d.Refusal != "" {
+			text.WriteString(d.Refusal)
+			if onDelta != nil {
+				if err := onDelta(Delta{Kind: "text", Text: d.Refusal}); err != nil {
 					return Response{}, err
 				}
 			}

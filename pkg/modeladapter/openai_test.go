@@ -130,6 +130,67 @@ func TestOpenAIStreamUsageOnlyChunk(t *testing.T) {
 	require.Equal(t, int64(3), resp.OutputTokens)
 }
 
+// A refused request carries content:null and the text in refusal; both
+// call paths must surface it as the response text (stream: per-chunk deltas).
+func TestOpenAIRefusal(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Accept") == "text/event-stream" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"I can't \"}}]}\n\n"+
+				"data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"help with that.\"}}]}\n\n"+
+				"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":4}}\n\n"+
+				"data: [DONE]\n\n")
+			return
+		}
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":null,"refusal":"I can't help with that."}}],"usage":{"prompt_tokens":5,"completion_tokens":4}}`)
+	}))
+	t.Cleanup(srv.Close)
+	c := &OpenAIClient{Endpoint: srv.URL, Model: "gpt-test"}
+	req := Request{Messages: []Message{{Role: "user", Content: "hi"}}}
+
+	resp, err := c.Complete(context.Background(), req)
+	require.NoError(t, err)
+	require.Equal(t, "I can't help with that.", resp.Text)
+	require.Equal(t, int64(5), resp.InputTokens)
+	require.Equal(t, int64(4), resp.OutputTokens)
+
+	var deltas []string
+	resp, err = c.CompleteStream(context.Background(), req, func(d Delta) error {
+		deltas = append(deltas, d.Text)
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, "I can't help with that.", resp.Text)
+	require.Equal(t, []string{"I can't ", "help with that."}, deltas)
+	require.Equal(t, int64(5), resp.InputTokens)
+	require.Equal(t, int64(4), resp.OutputTokens)
+}
+
+// Non-empty content wins over refusal (unary); stream deltas accumulate in
+// order, content before refusal within a chunk.
+func TestOpenAIContentWinsOverRefusal(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Accept") == "text/event-stream" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\",\"refusal\":\"no\"}}]}\n\n"+
+				"data: [DONE]\n\n")
+			return
+		}
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok","refusal":"no"}}]}`)
+	}))
+	t.Cleanup(srv.Close)
+	c := &OpenAIClient{Endpoint: srv.URL, Model: "gpt-test"}
+	req := Request{Messages: []Message{{Role: "user", Content: "hi"}}}
+
+	resp, err := c.Complete(context.Background(), req)
+	require.NoError(t, err)
+	require.Equal(t, "ok", resp.Text)
+
+	resp, err = c.CompleteStream(context.Background(), req, nil)
+	require.NoError(t, err)
+	require.Equal(t, "okno", resp.Text) // both deltas accumulate, content first
+}
+
 // A stream that ends without data: [DONE] is truncated, not a response.
 func TestOpenAIStreamEOFBeforeDone(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
