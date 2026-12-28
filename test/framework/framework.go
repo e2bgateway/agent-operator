@@ -161,7 +161,7 @@ func (f *Framework) WaitForTaskPhase(ctx context.Context, name, phase string, ti
 	return &out, nil
 }
 
-func (f *Framework) CreateTask(ctx context.Context, name, agentName string, input []byte, sessionRef string) error {
+func (f *Framework) CreateTask(ctx context.Context, name, agentName string, input []byte, sessionRef string, mutate ...func(*agentv1alpha1.AgentTask)) error {
 	t := &agentv1alpha1.AgentTask{
 		Name: name, Namespace: f.Namespace,
 		Spec: agentv1alpha1.AgentTaskSpec{
@@ -171,6 +171,9 @@ func (f *Framework) CreateTask(ctx context.Context, name, agentName string, inpu
 	}
 	if sessionRef != "" {
 		t.Spec.SessionRef = &corev1.LocalObjectReference{Name: sessionRef}
+	}
+	for _, m := range mutate {
+		m(t)
 	}
 	err := f.Client.Create(ctx, t)
 	if apierrors.IsAlreadyExists(err) {
@@ -380,7 +383,7 @@ func (f *Framework) SandboxExists(ctx context.Context, name, taskName string) er
 // CreateEnvironment creates an AgentEnvironment referencing templateName with
 // an egress boundary (allowedCIDRs 0.0.0.0/0) so the <env>-egress NetworkPolicy
 // is rendered — the kind-level Pod-label/NP assertion needs the NP to exist.
-func (f *Framework) CreateEnvironment(ctx context.Context, name, templateName string) error {
+func (f *Framework) CreateEnvironment(ctx context.Context, name, templateName string, mutate ...func(*agentv1alpha1.AgentEnvironment)) error {
 	env := &agentv1alpha1.AgentEnvironment{
 		Name: name, Namespace: f.Namespace,
 		Spec: agentv1alpha1.AgentEnvironmentSpec{
@@ -389,6 +392,9 @@ func (f *Framework) CreateEnvironment(ctx context.Context, name, templateName st
 			},
 			Network: &agentv1alpha1.EnvironmentNetwork{AllowedCIDRs: []string{"0.0.0.0/0"}},
 		},
+	}
+	for _, m := range mutate {
+		m(env)
 	}
 	err := f.Client.Create(ctx, env)
 	if apierrors.IsAlreadyExists(err) {
@@ -475,6 +481,26 @@ func (f *Framework) CreateAppendTask(ctx context.Context, name, agentName, sessi
 			Input:      runtime.RawExtension{Raw: input},
 			Execution:  &agentv1alpha1.TaskExecution{Mode: "append-to-session"},
 		},
+	}
+	err := f.Client.Create(ctx, t)
+	if apierrors.IsAlreadyExists(err) {
+		return nil
+	}
+	return err
+}
+
+// CreateSessionTask creates a create-session mode task (CEL forbids sessionRef).
+func (f *Framework) CreateSessionTask(ctx context.Context, name, agentName string, input []byte, mutate ...func(*agentv1alpha1.AgentTask)) error {
+	t := &agentv1alpha1.AgentTask{
+		Name: name, Namespace: f.Namespace,
+		Spec: agentv1alpha1.AgentTaskSpec{
+			AgentRef:  corev1.LocalObjectReference{Name: agentName},
+			Input:     runtime.RawExtension{Raw: input},
+			Execution: &agentv1alpha1.TaskExecution{Mode: "create-session"},
+		},
+	}
+	for _, m := range mutate {
+		m(t)
 	}
 	err := f.Client.Create(ctx, t)
 	if apierrors.IsAlreadyExists(err) {
@@ -747,6 +773,13 @@ func (f *Framework) PostEvent(ctx context.Context, base, sessionID string, req E
 // GetEvents lists events via GET /v1/sessions/{session}/events. An optional
 // visibility ("user"/"internal"/"all") overrides the API's user-only default.
 func (f *Framework) GetEvents(ctx context.Context, base, sessionID string, afterSequence int64, limit int, visibility ...string) ([]events.Event, error) {
+	evs, _, err := f.GetEventsPage(ctx, base, sessionID, afterSequence, limit, visibility...)
+	return evs, err
+}
+
+// GetEventsPage is GetEvents plus the server's nextAfterSequence pagination
+// cursor (0 when the server omits it, i.e. end of stream).
+func (f *Framework) GetEventsPage(ctx context.Context, base, sessionID string, afterSequence int64, limit int, visibility ...string) ([]events.Event, int64, error) {
 	q := url.Values{}
 	if afterSequence > 0 {
 		q.Set("afterSequence", fmt.Sprintf("%d", afterSequence))
@@ -759,24 +792,25 @@ func (f *Framework) GetEvents(ctx context.Context, base, sessionID string, after
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, f.eventURL(base, sessionID, "/events", q), nil)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	resp, err := http.DefaultClient.Do(httpReq)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("GET events: status %d: %s", resp.StatusCode, string(msg))
+		return nil, 0, fmt.Errorf("GET events: status %d: %s", resp.StatusCode, string(msg))
 	}
 	var out struct {
-		Events []events.Event `json:"events"`
+		Events            []events.Event `json:"events"`
+		NextAfterSequence int64          `json:"nextAfterSequence"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return out.Events, nil
+	return out.Events, out.NextAfterSequence, nil
 }
 
 // GetEvent fetches one event via GET /v1/sessions/{session}/events/{eventId}.
@@ -796,6 +830,28 @@ func (f *Framework) GetEvent(ctx context.Context, base, sessionID, eventID strin
 		return nil, fmt.Errorf("GET event: status %d: %s", resp.StatusCode, string(msg))
 	}
 	var out events.Event
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// GetCheckpoint fetches the latest lifecycle checkpoint via GET /checkpoint.
+func (f *Framework) GetCheckpoint(ctx context.Context, base, sessionID string) (*events.Checkpoint, error) {
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, f.eventURL(base, sessionID, "/checkpoint", nil), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := http.DefaultClient.Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("GET checkpoint: status %d: %s", resp.StatusCode, string(msg))
+	}
+	var out events.Checkpoint
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, err
 	}
