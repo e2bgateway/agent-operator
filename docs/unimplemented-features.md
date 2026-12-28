@@ -110,7 +110,7 @@ additive.
 
 | Field | State |
 | --- | --- |
-| `ManagedAgent.spec.harness` (incl. `harness.ref`) | image/maxTurns/maxDurationSeconds wired (per-session harness Pods, `pkg/harnessctrl`); context.checkpointEveryTurns + recovery (enabled/maxAttempts/backoff) + streaming (enabled/protocol, default enabled/sse) rendered and honored; context.compaction (automatic/manual/off, default automatic) wired; `ref` resolves a same-namespace AgentHarness (inline fields override field by field) |
+| `ManagedAgent.spec.harness` (incl. `harness.ref`) | image/maxTurns/maxDurationSeconds wired (per-session harness Pods, `pkg/harnessctrl`); context.checkpointEveryTurns + recovery (enabled/maxAttempts/backoff) + streaming (enabled/protocol, render defaults enabled/sse) rendered and honored; context.compaction (automatic/manual/off, render default automatic) wired; `ref` resolves a same-namespace AgentHarness (inline fields override field by field) |
 | `AgentHarness.status.observedGeneration` | reserved — the new kind's spec is read by `harness.ref` resolution, but no controller writes its status yet |
 | `ManagedAgent.spec.systemPromptRef` | reserved — config rendering reads only `spec.systemPrompt` |
 | `ManagedAgent.spec.quotaRef` | recorded for governance; admission always reads the namespace's `default` AgentQuota |

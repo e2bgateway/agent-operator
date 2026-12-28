@@ -212,6 +212,106 @@ func TestBuildConfigRendersCompaction(t *testing.T) {
 	assert.Empty(t, cfg.Harness.Compaction)
 }
 
+// Unset subfields of a PRESENT context/recovery/streaming object take the
+// schema fallbacks at render time (after ref merge); explicit values win.
+func TestBuildConfigSubfieldRenderDefaults(t *testing.T) {
+	a := testAgent()
+	a.Spec.Harness.Context = &agentv1alpha1.HarnessContext{CheckpointEveryTurns: new(int32(2))}
+	a.Spec.Harness.Recovery = &agentv1alpha1.HarnessRecovery{MaxAttempts: new(int32(7))}
+	a.Spec.Harness.Streaming = &agentv1alpha1.HarnessStreaming{}
+	cfg, err := BuildConfig(a, nil, RenderOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "automatic", cfg.Harness.Compaction)
+	assert.Equal(t, int32(2), cfg.Harness.CheckpointEveryTurns)
+	require.NotNil(t, cfg.Harness.Recovery.Enabled)
+	assert.True(t, *cfg.Harness.Recovery.Enabled)
+	assert.Equal(t, int32(7), cfg.Harness.Recovery.MaxAttempts)
+	assert.Equal(t, "exponential", cfg.Harness.Recovery.Backoff)
+	require.NotNil(t, cfg.Harness.Streaming.Enabled)
+	assert.True(t, *cfg.Harness.Streaming.Enabled)
+	assert.Equal(t, "sse", cfg.Harness.Streaming.Protocol)
+}
+
+// The reference-free rendered config is pinned byte-for-byte: the legacy
+// admission-defaulted shape and the presence-preserving shape (fallbacks
+// applied at render) must produce identical bytes.
+func TestBuildConfigLegacyRenderByteIdentical(t *testing.T) {
+	const golden = `harness:
+  checkpointEveryTurns: 2
+  compaction: automatic
+  maxDurationSeconds: 60
+  maxTurns: 3
+  recovery:
+    backoff: exponential
+    enabled: true
+    maxAttempts: 5
+  streaming:
+    enabled: true
+    protocol: sse
+model:
+  endpoint: http://llm:8000
+  name: test-model
+  parameters:
+    maxOutputTokens: 256
+    temperature: "0.2"
+  provider: anthropic
+systemPrompt: You are helpful.
+`
+	every := int32(2)
+	defaulted := testAgent()
+	defaulted.Spec.Harness.Context = &agentv1alpha1.HarnessContext{Compaction: "automatic", CheckpointEveryTurns: &every}
+	defaulted.Spec.Harness.Recovery = &agentv1alpha1.HarnessRecovery{Enabled: new(true), MaxAttempts: new(int32(5)), Backoff: "exponential"}
+	defaulted.Spec.Harness.Streaming = &agentv1alpha1.HarnessStreaming{Enabled: new(true), Protocol: "sse"}
+
+	presence := testAgent()
+	presence.Spec.Harness.Context = &agentv1alpha1.HarnessContext{CheckpointEveryTurns: &every}
+	presence.Spec.Harness.Recovery = &agentv1alpha1.HarnessRecovery{}
+	presence.Spec.Harness.Streaming = &agentv1alpha1.HarnessStreaming{}
+
+	for _, tc := range []struct {
+		name string
+		a    *agentv1alpha1.ManagedAgent
+	}{
+		{"admission-defaulted", defaulted},
+		{"presence-preserving", presence},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := BuildConfig(tc.a, nil, RenderOptions{})
+			require.NoError(t, err)
+			data, err := yaml.Marshal(cfg)
+			require.NoError(t, err)
+			assert.Equal(t, golden, string(data))
+		})
+	}
+}
+
+// After resolveHarness, unset inline subfields inherit the ref and only
+// still-unset values take the render defaults; explicit inline values win.
+func TestBuildConfigMergedRefInheritance(t *testing.T) {
+	ref := &agentv1alpha1.AgentHarnessSpec{
+		Context:   &agentv1alpha1.HarnessContext{Compaction: "off", CheckpointEveryTurns: new(int32(4))},
+		Recovery:  &agentv1alpha1.HarnessRecovery{Enabled: new(false), MaxAttempts: new(int32(2)), Backoff: "linear"},
+		Streaming: &agentv1alpha1.HarnessStreaming{Enabled: new(false)},
+	}
+	inline := &agentv1alpha1.HarnessSpec{
+		Context:  &agentv1alpha1.HarnessContext{CheckpointEveryTurns: new(int32(2))},
+		Recovery: &agentv1alpha1.HarnessRecovery{MaxAttempts: new(int32(7))},
+	}
+	a := testAgent()
+	a.Spec.Harness = resolveHarness(inline, ref)
+	cfg, err := BuildConfig(a, nil, RenderOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "off", cfg.Harness.Compaction)              // ref inherited
+	assert.Equal(t, int32(2), cfg.Harness.CheckpointEveryTurns) // inline wins
+	require.NotNil(t, cfg.Harness.Recovery.Enabled)
+	assert.False(t, *cfg.Harness.Recovery.Enabled)              // ref inherited
+	assert.Equal(t, int32(7), cfg.Harness.Recovery.MaxAttempts) // inline wins
+	assert.Equal(t, "linear", cfg.Harness.Recovery.Backoff)     // ref inherited
+	require.NotNil(t, cfg.Harness.Streaming.Enabled)
+	assert.False(t, *cfg.Harness.Streaming.Enabled)        // ref inherited
+	assert.Equal(t, "sse", cfg.Harness.Streaming.Protocol) // render default fills the ref gap
+}
+
 func TestBuildPodShape(t *testing.T) {
 	a := testAgent()
 	s := testSession()

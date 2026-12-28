@@ -1524,11 +1524,13 @@ image (`EventAPIDisabled` / `HarnessRefNotFound` / `ImageNotConfigured` /
 harness definition carrying the inline harness shape minus `ref`. The
 merged spec feeds image selection and config rendering: inline fields win
 field by field, nested context/recovery/streaming subfields too; the merge
-never mutates the cached agent (config renders from a DeepCopy). Inline
-`context.compaction` defaults to `automatic` (CRD defaulting), so an inline
-context object overrides the ref's compaction even when the user left it
-unset — to inherit the ref's value, omit the inline context object or set
-compaction explicitly. A missing target defers provisioning (log + 10s
+never mutates the cached agent (config renders from a DeepCopy). Unset
+inline subfields stay unset through admission (the shared
+context/recovery/streaming subfields carry no CRD defaults) and inherit the
+ref; the fallback defaults (compaction `automatic`, recovery
+enabled/maxAttempts 5/`exponential`, streaming enabled/`sse`) apply at config
+render AFTER the merge, only to present sub-objects — the reference-free
+rendered config stays byte-identical. A missing target defers provisioning (log + 10s
 requeue) and keeps any running Pod on its last good config; an AgentHarness
 watch re-reconciles the referencing agents' sessions on target
 creation/edits, so a target edit rolls the Pod like an inline change and

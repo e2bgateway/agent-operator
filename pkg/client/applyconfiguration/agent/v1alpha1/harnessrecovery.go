@@ -23,11 +23,14 @@ package v1alpha1
 //
 // HarnessRecovery configures harness restart recovery.
 type HarnessRecoveryApplyConfiguration struct {
-	// enabled gates checkpoint-based recovery after harness failure.
+	// enabled gates checkpoint-based recovery after harness failure; unset
+	// takes true at config render, after ref merge.
 	Enabled *bool `json:"enabled,omitempty"`
-	// maxAttempts bounds recovery retries.
+	// maxAttempts bounds recovery retries; unset takes 5 at config render,
+	// after ref merge.
 	MaxAttempts *int32 `json:"maxAttempts,omitempty"`
-	// backoff selects the retry backoff curve.
+	// backoff selects the retry backoff curve; unset takes exponential at
+	// config render, after ref merge.
 	Backoff *string `json:"backoff,omitempty"`
 }
 

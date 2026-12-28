@@ -23,7 +23,8 @@ package v1alpha1
 //
 // HarnessContext configures context-window management for the harness.
 type HarnessContextApplyConfiguration struct {
-	// compaction selects the context compaction strategy.
+	// compaction selects the context compaction strategy; unset takes
+	// automatic at config render, after ref merge.
 	Compaction *string `json:"compaction,omitempty"`
 	// checkpointEveryTurns sets the checkpoint cadence in model turns.
 	CheckpointEveryTurns *int32 `json:"checkpointEveryTurns,omitempty"`

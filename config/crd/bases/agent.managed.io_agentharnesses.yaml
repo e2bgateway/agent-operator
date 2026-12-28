@@ -55,8 +55,9 @@ spec:
                     minimum: 1
                     type: integer
                   compaction:
-                    default: automatic
-                    description: compaction selects the context compaction strategy.
+                    description: |-
+                      compaction selects the context compaction strategy; unset takes
+                      automatic at config render, after ref merge.
                     enum:
                     - automatic
                     - manual
@@ -81,20 +82,22 @@ spec:
                 description: recovery configures restart-from-checkpoint behavior.
                 properties:
                   backoff:
-                    default: exponential
-                    description: backoff selects the retry backoff curve.
+                    description: |-
+                      backoff selects the retry backoff curve; unset takes exponential at
+                      config render, after ref merge.
                     enum:
                     - exponential
                     - linear
                     type: string
                   enabled:
-                    default: true
-                    description: enabled gates checkpoint-based recovery after harness
-                      failure.
+                    description: |-
+                      enabled gates checkpoint-based recovery after harness failure; unset
+                      takes true at config render, after ref merge.
                     type: boolean
                   maxAttempts:
-                    default: 5
-                    description: maxAttempts bounds recovery retries.
+                    description: |-
+                      maxAttempts bounds recovery retries; unset takes 5 at config render,
+                      after ref merge.
                     format: int32
                     minimum: 1
                     type: integer
@@ -103,12 +106,14 @@ spec:
                 description: streaming configures progressive output events.
                 properties:
                   enabled:
-                    default: true
-                    description: enabled gates streaming output.
+                    description: |-
+                      enabled gates streaming output; unset takes true at config render,
+                      after ref merge.
                     type: boolean
                   protocol:
-                    default: sse
-                    description: protocol selects the stream protocol.
+                    description: |-
+                      protocol selects the stream protocol; unset takes sse at config
+                      render, after ref merge.
                     enum:
                     - sse
                     type: string

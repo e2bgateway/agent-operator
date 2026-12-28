@@ -122,6 +122,37 @@ func resolveHarness(inline *agentv1alpha1.HarnessSpec, ref *agentv1alpha1.AgentH
 	return out
 }
 
+// withRenderDefaults fills the harness subfield fallbacks on a copy of the
+// merged spec. Defaults apply only to PRESENT context/recovery/streaming
+// objects (the legacy CRD shape) and AFTER resolveHarness, so an unset
+// inline subfield inherits the ref instead of a schema default.
+func withRenderDefaults(h *agentv1alpha1.HarnessSpec) *agentv1alpha1.HarnessSpec {
+	out := h.DeepCopy()
+	if c := out.Context; c != nil && c.Compaction == "" {
+		c.Compaction = "automatic"
+	}
+	if r := out.Recovery; r != nil {
+		if r.Enabled == nil {
+			r.Enabled = new(true)
+		}
+		if r.MaxAttempts == nil {
+			r.MaxAttempts = new(int32(5))
+		}
+		if r.Backoff == "" {
+			r.Backoff = "exponential"
+		}
+	}
+	if s := out.Streaming; s != nil {
+		if s.Enabled == nil {
+			s.Enabled = new(true)
+		}
+		if s.Protocol == "" {
+			s.Protocol = "sse"
+		}
+	}
+	return out
+}
+
 // BuildConfig renders the harness Config contract from the agent and its
 // resolved tools. The model API key stays env-only, never in the file.
 func BuildConfig(a *agentv1alpha1.ManagedAgent, tools []*agentv1alpha1.AgentTool, opts RenderOptions) (harness.Config, error) {
@@ -142,6 +173,7 @@ func BuildConfig(a *agentv1alpha1.ManagedAgent, tools []*agentv1alpha1.AgentTool
 		}
 	}
 	if h := a.Spec.Harness; h != nil {
+		h = withRenderDefaults(h)
 		if h.MaxTurns != nil {
 			cfg.Harness.MaxTurns = *h.MaxTurns
 		}

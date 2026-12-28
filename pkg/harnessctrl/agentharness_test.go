@@ -72,6 +72,48 @@ func TestHarnessRefResolution(t *testing.T) {
 	require.Contains(t, cm.Data["config.yaml"], "maxTurns: 3") // inline wins
 }
 
+// API-server admission must preserve field presence: an inline context/
+// recovery object with ONE subfield set keeps the others unset, so the
+// merge inherits the ref's values and render defaults fill only the gaps.
+func TestHarnessRefSubfieldsInheritThroughAdmission(t *testing.T) {
+	skipWithoutEnvtest(t)
+	ah := &agentv1alpha1.AgentHarness{
+		Name: "hsub-base", Namespace: "default",
+		Spec: agentv1alpha1.AgentHarnessSpec{
+			Image:     "ghcr.io/e2bgateway/agent-harness:sub-v1",
+			Context:   &agentv1alpha1.HarnessContext{Compaction: "off", CheckpointEveryTurns: new(int32(4))},
+			Recovery:  &agentv1alpha1.HarnessRecovery{Enabled: new(false), MaxAttempts: new(int32(2)), Backoff: "linear"},
+			Streaming: &agentv1alpha1.HarnessStreaming{Enabled: new(false)},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, ah))
+	cleanup(t, ah)
+	s := fixture(t, "hsub", &agentv1alpha1.HarnessSpec{
+		Ref:      &corev1.LocalObjectReference{Name: "hsub-base"},
+		Context:  &agentv1alpha1.HarnessContext{CheckpointEveryTurns: new(int32(2))},
+		Recovery: &agentv1alpha1.HarnessRecovery{MaxAttempts: new(int32(7))},
+	})
+	// Read back through admission: unset inline subfields must stay unset.
+	var live agentv1alpha1.ManagedAgent
+	require.NoError(t, k8sClient.Get(ctx, types.NamespacedName{Name: "hsub-agent", Namespace: "default"}, &live))
+	require.Empty(t, live.Spec.Harness.Context.Compaction)
+	require.Nil(t, live.Spec.Harness.Recovery.Enabled)
+	require.Empty(t, live.Spec.Harness.Recovery.Backoff)
+
+	waitRunning(t, s.Name)
+	var cm corev1.ConfigMap
+	eventually(t, 30*time.Second, func() bool {
+		return k8sClient.Get(ctx, types.NamespacedName{Name: s.Name + "-harness-config", Namespace: "default"}, &cm) == nil
+	})
+	cfg := cm.Data["config.yaml"]
+	require.Contains(t, cfg, `compaction: "off"`)       // ref inherited, not defaulted automatic
+	require.Contains(t, cfg, "checkpointEveryTurns: 2") // inline wins
+	require.Contains(t, cfg, "maxAttempts: 7")          // inline wins
+	require.Contains(t, cfg, "backoff: linear")         // ref inherited
+	require.Contains(t, cfg, "enabled: false")          // recovery + streaming inherit the ref
+	require.Contains(t, cfg, "protocol: sse")           // render default fills the ref gap
+}
+
 // A missing ref target defers provisioning (no Pod) until it appears.
 func TestHarnessRefMissingDefersPod(t *testing.T) {
 	skipWithoutEnvtest(t)

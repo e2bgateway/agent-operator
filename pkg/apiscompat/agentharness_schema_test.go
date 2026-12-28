@@ -39,8 +39,8 @@ func schemaHarness(name string, spec map[string]any) *unstructured.Unstructured 
 }
 
 // TestAgentHarnessSchema covers AgentHarness acceptance/rejection: the
-// maxTurns minimum, the compaction enum and default, and the all-optional
-// spec shape.
+// maxTurns minimum, the compaction enum, subfield presence through
+// admission, and the all-optional spec shape.
 func TestAgentHarnessSchema(t *testing.T) {
 	skipWithoutEnvtest(t)
 	for _, tc := range []struct {
@@ -83,16 +83,29 @@ func TestAgentHarnessSchema(t *testing.T) {
 			},
 		},
 		{
-			Scenario: "compaction defaults to automatic when context present",
+			// Field presence is preserved through admission: unset subfields
+			// stay unset so the harness.ref merge can inherit them; the
+			// fallback defaults apply at config render (harnessctrl tests).
+			Scenario: "unset context/recovery/streaming subfields stay unset",
 			Build: func() *unstructured.Unstructured {
-				return schemaHarness("ctx-default", map[string]any{
-					"context": map[string]any{"checkpointEveryTurns": int64(4)},
+				return schemaHarness("ctx-presence", map[string]any{
+					"context":   map[string]any{"checkpointEveryTurns": int64(4)},
+					"recovery":  map[string]any{"maxAttempts": int64(3)},
+					"streaming": map[string]any{},
 				})
 			},
 			Check: func(t *testing.T, ah *unstructured.Unstructured) {
-				compaction, found, err := unstructured.NestedString(ah.Object, "spec", "context", "compaction")
-				if err != nil || !found || compaction != "automatic" {
-					t.Fatalf("context.compaction must default to automatic, got %q (found=%v, err=%v)", compaction, found, err)
+				for _, path := range [][]string{
+					{"spec", "context", "compaction"},
+					{"spec", "recovery", "enabled"},
+					{"spec", "recovery", "backoff"},
+					{"spec", "streaming", "enabled"},
+					{"spec", "streaming", "protocol"},
+				} {
+					_, found, err := unstructured.NestedFieldNoCopy(ah.Object, path...)
+					if err != nil || found {
+						t.Fatalf("%v must stay unset through admission (found=%v, err=%v)", path, found, err)
+					}
 				}
 			},
 		},

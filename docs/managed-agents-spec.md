@@ -48,7 +48,7 @@ phase/readyReplicas/currentRevision/conditions (incl. RuntimeReady).
 Wired: harness inline image/maxTurns/maxDurationSeconds (per-session
 harness Pods, `pkg/harnessctrl`), harness.context (compaction
 automatic/manual/off + checkpointEveryTurns), harness.recovery,
-harness.streaming (enabled/protocol, default enabled/sse), harness.ref
+harness.streaming (enabled/protocol, render defaults enabled/sse), harness.ref
 (same-namespace AgentHarness; inline fields override field by field),
 model.provider/parameters (harness config), status.harness, condition
 HarnessReady.
