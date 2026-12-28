@@ -1540,7 +1540,14 @@ enforcing policy against it (a disallowed image or invalidated loaded state
 drops the Pod); an AgentHarness watch re-reconciles the referencing agents'
 sessions on target creation/edits, so a target edit rolls the Pod like an
 inline change and refreshes HarnessReady. AgentHarness status is not written
-yet (`observedGeneration` reserved).
+yet (`observedGeneration` reserved). Security boundary: writing the
+referenced AgentHarness controls the image that runs with the referencing
+agent's harness identity (session ServiceAccount + projected model key +
+tool credentials), so restrict AgentHarness write RBAC to trusted principals
+and/or set `policy.harness.allowedImages` (an empty allowlist is
+unrestricted, same as base); an inline `spec.harness.image` avoids the
+inheritance. This is inherent to the ref delegation design, like
+runtimeRef/environmentRef.
 
 Governance gates the harness workload: `hard.harnessPods` counts active Pods
 labeled `app.kubernetes.io/name=agent-harness` (Succeeded/Failed excluded) and

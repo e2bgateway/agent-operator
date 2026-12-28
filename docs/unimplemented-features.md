@@ -286,6 +286,15 @@ Enforced quota counters today: `agents`, `concurrentTasks`, `tokensPerDay`
   removed (a patch/apply that drops them) — editing an unrelated field does
   not clear them. New objects preserve field presence, so unset subfields
   inherit the ref and take fallback defaults only at config render.
+- **AgentHarness write access controls the inherited harness image**: writing
+  a referenced AgentHarness (or recreating its name) selects the image that
+  runs with the referencing agent's harness identity — the session
+  ServiceAccount, projected model API key and tool credentials — without
+  needing write access to the ManagedAgent or read access to its Secrets.
+  Inherent to the ref delegation design (like runtimeRef/environmentRef).
+  Restrict AgentHarness write RBAC to trusted principals and/or set
+  `policy.harness.allowedImages` (an empty allowlist is unrestricted, same as
+  base); an inline `spec.harness.image` avoids the inheritance.
 - **A lost best-effort activity touch delays wake-on-task**: wake-on-task
   compares lastActiveTime against the pause boundary (lastPauseTime), so
   pre-pause activity never wakes a held non-resumable session and post-pause
