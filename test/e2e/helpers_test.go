@@ -34,8 +34,6 @@ var e2eSandboxGVK = schema.GroupVersionKind{Group: "agents.x-k8s.io", Version: "
 
 // cleanupSession deletes an AgentSession and waits for its harness pod to be
 // gone so later tests (QuotaHarnessPods) see zero lingering harness pods.
-//
-//nolint:unused // called by lifecycle tests added in later tasks of this plan.
 func cleanupSession(t *testing.T, name string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
