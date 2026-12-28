@@ -24,6 +24,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
@@ -146,5 +147,113 @@ func TestCreateSessionTask(t *testing.T) {
 		require.Equal(t, "create-session mock reply", out["assistantMessage"])
 		require.NotEmpty(t, out["assistantEventId"])
 		require.Equal(t, sessName, out["sessionName"])
+	})
+}
+
+func TestTaskTimeoutAndRetry(t *testing.T) {
+	ctx := context.Background()
+	t.Run("Timeout", func(t *testing.T) {
+		taskName := "e2e-tm-timeout"
+		require.NoError(t, f.CreateTask(ctx, taskName, "demo", []byte(`{"delayMs":60000}`), "", func(tk *agentv1alpha1.AgentTask) {
+			tk.Spec.TimeoutSeconds = new(int64(5))
+		}))
+		task, err := f.WaitForTaskPhase(ctx, taskName, agentv1alpha1.TaskPhaseTimeout, 2*time.Minute)
+		require.NoError(t, err)
+		require.NotNil(t, meta.FindStatusCondition(task.Status.Conditions, agentv1alpha1.ConditionTaskTimedOut))
+	})
+	t.Run("RetryBudget", func(t *testing.T) {
+		taskName := "e2e-tm-retry"
+		require.NoError(t, f.CreateTask(ctx, taskName, "demo", []byte(`{"fail":true}`), "", func(tk *agentv1alpha1.AgentTask) {
+			tk.Spec.Retry = agentv1alpha1.RetryPolicy{MaxRetries: new(int32(1)), BackoffSeconds: new(int64(1))}
+		}))
+		task, err := f.WaitForTaskPhase(ctx, taskName, agentv1alpha1.TaskPhaseFailed, 2*time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, int32(2), task.Status.Attempts) // maxRetries=1 ⇒ two runs
+		c := meta.FindStatusCondition(task.Status.Conditions, agentv1alpha1.ConditionTaskFailed)
+		require.NotNil(t, c)
+		require.Contains(t, c.Message, "injected failure")
+	})
+}
+
+func TestTaskCancelFinalizer(t *testing.T) {
+	ctx := context.Background()
+	taskName := "e2e-tm-cancel"
+	require.NoError(t, f.CreateTask(ctx, taskName, "demo", []byte(`{"delayMs":30000}`), ""))
+	_, err := f.WaitForTaskPhase(ctx, taskName, agentv1alpha1.TaskPhaseRunning, 2*time.Minute)
+	require.NoError(t, err)
+	var tk agentv1alpha1.AgentTask
+	require.NoError(t, f.Client.Get(ctx, types.NamespacedName{Name: taskName, Namespace: f.Namespace}, &tk))
+	require.Contains(t, tk.Finalizers, "agent.managed.io/task-cleanup")
+	require.NoError(t, f.Client.Delete(ctx, &tk))
+	// The finalizer only releases after the runtime cancel call; object gone
+	// means cancel was issued and the cleanup path completed.
+	require.Eventually(t, func() bool {
+		var gone agentv1alpha1.AgentTask
+		return apierrors.IsNotFound(f.Client.Get(ctx, types.NamespacedName{Name: taskName, Namespace: f.Namespace}, &gone))
+	}, 2*time.Minute, 2*time.Second)
+}
+
+func TestSyncWaitTimeout(t *testing.T) {
+	ctx := context.Background()
+	// A sync session on the legacy demo agent: nobody ever answers.
+	require.NoError(t, f.CreateSandboxTemplate(ctx, "e2e-tm-sync-tmpl"))
+	require.NoError(t, f.CreateEnvironment(ctx, "e2e-tm-sync-env", "e2e-tm-sync-tmpl"))
+	sessName := "e2e-tm-sync-sess"
+	require.NoError(t, f.CreateEventSession(ctx, sessName, "demo", "e2e-tm-sync-env", func(s *agentv1alpha1.AgentSession) {
+		s.Spec.Execution.Mode = "sync"
+	}))
+	t.Cleanup(func() { cleanupSession(t, sessName) })
+	_, err := f.WaitForSessionPhase(ctx, sessName, agentv1alpha1.SessionPhaseRunning, 5*time.Minute)
+	require.NoError(t, err)
+	require.NoError(t, f.CreateAppendTask(ctx, "e2e-tm-sync-task", "demo", sessName, []byte(`{"msg":"no one answers"}`)))
+	task, err := f.WaitForTaskPhase(ctx, "e2e-tm-sync-task", agentv1alpha1.TaskPhaseFailed, 3*time.Minute)
+	require.NoError(t, err)
+	c := meta.FindStatusCondition(task.Status.Conditions, agentv1alpha1.ConditionTaskFailed)
+	require.NotNil(t, c)
+	require.Contains(t, c.Message, "sync execution timed out")
+}
+
+func TestCallbackFailure(t *testing.T) {
+	ctx := context.Background()
+	// The session callback payload has no taskId: mock-runtime POST /tasks
+	// returns 400 → delivery fails.
+	cbURL := "http://demo.default.svc:8080/tasks"
+	t.Run("TaskCallback", func(t *testing.T) {
+		taskName := "e2e-tm-cb-task"
+		// The task callback payload carries taskId, so POST /tasks would 202;
+		// POST /healthz deterministically 405s (method-based mux).
+		require.NoError(t, f.CreateTask(ctx, taskName, "demo", []byte(`{"msg":"cb"}`), "", func(tk *agentv1alpha1.AgentTask) {
+			tk.Spec.Callback = &agentv1alpha1.CallbackSpec{URL: "http://demo.default.svc:8080/healthz"}
+		}))
+		_, err := f.WaitForTaskPhase(ctx, taskName, agentv1alpha1.TaskPhaseSucceeded, 2*time.Minute)
+		require.NoError(t, err)
+		// The callback condition lands after the Succeeded status write, so
+		// poll without WaitForTaskCondition's terminal-phase fail-fast.
+		require.Eventually(t, func() bool {
+			var tk agentv1alpha1.AgentTask
+			if err := f.Client.Get(ctx, types.NamespacedName{Name: taskName, Namespace: f.Namespace}, &tk); err != nil {
+				return false
+			}
+			c := meta.FindStatusCondition(tk.Status.Conditions, agentv1alpha1.ConditionCallbackFailed)
+			return c != nil && c.Status == metav1.ConditionTrue
+		}, 60*time.Second, 500*time.Millisecond)
+	})
+	t.Run("SessionCallback", func(t *testing.T) {
+		llmURL, err := f.CreateMockLLMDeployment(ctx, "e2e-tm-cb-llm", "callback mock reply")
+		require.NoError(t, err)
+		require.NoError(t, f.CreateHarnessAgent(ctx, "e2e-tm-cb-agent", llmURL, &agentv1alpha1.HarnessSpec{}))
+		require.NoError(t, f.CreateBareEnvironment(ctx, "e2e-tm-cb-env"))
+		sessName := "e2e-tm-cb-sess"
+		require.NoError(t, f.CreateEventSession(ctx, sessName, "e2e-tm-cb-agent", "e2e-tm-cb-env", func(s *agentv1alpha1.AgentSession) {
+			s.Spec.Callback = &agentv1alpha1.SessionCallback{URL: cbURL}
+		}))
+		t.Cleanup(func() { cleanupSession(t, sessName) })
+		_, err = f.WaitForSessionPhase(ctx, sessName, agentv1alpha1.SessionPhaseRunning, 3*time.Minute)
+		require.NoError(t, err)
+		require.NoError(t, f.SetSessionDesiredState(ctx, sessName, agentv1alpha1.DesiredStateCompleted))
+		_, err = f.WaitForSessionPhase(ctx, sessName, agentv1alpha1.SessionPhaseCompleted, 2*time.Minute)
+		require.NoError(t, err)
+		// Terminal callback retries every 30s while failing.
+		require.NoError(t, f.WaitForSessionCondition(ctx, sessName, agentv1alpha1.ConditionCallbackFailed, 90*time.Second))
 	})
 }
