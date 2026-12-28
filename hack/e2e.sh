@@ -5,11 +5,14 @@ CLUSTER=agent-e2e
 PF_PID=""
 cleanup() {
   if [ -n "$PF_PID" ]; then kill "$PF_PID" 2>/dev/null || true; fi
-  kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true
+  if [ -z "${E2E_KEEP_CLUSTER:-}" ]; then
+    kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true
+  fi
 }
 trap cleanup EXIT
 
-cleanup
+# Always start from a clean cluster, even when keeping it afterwards.
+kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true
 kind create cluster --name "$CLUSTER" --wait 120s
 kind load docker-image agent-operator:dev --name "$CLUSTER"
 kind load docker-image mock-runtime:dev --name "$CLUSTER"
@@ -49,11 +52,17 @@ kubectl apply -f examples/legacy-http-agent/builtin-tools/
 # agent is not restricted by default.
 AGENT_SANDBOX_CLUSTER="$CLUSTER" hack/install-agent-sandbox.sh
 
+# Local dev loop: provision only, keep the cluster for targeted test runs.
+if [ -n "${E2E_SKIP_TESTS:-}" ]; then
+  kind get kubeconfig --name "$CLUSTER" > /tmp/agent-e2e.kubeconfig
+  echo "cluster kept; kubeconfig at /tmp/agent-e2e.kubeconfig"
+  exit 0
+fi
+
 KC=$(mktemp)
 kind get kubeconfig --name "$CLUSTER" > "$KC"
-# 20m: the legacy suite plus phase-2 event-mode and phase-3 harness scenarios
-# (real sandbox provisioning + event-api assertions + operator harness legs)
-# can exceed the old 15m budget. 16 tests total.
-E2E_KUBECONFIG="$KC" go test ./test/e2e/... -count=1 -timeout 20m -v
+# 40m: the legacy suite plus phase-2 event-mode and phase-3 harness scenarios
+# plus the lifecycle/governance/task-mode coverage suites. 35 tests total.
+E2E_KUBECONFIG="$KC" go test ./test/e2e/... -count=1 -timeout 40m -v
 rm -f "$KC"
 echo "E2E OK"

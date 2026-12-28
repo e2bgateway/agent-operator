@@ -22,7 +22,9 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/types"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 	"github.com/e2bgateway/agent-operator/pkg/events"
@@ -134,6 +136,73 @@ func setupExternalRuntime(t *testing.T, protocol string) (agentName, sessName st
 	_, err = f.WaitForSessionPhase(ctx, sessName, agentv1alpha1.SessionPhaseRunning, 5*time.Minute)
 	require.NoError(t, err)
 	return agentName, sessName
+}
+
+// A task whose effective runtime is missing holds on RuntimeNotReady (no
+// legacy fallback) until the runtime exists. The agent must be Ready: an
+// agent-level missing runtime would gate the task on AgentNotReady first.
+func TestRuntimeNotReadyGate(t *testing.T) {
+	ctx := context.Background()
+	agentName := "e2e-rt-gate-agent"
+	require.NoError(t, f.CreateAgent(ctx, agentName, nil))
+	cleanupAgent(t, agentName)
+	require.NoError(t, f.WaitForAgentReady(ctx, agentName, 3*time.Minute))
+	sessName := "e2e-rt-gate-sess"
+	s := &agentv1alpha1.AgentSession{
+		Name: sessName, Namespace: f.Namespace,
+		Spec: agentv1alpha1.AgentSessionSpec{
+			AgentRef:   corev1.LocalObjectReference{Name: agentName},
+			RuntimeRef: &corev1.LocalObjectReference{Name: "e2e-rt-missing"},
+		},
+	}
+	require.NoError(t, f.Client.Create(ctx, s))
+	t.Cleanup(func() { _ = f.Client.Delete(context.Background(), s) })
+	taskName := "e2e-rt-gate-task"
+	require.NoError(t, f.CreateTask(ctx, taskName, agentName, []byte(`{"msg":"gate"}`), sessName))
+	// Missing runtime: the task holds on RuntimeNotReady, never legacy fallback.
+	require.NoError(t, f.WaitForTaskCondition(ctx, taskName, agentv1alpha1.ConditionRuntimeNotReady, 2*time.Minute))
+	var tk agentv1alpha1.AgentTask
+	require.NoError(t, f.Client.Get(ctx, types.NamespacedName{Name: taskName, Namespace: f.Namespace}, &tk))
+	require.Empty(t, tk.Status.AssignedPod)
+	// Creating the runtime lets the task proceed.
+	require.NoError(t, f.CreateRuntime(ctx, "e2e-rt-missing", agentv1alpha1.RuntimeProtocolLegacyHTTP, 8080, ""))
+	cleanupRuntime(t, "e2e-rt-missing")
+	_, err := f.WaitForTaskPhase(ctx, taskName, agentv1alpha1.TaskPhaseSucceeded, 3*time.Minute)
+	require.NoError(t, err)
+
+	t.Run("SessionRuntimeRefOverride", func(t *testing.T) {
+		a2aURL, err := f.CreateMockProtocolDeployment(ctx, "e2e-rt-ov-a2a", agentv1alpha1.RuntimeProtocolA2A)
+		require.NoError(t, err)
+		customURL, err := f.CreateMockProtocolDeployment(ctx, "e2e-rt-ov-custom", agentv1alpha1.RuntimeProtocolCustom)
+		require.NoError(t, err)
+		require.NoError(t, f.CreateRuntime(ctx, "e2e-rt-ov-a2a", agentv1alpha1.RuntimeProtocolA2A, 0, a2aURL))
+		require.NoError(t, f.CreateRuntime(ctx, "e2e-rt-ov-custom", agentv1alpha1.RuntimeProtocolCustom, 0, customURL))
+		agentName := "e2e-rt-ov-agent"
+		require.NoError(t, f.CreateAgentWithRuntime(ctx, agentName, "e2e-rt-ov-a2a", 0))
+		cleanupMockDeployment(t, "e2e-rt-ov-a2a")
+		cleanupMockDeployment(t, "e2e-rt-ov-custom")
+		cleanupRuntime(t, "e2e-rt-ov-a2a")
+		cleanupRuntime(t, "e2e-rt-ov-custom")
+		cleanupAgent(t, agentName)
+		require.NoError(t, f.WaitForAgentReady(ctx, agentName, 3*time.Minute))
+		sessName := "e2e-rt-ov-sess"
+		s := &agentv1alpha1.AgentSession{
+			Name: sessName, Namespace: f.Namespace,
+			Spec: agentv1alpha1.AgentSessionSpec{
+				AgentRef:   corev1.LocalObjectReference{Name: agentName},
+				RuntimeRef: &corev1.LocalObjectReference{Name: "e2e-rt-ov-custom"},
+			},
+		}
+		require.NoError(t, f.Client.Create(ctx, s))
+		t.Cleanup(func() { _ = f.Client.Delete(context.Background(), s) })
+		taskName := "e2e-rt-ov-task"
+		require.NoError(t, f.CreateTask(ctx, taskName, agentName, []byte(`{"msg":"override"}`), sessName))
+		task, err := f.WaitForTaskPhase(ctx, taskName, agentv1alpha1.TaskPhaseSucceeded, 3*time.Minute)
+		require.NoError(t, err)
+		// custom protocol handle == task name; a2a would assign a remote ID.
+		require.NotNil(t, task.Status.RuntimeTaskID)
+		require.Equal(t, taskName, *task.Status.RuntimeTaskID)
+	})
 }
 
 // assistantPayload returns the assistant.message payload the operator

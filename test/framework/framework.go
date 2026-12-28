@@ -47,6 +47,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/tools/portforward"
 	"k8s.io/client-go/transport/spdy"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/yaml"
@@ -161,7 +162,7 @@ func (f *Framework) WaitForTaskPhase(ctx context.Context, name, phase string, ti
 	return &out, nil
 }
 
-func (f *Framework) CreateTask(ctx context.Context, name, agentName string, input []byte, sessionRef string) error {
+func (f *Framework) CreateTask(ctx context.Context, name, agentName string, input []byte, sessionRef string, mutate ...func(*agentv1alpha1.AgentTask)) error {
 	t := &agentv1alpha1.AgentTask{
 		Name: name, Namespace: f.Namespace,
 		Spec: agentv1alpha1.AgentTaskSpec{
@@ -171,6 +172,9 @@ func (f *Framework) CreateTask(ctx context.Context, name, agentName string, inpu
 	}
 	if sessionRef != "" {
 		t.Spec.SessionRef = &corev1.LocalObjectReference{Name: sessionRef}
+	}
+	for _, m := range mutate {
+		m(t)
 	}
 	err := f.Client.Create(ctx, t)
 	if apierrors.IsAlreadyExists(err) {
@@ -218,24 +222,28 @@ func (f *Framework) CreateAgent(ctx context.Context, name string, toolNames []st
 func ptrInt32(i int32) *int32 { return new(i) }
 
 func (f *Framework) UpdateAgentPrompt(ctx context.Context, name, prompt string) error {
-	var a agentv1alpha1.ManagedAgent
-	if err := f.Client.Get(ctx, types.NamespacedName{Name: name, Namespace: f.Namespace}, &a); err != nil {
-		return err
-	}
-	a.Spec.SystemPrompt = prompt
-	return f.Client.Update(ctx, &a)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var a agentv1alpha1.ManagedAgent
+		if err := f.Client.Get(ctx, types.NamespacedName{Name: name, Namespace: f.Namespace}, &a); err != nil {
+			return err
+		}
+		a.Spec.SystemPrompt = prompt
+		return f.Client.Update(ctx, &a)
+	})
 }
 
 func (f *Framework) AnnotateAgent(ctx context.Context, name, key, value string) error {
-	var a agentv1alpha1.ManagedAgent
-	if err := f.Client.Get(ctx, types.NamespacedName{Name: name, Namespace: f.Namespace}, &a); err != nil {
-		return err
-	}
-	if a.Annotations == nil {
-		a.Annotations = map[string]string{}
-	}
-	a.Annotations[key] = value
-	return f.Client.Update(ctx, &a)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var a agentv1alpha1.ManagedAgent
+		if err := f.Client.Get(ctx, types.NamespacedName{Name: name, Namespace: f.Namespace}, &a); err != nil {
+			return err
+		}
+		if a.Annotations == nil {
+			a.Annotations = map[string]string{}
+		}
+		a.Annotations[key] = value
+		return f.Client.Update(ctx, &a)
+	})
 }
 
 func (f *Framework) WaitForRevision(ctx context.Context, agentName string, n int64, timeout time.Duration) error {
@@ -256,12 +264,14 @@ func (f *Framework) CreateQuota(ctx context.Context, ns string, hard agentv1alph
 	}
 	err := f.Client.Create(ctx, q)
 	if apierrors.IsAlreadyExists(err) {
-		var existing agentv1alpha1.AgentQuota
-		if err := f.Client.Get(ctx, types.NamespacedName{Name: "default", Namespace: ns}, &existing); err != nil {
-			return err
-		}
-		existing.Spec.Hard = hard
-		return f.Client.Update(ctx, &existing)
+		return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			var existing agentv1alpha1.AgentQuota
+			if err := f.Client.Get(ctx, types.NamespacedName{Name: "default", Namespace: ns}, &existing); err != nil {
+				return err
+			}
+			existing.Spec.Hard = hard
+			return f.Client.Update(ctx, &existing)
+		})
 	}
 	return err
 }
@@ -380,7 +390,7 @@ func (f *Framework) SandboxExists(ctx context.Context, name, taskName string) er
 // CreateEnvironment creates an AgentEnvironment referencing templateName with
 // an egress boundary (allowedCIDRs 0.0.0.0/0) so the <env>-egress NetworkPolicy
 // is rendered — the kind-level Pod-label/NP assertion needs the NP to exist.
-func (f *Framework) CreateEnvironment(ctx context.Context, name, templateName string) error {
+func (f *Framework) CreateEnvironment(ctx context.Context, name, templateName string, mutate ...func(*agentv1alpha1.AgentEnvironment)) error {
 	env := &agentv1alpha1.AgentEnvironment{
 		Name: name, Namespace: f.Namespace,
 		Spec: agentv1alpha1.AgentEnvironmentSpec{
@@ -389,6 +399,9 @@ func (f *Framework) CreateEnvironment(ctx context.Context, name, templateName st
 			},
 			Network: &agentv1alpha1.EnvironmentNetwork{AllowedCIDRs: []string{"0.0.0.0/0"}},
 		},
+	}
+	for _, m := range mutate {
+		m(env)
 	}
 	err := f.Client.Create(ctx, env)
 	if apierrors.IsAlreadyExists(err) {
@@ -456,12 +469,14 @@ func (f *Framework) WaitForSessionPhase(ctx context.Context, name, phase string,
 
 // SetSessionDesiredState updates spec.desiredState (Running/Paused/Cancelled/Completed).
 func (f *Framework) SetSessionDesiredState(ctx context.Context, name, state string) error {
-	var s agentv1alpha1.AgentSession
-	if err := f.Client.Get(ctx, types.NamespacedName{Name: name, Namespace: f.Namespace}, &s); err != nil {
-		return err
-	}
-	s.Spec.DesiredState = state
-	return f.Client.Update(ctx, &s)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var s agentv1alpha1.AgentSession
+		if err := f.Client.Get(ctx, types.NamespacedName{Name: name, Namespace: f.Namespace}, &s); err != nil {
+			return err
+		}
+		s.Spec.DesiredState = state
+		return f.Client.Update(ctx, &s)
+	})
 }
 
 // CreateAppendTask creates an append-to-session AgentTask: the task succeeds
@@ -475,6 +490,26 @@ func (f *Framework) CreateAppendTask(ctx context.Context, name, agentName, sessi
 			Input:      runtime.RawExtension{Raw: input},
 			Execution:  &agentv1alpha1.TaskExecution{Mode: "append-to-session"},
 		},
+	}
+	err := f.Client.Create(ctx, t)
+	if apierrors.IsAlreadyExists(err) {
+		return nil
+	}
+	return err
+}
+
+// CreateSessionTask creates a create-session mode task (CEL forbids sessionRef).
+func (f *Framework) CreateSessionTask(ctx context.Context, name, agentName string, input []byte, mutate ...func(*agentv1alpha1.AgentTask)) error {
+	t := &agentv1alpha1.AgentTask{
+		Name: name, Namespace: f.Namespace,
+		Spec: agentv1alpha1.AgentTaskSpec{
+			AgentRef:  corev1.LocalObjectReference{Name: agentName},
+			Input:     runtime.RawExtension{Raw: input},
+			Execution: &agentv1alpha1.TaskExecution{Mode: "create-session"},
+		},
+	}
+	for _, m := range mutate {
+		m(t)
 	}
 	err := f.Client.Create(ctx, t)
 	if apierrors.IsAlreadyExists(err) {
@@ -747,6 +782,13 @@ func (f *Framework) PostEvent(ctx context.Context, base, sessionID string, req E
 // GetEvents lists events via GET /v1/sessions/{session}/events. An optional
 // visibility ("user"/"internal"/"all") overrides the API's user-only default.
 func (f *Framework) GetEvents(ctx context.Context, base, sessionID string, afterSequence int64, limit int, visibility ...string) ([]events.Event, error) {
+	evs, _, err := f.GetEventsPage(ctx, base, sessionID, afterSequence, limit, visibility...)
+	return evs, err
+}
+
+// GetEventsPage is GetEvents plus the server's nextAfterSequence pagination
+// cursor (0 when the server omits it, i.e. end of stream).
+func (f *Framework) GetEventsPage(ctx context.Context, base, sessionID string, afterSequence int64, limit int, visibility ...string) ([]events.Event, int64, error) {
 	q := url.Values{}
 	if afterSequence > 0 {
 		q.Set("afterSequence", fmt.Sprintf("%d", afterSequence))
@@ -759,24 +801,25 @@ func (f *Framework) GetEvents(ctx context.Context, base, sessionID string, after
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, f.eventURL(base, sessionID, "/events", q), nil)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	resp, err := http.DefaultClient.Do(httpReq)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("GET events: status %d: %s", resp.StatusCode, string(msg))
+		return nil, 0, fmt.Errorf("GET events: status %d: %s", resp.StatusCode, string(msg))
 	}
 	var out struct {
-		Events []events.Event `json:"events"`
+		Events            []events.Event `json:"events"`
+		NextAfterSequence int64          `json:"nextAfterSequence"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return out.Events, nil
+	return out.Events, out.NextAfterSequence, nil
 }
 
 // GetEvent fetches one event via GET /v1/sessions/{session}/events/{eventId}.
@@ -796,6 +839,28 @@ func (f *Framework) GetEvent(ctx context.Context, base, sessionID, eventID strin
 		return nil, fmt.Errorf("GET event: status %d: %s", resp.StatusCode, string(msg))
 	}
 	var out events.Event
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// GetCheckpoint fetches the latest lifecycle checkpoint via GET /checkpoint.
+func (f *Framework) GetCheckpoint(ctx context.Context, base, sessionID string) (*events.Checkpoint, error) {
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, f.eventURL(base, sessionID, "/checkpoint", nil), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := http.DefaultClient.Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("GET checkpoint: status %d: %s", resp.StatusCode, string(msg))
+	}
+	var out events.Checkpoint
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, err
 	}
@@ -1057,16 +1122,36 @@ func (f *Framework) CreateMockLLMDeployment(ctx context.Context, name, text stri
 	if err := f.Client.Create(ctx, svc); err != nil && !apierrors.IsAlreadyExists(err) {
 		return "", err
 	}
-	if err := f.poll(ctx, 2*time.Minute, func() bool {
+	if err := f.poll(ctx, 3*time.Minute, func() bool {
 		var live appsv1.Deployment
 		if err := f.Client.Get(ctx, types.NamespacedName{Name: name, Namespace: f.Namespace}, &live); err != nil {
 			return false
 		}
 		return live.Status.ReadyReplicas >= 1
 	}); err != nil {
-		return "", fmt.Errorf("mock LLM deployment not ready: %w", err)
+		return "", fmt.Errorf("mock LLM deployment %s not ready: %w%s", name, err, f.podDiagnostics(ctx, name))
 	}
 	return "http://" + name + "." + f.Namespace + ".svc:8000", nil
+}
+
+// podDiagnostics summarizes the phase and PodReady condition of the pods
+// labeled app=<name> so a readiness failure is diagnosable from the log.
+func (f *Framework) podDiagnostics(ctx context.Context, name string) string {
+	var pods corev1.PodList
+	if err := f.Client.List(ctx, &pods,
+		client.InNamespace(f.Namespace), client.MatchingLabels{"app": name}); err != nil {
+		return "; list pods: " + err.Error()
+	}
+	var b strings.Builder
+	for _, p := range pods.Items {
+		fmt.Fprintf(&b, "; pod %s phase=%s", p.Name, p.Status.Phase)
+		for _, c := range p.Status.Conditions {
+			if c.Type == corev1.PodReady {
+				fmt.Fprintf(&b, " ready=%s reason=%s message=%s", c.Status, c.Reason, c.Message)
+			}
+		}
+	}
+	return b.String()
 }
 
 // ProvisionHarness manually provisions the harness shape for a session:

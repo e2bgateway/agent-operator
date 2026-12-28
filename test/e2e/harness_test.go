@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
@@ -513,4 +514,180 @@ func TestHarnessOperator(t *testing.T) {
 			podGone(t, s)
 		}
 	})
+
+	t.Run("ImageRemovalCleanup", func(t *testing.T) {
+		agentName := "e2e-ho-imgremove"
+		a := &agentv1alpha1.ManagedAgent{
+			Name: agentName, Namespace: f.Namespace,
+			Spec: agentv1alpha1.ManagedAgentSpec{
+				Image:   "mock-runtime:dev",
+				Model:   agentv1alpha1.ModelSpec{Endpoint: llmURL, Name: "mock-model"},
+				Harness: &agentv1alpha1.HarnessSpec{Version: "v1"},
+			},
+		}
+		require.NoError(t, f.Client.Create(ctx, a))
+		t.Cleanup(func() { _ = f.Client.Delete(context.Background(), a) })
+		require.NoError(t, f.WaitForAgentReady(ctx, agentName, 3*time.Minute))
+		var sts appsv1.StatefulSet
+		require.NoError(t, f.Client.Get(ctx, types.NamespacedName{Name: agentName, Namespace: f.Namespace}, &sts))
+		// Removing the image tears down the legacy workload, keeps harness config.
+		require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			var live agentv1alpha1.ManagedAgent
+			if err := f.Client.Get(ctx, types.NamespacedName{Name: agentName, Namespace: f.Namespace}, &live); err != nil {
+				return err
+			}
+			live.Spec.Image = ""
+			return f.Client.Update(ctx, &live)
+		}))
+		require.Eventually(t, func() bool {
+			var gone appsv1.StatefulSet
+			return apierrors.IsNotFound(f.Client.Get(ctx, types.NamespacedName{Name: agentName, Namespace: f.Namespace}, &gone))
+		}, 2*time.Minute, 2*time.Second)
+		var cm corev1.ConfigMap
+		require.NoError(t, f.Client.Get(ctx, types.NamespacedName{Name: agentName + "-config", Namespace: f.Namespace}, &cm))
+		require.NoError(t, f.WaitForAgentReady(ctx, agentName, 2*time.Minute))
+	})
+}
+
+// AgentHarness ref resolution: inline spec fields win per-field over the ref,
+// a ref edit rolls the harness Pod via config-hash, and a missing ref defers
+// provisioning (HarnessRefNotFound) until the target is created.
+func TestHarnessRef(t *testing.T) {
+	ctx := context.Background()
+	llmURL, err := f.CreateMockLLMDeployment(ctx, "e2e-hr-llm", "harness ref reply")
+	require.NoError(t, err)
+	require.NoError(t, f.CreateBareEnvironment(ctx, "e2e-hr-env"))
+	cleanupMockDeployment(t, "e2e-hr-llm")
+	cleanupEnv(t, "e2e-hr-env")
+
+	t.Run("RefMergeAndRoll", func(t *testing.T) {
+		refName := "e2e-hr-platform"
+		ah := &agentv1alpha1.AgentHarness{
+			Name: refName, Namespace: f.Namespace,
+			Spec: agentv1alpha1.AgentHarnessSpec{
+				Image:    "agent-harness:dev",
+				MaxTurns: new(int32(2)),
+				Context:  &agentv1alpha1.HarnessContext{CheckpointEveryTurns: new(int32(1))},
+			},
+		}
+		require.NoError(t, f.Client.Create(ctx, ah))
+		t.Cleanup(func() { _ = f.Client.Delete(context.Background(), ah) })
+		agentName := "e2e-hr-merge-agent"
+		require.NoError(t, f.CreateHarnessAgent(ctx, agentName, llmURL, &agentv1alpha1.HarnessSpec{
+			Ref:      &corev1.LocalObjectReference{Name: refName},
+			MaxTurns: new(int32(1)), // inline overrides the ref's 2
+		}))
+		cleanupAgent(t, agentName)
+		sessName := "e2e-hr-merge-sess"
+		t.Cleanup(func() { cleanupSession(t, sessName) })
+		require.NoError(t, f.CreateEventSession(ctx, sessName, agentName, "e2e-hr-env"))
+		_, err := f.WaitForSessionPhase(ctx, sessName, agentv1alpha1.SessionPhaseRunning, 3*time.Minute)
+		require.NoError(t, err)
+		pod, err := f.WaitForHarnessPod(ctx, sessName, 2*time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, "agent-harness:dev", pod.Spec.Containers[0].Image) // image from ref
+		var cm corev1.ConfigMap
+		require.NoError(t, f.Client.Get(ctx, types.NamespacedName{Name: sessName + "-harness-config", Namespace: f.Namespace}, &cm))
+		require.Contains(t, cm.Data["config.yaml"], "maxTurns: 1")             // inline wins
+		require.Contains(t, cm.Data["config.yaml"], "checkpointEveryTurns: 1") // from ref
+		oldUID, oldHash := pod.UID, pod.Annotations["agent.managed.io/config-hash"]
+		// Edit a ref field the inline spec does NOT override → config-hash roll.
+		require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			var live agentv1alpha1.AgentHarness
+			if err := f.Client.Get(ctx, types.NamespacedName{Name: refName, Namespace: f.Namespace}, &live); err != nil {
+				return err
+			}
+			live.Spec.Context.CheckpointEveryTurns = new(int32(2))
+			return f.Client.Update(ctx, &live)
+		}))
+		require.Eventually(t, func() bool {
+			var p corev1.Pod
+			if err := f.Client.Get(ctx, types.NamespacedName{Name: sessName + "-harness", Namespace: f.Namespace}, &p); err != nil {
+				return false
+			}
+			return p.UID != oldUID && p.Annotations["agent.managed.io/config-hash"] != oldHash
+		}, 3*time.Minute, 2*time.Second)
+		// The inline override survives the ref edit.
+		require.NoError(t, f.Client.Get(ctx, types.NamespacedName{Name: sessName + "-harness-config", Namespace: f.Namespace}, &cm))
+		require.Contains(t, cm.Data["config.yaml"], "maxTurns: 1")
+		require.Contains(t, cm.Data["config.yaml"], "checkpointEveryTurns: 2")
+	})
+	t.Run("RefNotFound", func(t *testing.T) {
+		agentName := "e2e-hr-missing-agent"
+		require.NoError(t, f.CreateHarnessAgent(ctx, agentName, llmURL, &agentv1alpha1.HarnessSpec{
+			Ref: &corev1.LocalObjectReference{Name: "e2e-hr-does-not-exist"},
+		}))
+		cleanupAgent(t, agentName)
+		require.Eventually(t, func() bool {
+			var a agentv1alpha1.ManagedAgent
+			if err := f.Client.Get(ctx, types.NamespacedName{Name: agentName, Namespace: f.Namespace}, &a); err != nil {
+				return false
+			}
+			c := meta.FindStatusCondition(a.Status.Conditions, agentv1alpha1.ConditionHarnessReady)
+			return c != nil && c.Status == metav1.ConditionFalse && c.Reason == "HarnessRefNotFound"
+		}, 2*time.Minute, 2*time.Second)
+		sessName := "e2e-hr-missing-sess"
+		t.Cleanup(func() { cleanupSession(t, sessName) })
+		require.NoError(t, f.CreateEventSession(ctx, sessName, agentName, "e2e-hr-env"))
+		// Provisioning is deferred while the ref is unresolved.
+		time.Sleep(15 * time.Second)
+		var p corev1.Pod
+		err := f.Client.Get(ctx, types.NamespacedName{Name: sessName + "-harness", Namespace: f.Namespace}, &p)
+		require.True(t, apierrors.IsNotFound(err))
+		// Creating the target admits the pod.
+		ah := &agentv1alpha1.AgentHarness{
+			Name: "e2e-hr-does-not-exist", Namespace: f.Namespace,
+			Spec: agentv1alpha1.AgentHarnessSpec{Image: "agent-harness:dev"},
+		}
+		require.NoError(t, f.Client.Create(ctx, ah))
+		t.Cleanup(func() { _ = f.Client.Delete(context.Background(), ah) })
+		_, err = f.WaitForHarnessPod(ctx, sessName, 3*time.Minute)
+		require.NoError(t, err)
+	})
+}
+
+// A crash-looping harness (unreachable model endpoint, recovery exhausted)
+// surfaces HarnessFailed and phase Failed; fixing the model endpoint rolls
+// the pod via config-hash and recovers the session.
+func TestHarnessFailed(t *testing.T) {
+	ctx := context.Background()
+	agentName := "e2e-hf-agent"
+	// Unreachable model endpoint: the harness exhausts recovery and exits 1.
+	require.NoError(t, f.CreateHarnessAgent(ctx, agentName, "http://127.0.0.1:9/v1", &agentv1alpha1.HarnessSpec{
+		MaxTurns: new(int32(1)),
+		Recovery: &agentv1alpha1.HarnessRecovery{MaxAttempts: new(int32(1))},
+	}))
+	cleanupAgent(t, agentName)
+	require.NoError(t, f.CreateBareEnvironment(ctx, "e2e-hf-env"))
+	cleanupEnv(t, "e2e-hf-env")
+	sessName := "e2e-hf-sess"
+	t.Cleanup(func() { cleanupSession(t, sessName) })
+	require.NoError(t, f.CreateEventSession(ctx, sessName, agentName, "e2e-hf-env", func(s *agentv1alpha1.AgentSession) {
+		s.Spec.Input = &agentv1alpha1.SessionInput{InitialMessage: "drive a turn"}
+	}))
+	require.NoError(t, f.WaitForSessionCondition(ctx, sessName, agentv1alpha1.ConditionHarnessFailed, 5*time.Minute))
+	_, err := f.WaitForSessionPhase(ctx, sessName, agentv1alpha1.SessionPhaseFailed, 2*time.Minute)
+	require.NoError(t, err)
+	// Fixing the model endpoint rolls the pod and recovers the session.
+	llmURL, err := f.CreateMockLLMDeployment(ctx, "e2e-hf-llm", "recovered reply")
+	require.NoError(t, err)
+	cleanupMockDeployment(t, "e2e-hf-llm")
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var a agentv1alpha1.ManagedAgent
+		if err := f.Client.Get(ctx, types.NamespacedName{Name: agentName, Namespace: f.Namespace}, &a); err != nil {
+			return err
+		}
+		a.Spec.Model.Endpoint = llmURL
+		return f.Client.Update(ctx, &a)
+	}))
+	// Recovery from Failed must poll without terminal fail-fast; maxTurns=1
+	// lets the recovered harness answer the pending wake and complete before
+	// the first poll — either phase proves recovery.
+	require.Eventually(t, func() bool {
+		var s agentv1alpha1.AgentSession
+		if err := f.Client.Get(ctx, types.NamespacedName{Name: sessName, Namespace: f.Namespace}, &s); err != nil {
+			return false
+		}
+		return s.Status.Phase == agentv1alpha1.SessionPhaseRunning || s.Status.Phase == agentv1alpha1.SessionPhaseCompleted
+	}, 5*time.Minute, 2*time.Second)
 }

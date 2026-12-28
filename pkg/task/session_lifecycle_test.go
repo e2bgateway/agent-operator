@@ -15,6 +15,7 @@
 package task
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -955,4 +956,101 @@ func TestEventSessionDesiredStateCompleted(t *testing.T) {
 	consistently(t, 2*time.Second, func() bool {
 		return getSession(t, "cmp-sess").Status.Phase == agentv1alpha1.SessionPhaseCompleted
 	})
+}
+
+// requireRequeueNear asserts a positive requeue within 1s of the deadline.
+func requireRequeueNear(t *testing.T, got, want time.Duration) {
+	t.Helper()
+	require.Positive(t, got, "a lifetime expiry must schedule a requeue even without an idle deadline")
+	require.LessOrEqual(t, got, want+time.Second)
+	require.GreaterOrEqual(t, got, want-time.Second)
+}
+
+// TestRunningExpiryRequeue: a Running session with env maxLifetimeSeconds must
+// requeue at min(idle deadline, expiry deadline) — with no idle timeout the
+// expiry deadline alone keeps the session from never reconciling again.
+func TestRunningExpiryRequeue(t *testing.T) {
+	for _, tc := range []struct {
+		Scenario string
+		Sandbox  bool
+		Max      int64
+		Idle     int64 // session spec idle; 0 leaves it unset
+		Active   bool  // seed LastActiveTime=now
+		WantIdle bool  // deadline is the idle one, not expiry
+	}{
+		{Scenario: "no idle, no sandbox", Max: 3600},
+		{Scenario: "no idle, sandbox ready", Sandbox: true, Max: 3600},
+		{Scenario: "expiry sooner than idle", Max: 60, Idle: 3600, Active: true},
+		{Scenario: "idle sooner than expiry", Max: 3600, Idle: 60, Active: true, WantIdle: true},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			s := hardeningSession("exq-sess", agentv1alpha1.SessionPhaseRunning)
+			if tc.Idle > 0 {
+				s.Spec.IdleTimeoutSeconds = &tc.Idle
+			}
+			if tc.Active {
+				now := metav1.Now()
+				s.Status.LastActiveTime = &now
+			}
+			env := hardeningReadyEnv("exq-sess-env")
+			env.Spec.Lifecycle = &agentv1alpha1.EnvironmentLifecycle{MaxLifetimeSeconds: &tc.Max}
+			objs := []client.Object{s, hardeningAgent("exq-sess-agent"), env}
+			r := &AgentSessionReconciler{Scheme: hardeningScheme(t)}
+			if tc.Sandbox {
+				objs = append(objs, hardeningSandbox("exq-sess-sbx", true))
+				r.RESTMapper = sandboxMapper()
+			} else {
+				env.Spec.Sandbox = nil
+			}
+			c := g4SessionClient(t, objs...)
+			r.Client = c
+			res, err := r.Reconcile(context.Background(), ctrlRequest(s.Name))
+			require.NoError(t, err)
+			live := g4GetSession(t, c, s.Name)
+			require.Equal(t, agentv1alpha1.SessionPhaseRunning, live.Status.Phase)
+			require.NotNil(t, live.Status.ExpiryTime)
+			want := time.Until(live.Status.ExpiryTime.Time)
+			if tc.WantIdle {
+				want = time.Until(live.Status.LastActiveTime.Add(time.Duration(tc.Idle) * time.Second))
+			}
+			requireRequeueNear(t, res.RequeueAfter, want)
+		})
+	}
+}
+
+// TestPausedExpiryRequeue: explicit and idle Paused publishes must also wake
+// at the expiry deadline — the Expired check precedes pause handling, but a
+// 0-requeue Paused publish never reconciles again to reach it.
+func TestPausedExpiryRequeue(t *testing.T) {
+	for _, tc := range []struct {
+		Scenario string
+		Explicit bool // desiredState=Paused vs idle auto-pause
+	}{
+		{Scenario: "explicit pause", Explicit: true},
+		{Scenario: "idle pause"},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			s := hardeningSession("exp-sess", agentv1alpha1.SessionPhaseRunning)
+			if tc.Explicit {
+				s.Spec.DesiredState = agentv1alpha1.DesiredStatePaused
+			} else {
+				idle := int64(60)
+				s.Spec.IdleTimeoutSeconds = &idle
+				stale := metav1.NewTime(time.Now().Add(-time.Hour))
+				s.Status.LastActiveTime = &stale
+			}
+			env := hardeningReadyEnv("exp-sess-env")
+			env.Spec.Sandbox = nil
+			max := int64(3600)
+			env.Spec.Lifecycle = &agentv1alpha1.EnvironmentLifecycle{MaxLifetimeSeconds: &max}
+			c := g4SessionClient(t, s, hardeningAgent("exp-sess-agent"), env)
+			r := &AgentSessionReconciler{Client: c, Scheme: hardeningScheme(t)}
+			res, err := r.Reconcile(context.Background(), ctrlRequest(s.Name))
+			require.NoError(t, err)
+			live := g4GetSession(t, c, s.Name)
+			require.Equal(t, agentv1alpha1.SessionPhasePaused, live.Status.Phase)
+			require.NotNil(t, live.Status.ExpiryTime)
+			requireRequeueNear(t, res.RequeueAfter, time.Until(live.Status.ExpiryTime.Time))
+		})
+	}
 }
