@@ -89,6 +89,12 @@ func sessionBlocksDispatch(sess *agentv1alpha1.AgentSession) bool {
 	return !idlePausedWake
 }
 
+// sessionPreRunning reports the phases a freshly provisioned session passes
+// through before the session controller publishes it Running.
+func sessionPreRunning(phase string) bool {
+	return phase == "" || phase == agentv1alpha1.SessionPhasePending || phase == agentv1alpha1.SessionPhaseStarting
+}
+
 // reconcileSessionMode executes a task through the session event store
 // instead of the runtime: append-to-session appends a user.message event,
 // create-session first provisions <task>-sess, and interrupt appends
@@ -123,12 +129,24 @@ func (r *AgentTaskReconciler) reconcileSessionMode(ctx context.Context, t *agent
 	if sess == nil {
 		return r.conditionRequeue(ctx, t, agentv1alpha1.ConditionSessionNotFound, "session not found", missingRequeue)
 	}
-	// Session gate as in dispatch: Running or idle-wake only.
-	if sessionBlocksDispatch(sess) {
+	// The creating task's wake is part of provisioning: on its owned-new
+	// session (task label + creating-task UID, still pre-Running) assign the
+	// deterministic stream ID and append now, so a maxTurns harness cannot
+	// drain the initial wake and complete the session before the wake lands.
+	ownedNew := exec.Mode == taskModeCreateSession &&
+		sess.Labels[taskSessionLabel] == t.Name &&
+		sess.Annotations[creatingTaskUIDAnnotation] == string(t.UID) && string(t.UID) != "" &&
+		sessionPreRunning(sess.Status.Phase)
+	if ownedNew {
+		ensureSessionID(sess)
+	}
+	// Session gate as in dispatch: Running or idle-wake only. Terminal and
+	// foreign sessions keep every gate; only the owned-new case bypasses.
+	if !ownedNew && sessionBlocksDispatch(sess) {
 		return r.conditionRequeue(ctx, t, agentv1alpha1.ConditionSessionNotRunning,
 			"session phase is "+sess.Status.Phase, notReadyRequeue)
 	}
-	if sess.Status.SessionID == "" {
+	if !ownedNew && sess.Status.SessionID == "" {
 		// The session controller assigns status.sessionID on its first
 		// publish; without it there is no stream to append to yet.
 		return r.conditionRequeue(ctx, t, agentv1alpha1.ConditionSessionNotRunning,

@@ -15,6 +15,7 @@
 package task
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 	"time"
@@ -28,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 	"github.com/e2bgateway/agent-operator/pkg/events"
@@ -414,4 +416,86 @@ func TestTaskLegacyModeUnchanged(t *testing.T) {
 	require.JSONEq(t, string(task.Spec.Input.Raw), string(req.Input))
 	f.complete("tml-task", pkgruntime.TaskStatus{Phase: pkgruntime.TaskSucceeded, Output: []byte(`{"done":true}`)})
 	eventually(t, 30*time.Second, func() bool { return taskPhase(t, "tml-task") == agentv1alpha1.TaskPhaseSucceeded })
+}
+
+// TestCreateSessionOwnedNewAppend: the creating task's wake appends in the
+// same reconcile that provisions <task>-sess (pre-Running owned phases),
+// while terminal owned sessions and foreign reuse keep all their gates.
+func TestCreateSessionOwnedNewAppend(t *testing.T) {
+	for _, tc := range []struct {
+		Scenario      string
+		PreCreate     bool
+		Phase         string
+		Label         string
+		WantSucceeded bool
+		WantCond      string
+		WantMsg       string
+	}{
+		{Scenario: "fresh create appends in the first reconcile", WantSucceeded: true},
+		{Scenario: "owned Pending session appends", PreCreate: true, Phase: agentv1alpha1.SessionPhasePending, WantSucceeded: true},
+		{Scenario: "owned Starting session appends", PreCreate: true, Phase: agentv1alpha1.SessionPhaseStarting, WantSucceeded: true},
+		{Scenario: "owned Completed session still blocks", PreCreate: true, Phase: agentv1alpha1.SessionPhaseCompleted, WantCond: agentv1alpha1.ConditionSessionNotRunning, WantMsg: "session phase is Completed"},
+		{Scenario: "foreign session reuse mismatch", PreCreate: true, Phase: agentv1alpha1.SessionPhaseRunning, Label: "someone-else", WantCond: agentv1alpha1.ConditionTaskFailed, WantMsg: "session reuse mismatch"},
+	} {
+		t.Run(tc.Scenario, func(t *testing.T) {
+			task := newTask("csn-task", "csn-agent")
+			task.UID = types.UID("uid-csn-task")
+			task.Spec.Execution = &agentv1alpha1.TaskExecution{Mode: "create-session"}
+			task.Spec.Input.Raw = []byte(`{"message":"atomic wake"}`)
+			objs := []client.Object{task, hardeningAgent("csn-agent")}
+			if tc.PreCreate {
+				s := hardeningSession("csn-task-sess", tc.Phase)
+				label := tc.Label
+				if label == "" {
+					label = task.Name
+				}
+				s.Labels = map[string]string{taskSessionLabel: label}
+				s.Annotations = map[string]string{creatingTaskUIDAnnotation: string(task.UID)}
+				s.Spec.AgentRef = corev1.LocalObjectReference{Name: "csn-agent"}
+				if tc.Phase != agentv1alpha1.SessionPhaseCompleted {
+					s.Status.SessionID = "" // pre-Running: no publish yet
+				}
+				objs = append(objs, s)
+			}
+			store := events.NewMemoryStore()
+			c := g4SessionClient(t, objs...)
+			r := &AgentTaskReconciler{Client: c, Scheme: hardeningScheme(t), Events: store}
+			res, err := reconcileTask(t, r, "csn-task")
+			require.NoError(t, err)
+			var live agentv1alpha1.AgentTask
+			require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: "csn-task", Namespace: "default"}, &live))
+			if !tc.WantSucceeded {
+				require.NotEqual(t, agentv1alpha1.TaskPhaseSucceeded, live.Status.Phase)
+				msg, ok := sessionTaskCondition(&live, tc.WantCond)
+				require.True(t, ok, "%s condition must be set", tc.WantCond)
+				require.Contains(t, msg, tc.WantMsg)
+				if tc.WantCond == agentv1alpha1.ConditionSessionNotRunning {
+					require.Positive(t, res.RequeueAfter, "a blocked owned session must requeue, not fail")
+				}
+				return
+			}
+			require.Equal(t, agentv1alpha1.TaskPhaseSucceeded, live.Status.Phase, "owned-new session must append in the first reconcile")
+			require.Zero(t, res.RequeueAfter)
+			var out map[string]any
+			require.NoError(t, json.Unmarshal(live.Status.Output.Raw, &out))
+			require.Equal(t, "csn-task-sess", out["sessionName"])
+			require.Equal(t, "csn-task-sess", out["sessionRef"])
+			require.NotEmpty(t, out["eventId"])
+			sess := g4GetSession(t, c, "csn-task-sess")
+			require.Equal(t, task.Name, sess.Labels[taskSessionLabel])
+			require.Equal(t, string(task.UID), sess.Annotations[creatingTaskUIDAnnotation])
+			require.Empty(t, sess.OwnerReferences)
+			// The wake lands in the deterministic stream the session
+			// controller will publish under ("sess_"+UID), not a blank key.
+			evs, err := store.Read(context.Background(), "default/sess_"+string(sess.UID), 0, 100)
+			require.NoError(t, err)
+			var wake *events.Event
+			for i := range evs {
+				if evs[i].Type == events.TypeUserMessage && evs[i].IdempotencyKey == "task:"+string(task.UID) {
+					wake = &evs[i]
+				}
+			}
+			require.NotNil(t, wake, "the creating task's wake must be stored in the first reconcile")
+		})
+	}
 }
