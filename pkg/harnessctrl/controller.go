@@ -649,10 +649,12 @@ func (r *Reconciler) deleteChildren(ctx context.Context, nn types.NamespacedName
 				continue // name alone is not proof of ownership
 			}
 		}
-		// UID precondition closes the Get→Delete TOCTOU window; a Conflict
-		// means the child was replaced and the next reconcile re-checks.
+		// UID+resourceVersion preconditions close the Get→Delete TOCTOU window:
+		// a Conflict means the child was replaced or re-owned (adopted) since the
+		// ownership read; the next reconcile re-checks. UID alone misses adoption.
 		childUID := obj.GetUID()
-		if err := r.Client.Delete(ctx, obj, client.Preconditions{UID: &childUID}); err != nil &&
+		childRV := obj.GetResourceVersion()
+		if err := r.Client.Delete(ctx, obj, client.Preconditions{UID: &childUID, ResourceVersion: &childRV}); err != nil &&
 			!apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
 			return err
 		}
@@ -661,8 +663,8 @@ func (r *Reconciler) deleteChildren(ctx context.Context, nn types.NamespacedName
 }
 
 // deletePod force-deletes (grace 0) the harness Pod on terminal/policy/roll paths,
-// requiring the managed label + session controller UID and a UID precondition
-// (name alone is not ownership). Shutdown never completes the session.
+// requiring the managed label + session controller UID and UID+resourceVersion
+// preconditions (name alone is not ownership). Shutdown never completes the session.
 func (r *Reconciler) deletePod(ctx context.Context, nn types.NamespacedName, uid types.UID) error {
 	pod := &corev1.Pod{Name: nameFor(nn.Name), Namespace: nn.Namespace}
 	if err := r.Client.Get(ctx, client.ObjectKeyFromObject(pod), pod); err != nil {
@@ -675,7 +677,8 @@ func (r *Reconciler) deletePod(ctx context.Context, nn types.NamespacedName, uid
 		return nil // a same-named replacement's Pod is not ours to drop
 	}
 	podUID := pod.GetUID()
-	if err := r.Client.Delete(ctx, pod, client.GracePeriodSeconds(0), client.Preconditions{UID: &podUID}); err != nil &&
+	podRV := pod.GetResourceVersion()
+	if err := r.Client.Delete(ctx, pod, client.GracePeriodSeconds(0), client.Preconditions{UID: &podUID, ResourceVersion: &podRV}); err != nil &&
 		!apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
 		return err
 	}
