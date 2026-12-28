@@ -17,6 +17,8 @@ package e2e
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -231,6 +233,115 @@ func TestEventMode(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, hasEventType(evs, events.TypeSessionCompleted), "session.completed missing from store")
 	})
+}
+
+// Event API payload guards: sensitive keys/values are redacted at append,
+// and >32KiB payloads are offloaded then resolved server-side on GET.
+func TestEventRedactionAndOffload(t *testing.T) {
+	ctx := context.Background()
+	llmURL, err := f.CreateMockLLMDeployment(ctx, "e2e-ev-redact-llm", "redaction mock reply")
+	require.NoError(t, err)
+	require.NoError(t, f.CreateHarnessAgent(ctx, "e2e-ev-redact-agent", llmURL, &agentv1alpha1.HarnessSpec{}))
+	require.NoError(t, f.CreateBareEnvironment(ctx, "e2e-ev-redact-env"))
+	base, err := f.EventAPIBaseURL(ctx)
+	require.NoError(t, err)
+	sessName := "e2e-ev-redact-sess"
+	require.NoError(t, f.CreateEventSession(ctx, sessName, "e2e-ev-redact-agent", "e2e-ev-redact-env"))
+	t.Cleanup(func() { cleanupSession(t, sessName) })
+	sess, err := f.WaitForSessionPhase(ctx, sessName, agentv1alpha1.SessionPhaseRunning, 3*time.Minute)
+	require.NoError(t, err)
+	sid, err := f.SessionStreamKey(ctx, sess.Namespace, sess.Name)
+	require.NoError(t, err)
+
+	t.Run("Redaction", func(t *testing.T) {
+		res, err := f.PostEvent(ctx, base, sid, framework.EventAppend{
+			Type:           events.TypeUserMessage,
+			Payload:        map[string]any{"api_key": "sk-abcdefgh12345678", "auth": "Bearer abcdef123456", "msg": "safe"},
+			IdempotencyKey: "e2e-redact-1",
+			Producer:       "e2e",
+		})
+		require.NoError(t, err)
+		ev, err := f.GetEvent(ctx, base, sid, res.EventID)
+		require.NoError(t, err)
+		require.True(t, ev.Redaction.Applied)
+		var p map[string]any
+		require.NoError(t, json.Unmarshal(ev.Payload, &p))
+		require.Equal(t, "[REDACTED]", p["api_key"])
+		require.Equal(t, "[REDACTED]", p["auth"])
+		require.Equal(t, "safe", p["msg"])
+	})
+	t.Run("OffloadRoundtrip", func(t *testing.T) {
+		big := strings.Repeat("x", 40*1024) // > 32 KiB offload threshold
+		res, err := f.PostEvent(ctx, base, sid, framework.EventAppend{
+			Type:           events.TypeUserMessage,
+			Payload:        map[string]any{"blob": big},
+			IdempotencyKey: "e2e-offload-1",
+			Producer:       "e2e",
+		})
+		require.NoError(t, err)
+		ev, err := f.GetEvent(ctx, base, sid, res.EventID)
+		require.NoError(t, err)
+		var p map[string]any
+		require.NoError(t, json.Unmarshal(ev.Payload, &p))
+		require.Equal(t, big, p["blob"]) // server resolved the $ref stub
+	})
+}
+
+// Cursor pagination past fully-filtered pages: internal-only raw pages at
+// limit 2 return zero visible events but must still advance the cursor.
+func TestEventCursorPagination(t *testing.T) {
+	ctx := context.Background()
+	llmURL, err := f.CreateMockLLMDeployment(ctx, "e2e-ev-page-llm", "pagination mock reply")
+	require.NoError(t, err)
+	require.NoError(t, f.CreateHarnessAgent(ctx, "e2e-ev-page-agent", llmURL, &agentv1alpha1.HarnessSpec{}))
+	require.NoError(t, f.CreateBareEnvironment(ctx, "e2e-ev-page-env"))
+	base, err := f.EventAPIBaseURL(ctx)
+	require.NoError(t, err)
+	sessName := "e2e-ev-page-sess"
+	require.NoError(t, f.CreateEventSession(ctx, sessName, "e2e-ev-page-agent", "e2e-ev-page-env"))
+	t.Cleanup(func() { cleanupSession(t, sessName) })
+	sess, err := f.WaitForSessionPhase(ctx, sessName, agentv1alpha1.SessionPhaseRunning, 3*time.Minute)
+	require.NoError(t, err)
+	sid, err := f.SessionStreamKey(ctx, sess.Namespace, sess.Name)
+	require.NoError(t, err)
+	// Five internal-only events guarantee fully-filtered raw pages at limit 2.
+	for i := range 5 {
+		_, err := f.PostEvent(ctx, base, sid, framework.EventAppend{
+			Type:           events.TypeUserMessage,
+			Visibility:     "internal",
+			Payload:        map[string]any{"msg": fmt.Sprintf("internal %d", i)},
+			IdempotencyKey: fmt.Sprintf("e2e-page-int-%d", i),
+			Producer:       "e2e",
+		})
+		require.NoError(t, err)
+	}
+	last, err := f.PostEvent(ctx, base, sid, framework.EventAppend{
+		Type:           events.TypeUserMessage,
+		Payload:        map[string]any{"msg": "visible"},
+		IdempotencyKey: "e2e-page-user",
+		Producer:       "e2e",
+	})
+	require.NoError(t, err)
+	after := int64(0)
+	found, sawFilteredEmpty := false, false
+	for i := 0; i < 50 && !found; i++ {
+		evs, next, err := f.GetEventsPage(ctx, base, sid, after, 2, "user")
+		require.NoError(t, err)
+		if len(evs) == 0 && next > 0 {
+			sawFilteredEmpty = true
+		}
+		for _, ev := range evs {
+			if ev.EventID == last.EventID {
+				found = true
+			}
+		}
+		if next == 0 {
+			break
+		}
+		after = next
+	}
+	require.True(t, found, "cursor must reach the visible event past filtered pages")
+	require.True(t, sawFilteredEmpty, "a fully-filtered page must still advance the cursor")
 }
 
 func hasEventType(evs []events.Event, typ string) bool {

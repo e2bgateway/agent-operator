@@ -17,6 +17,7 @@ package e2e
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"strings"
@@ -24,7 +25,12 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 	"github.com/e2bgateway/agent-operator/test/framework"
@@ -77,6 +83,24 @@ func TestSessionContinuity(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(done.Status.Output.Raw, &out))
 	require.InDelta(t, float64(1), out.Previous.Round, 0)
+
+	t.Run("LegacyIdle", func(t *testing.T) {
+		sessName := "e2e-idle-legacy"
+		s := &agentv1alpha1.AgentSession{
+			Name: sessName, Namespace: f.Namespace,
+			Spec: agentv1alpha1.AgentSessionSpec{
+				AgentRef:           corev1.LocalObjectReference{Name: "demo"},
+				IdleTimeoutSeconds: new(int64(5)),
+			},
+		}
+		require.NoError(t, f.Client.Create(ctx, s))
+		t.Cleanup(func() { _ = f.Client.Delete(context.Background(), s) })
+		require.NoError(t, f.CreateTask(ctx, "e2e-idle-legacy-task", "demo", []byte(`{"msg":"idle"}`), sessName))
+		_, err := f.WaitForTaskPhase(ctx, "e2e-idle-legacy-task", agentv1alpha1.TaskPhaseSucceeded, 2*time.Minute)
+		require.NoError(t, err)
+		_, err = f.WaitForSessionPhase(ctx, sessName, agentv1alpha1.SessionPhaseIdle, 2*time.Minute)
+		require.NoError(t, err)
+	})
 }
 
 // Demo step 7: pod loss — StatefulSet recreates the Pod, PVC retains session data.
@@ -157,6 +181,50 @@ func TestRevisionRollback(t *testing.T) {
 	require.NoError(t, f.AnnotateAgent(ctx, "demo", "agent.managed.io/rollback-to", "1"))
 	require.NoError(t, f.WaitForRevision(ctx, "demo", 1, 2*time.Minute))
 	require.NoError(t, f.WaitForAgentReady(ctx, "demo", 3*time.Minute))
+
+	t.Run("PruningAndHashDedup", func(t *testing.T) {
+		agentName := "e2e-rev-prune"
+		// Limit set at creation so it doesn't consume a revision.
+		created := &agentv1alpha1.ManagedAgent{
+			Name: agentName, Namespace: f.Namespace,
+			Spec: agentv1alpha1.ManagedAgentSpec{
+				Image:                "mock-runtime:dev",
+				Replicas:             new(int32(1)),
+				Model:                agentv1alpha1.ModelSpec{Endpoint: "http://mock-llm.default.svc:8000/v1", Name: "mock-model"},
+				RevisionHistoryLimit: new(int32(2)),
+			},
+		}
+		if err := f.Client.Create(ctx, created); err != nil && !apierrors.IsAlreadyExists(err) {
+			require.NoError(t, err)
+		}
+		t.Cleanup(func() {
+			var a agentv1alpha1.ManagedAgent
+			if err := f.Client.Get(context.Background(), types.NamespacedName{Name: agentName, Namespace: f.Namespace}, &a); err == nil {
+				_ = f.Client.Delete(context.Background(), &a)
+			}
+		})
+		require.NoError(t, f.WaitForAgentReady(ctx, agentName, 3*time.Minute))
+		for i := 1; i <= 4; i++ {
+			require.NoError(t, f.UpdateAgentPrompt(ctx, agentName, fmt.Sprintf("prune prompt %d", i)))
+			require.NoError(t, f.WaitForRevision(ctx, agentName, int64(i+1), 2*time.Minute))
+		}
+		// Re-applying a retained prompt is hash-deduped: no new revision.
+		require.NoError(t, f.UpdateAgentPrompt(ctx, agentName, "prune prompt 4"))
+		time.Sleep(10 * time.Second)
+		var a agentv1alpha1.ManagedAgent
+		require.NoError(t, f.Client.Get(ctx, types.NamespacedName{Name: agentName, Namespace: f.Namespace}, &a))
+		require.Equal(t, int64(5), a.Status.CurrentRevision)
+		var revs agentv1alpha1.AgentRevisionList
+		require.NoError(t, f.Client.List(ctx, &revs, client.InNamespace(f.Namespace)))
+		var names []string
+		for _, r := range revs.Items {
+			if strings.HasPrefix(r.Name, agentName+"-rev-") {
+				names = append(names, r.Name)
+			}
+		}
+		require.LessOrEqual(t, len(names), 2)
+		require.Contains(t, names, agentName+"-rev-5") // current always kept
+	})
 }
 
 // TokensPerDay budget already consumed by earlier successful tasks
@@ -218,4 +286,61 @@ func TestMCPAdapter(t *testing.T) {
 	result := call["result"].(map[string]any)
 	require.Equal(t, false, result["isError"])
 	require.Contains(t, result["content"].([]any)[0].(map[string]any)["text"], "mcp-e2e")
+
+	t.Run("SessionIdScoping", func(t *testing.T) {
+		call := post(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"write","arguments":{"path":"mcp-scope.txt","content":"scoped-content","sessionId":"e2emcpscope"}}}`)
+		result := call["result"].(map[string]any)
+		require.Equal(t, false, result["isError"])
+		// REST read with the same sessionId sees the file.
+		resp, err := http.Post(base+"/tools/read", "application/json", strings.NewReader(`{"path":"mcp-scope.txt","sessionId":"e2emcpscope"}`))
+		require.NoError(t, err)
+		defer func() { _ = resp.Body.Close() }()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		var out map[string]any
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&out))
+		require.Equal(t, "scoped-content", out["content"])
+		// The default REST workspace does NOT see the session-scoped file.
+		resp2, err := http.Post(base+"/tools/read", "application/json", strings.NewReader(`{"path":"mcp-scope.txt"}`))
+		require.NoError(t, err)
+		defer func() { _ = resp2.Body.Close() }()
+		require.NotEqual(t, http.StatusOK, resp2.StatusCode)
+		// Without sessionId, MCP calls share the "mcp" workspace.
+		w := post(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"write","arguments":{"path":"mcp-shared.txt","content":"shared"}}}`)
+		require.Equal(t, false, w["result"].(map[string]any)["isError"])
+		r := post(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"read","arguments":{"path":"mcp-shared.txt"}}}`)
+		rr := r["result"].(map[string]any)
+		require.Equal(t, false, rr["isError"])
+		require.Contains(t, rr["content"].([]any)[0].(map[string]any)["text"], "shared")
+	})
+}
+
+// An environment whose template is missing goes Degraded/TemplateNotFound,
+// then recovers to Ready once the template appears (revalidation cadence).
+func TestEnvironmentRecovery(t *testing.T) {
+	ctx := context.Background()
+	envName := "e2e-env-recover"
+	require.NoError(t, f.CreateEnvironment(ctx, envName, "e2e-env-recover-tmpl"))
+	t.Cleanup(func() {
+		var env agentv1alpha1.AgentEnvironment
+		if err := f.Client.Get(context.Background(), types.NamespacedName{Name: envName, Namespace: f.Namespace}, &env); err == nil {
+			_ = f.Client.Delete(context.Background(), &env)
+		}
+	})
+	require.Eventually(t, func() bool {
+		var env agentv1alpha1.AgentEnvironment
+		if err := f.Client.Get(ctx, types.NamespacedName{Name: envName, Namespace: f.Namespace}, &env); err != nil {
+			return false
+		}
+		c := meta.FindStatusCondition(env.Status.Conditions, agentv1alpha1.ConditionTemplateNotFound)
+		return env.Status.Phase == agentv1alpha1.PhaseDegraded && c != nil && c.Status == metav1.ConditionTrue
+	}, 2*time.Minute, 2*time.Second)
+	require.NoError(t, f.CreateSandboxTemplate(ctx, "e2e-env-recover-tmpl"))
+	// Ready within the 30s revalidation cadence.
+	require.Eventually(t, func() bool {
+		var env agentv1alpha1.AgentEnvironment
+		if err := f.Client.Get(ctx, types.NamespacedName{Name: envName, Namespace: f.Namespace}, &env); err != nil {
+			return false
+		}
+		return env.Status.Phase == agentv1alpha1.PhaseReady
+	}, 2*time.Minute, 2*time.Second)
 }
