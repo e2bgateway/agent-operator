@@ -136,7 +136,7 @@ func withRenderDefaults(h *agentv1alpha1.HarnessSpec) *agentv1alpha1.HarnessSpec
 			r.Enabled = new(true)
 		}
 		if r.MaxAttempts == nil {
-			r.MaxAttempts = new(int32(5))
+			r.MaxAttempts = new(harness.DefaultRecoveryAttempts)
 		}
 		if r.Backoff == "" {
 			r.Backoff = "exponential"

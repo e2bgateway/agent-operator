@@ -18,14 +18,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/yaml"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
+	"github.com/e2bgateway/agent-operator/pkg/harness"
 )
 
 // waitRefNotFound waits until the shared cache observed the AgentHarness
@@ -105,13 +108,18 @@ func TestHarnessRefSubfieldsInheritThroughAdmission(t *testing.T) {
 	eventually(t, 30*time.Second, func() bool {
 		return k8sClient.Get(ctx, types.NamespacedName{Name: s.Name + "-harness-config", Namespace: "default"}, &cm) == nil
 	})
-	cfg := cm.Data["config.yaml"]
-	require.Contains(t, cfg, `compaction: "off"`)       // ref inherited, not defaulted automatic
-	require.Contains(t, cfg, "checkpointEveryTurns: 2") // inline wins
-	require.Contains(t, cfg, "maxAttempts: 7")          // inline wins
-	require.Contains(t, cfg, "backoff: linear")         // ref inherited
-	require.Contains(t, cfg, "enabled: false")          // recovery + streaming inherit the ref
-	require.Contains(t, cfg, "protocol: sse")           // render default fills the ref gap
+	var rendered harness.Config
+	require.NoError(t, yaml.Unmarshal([]byte(cm.Data["config.yaml"]), &rendered))
+	hl := rendered.Harness
+	assert.Equal(t, "off", hl.Compaction)              // ref inherited, not defaulted automatic
+	assert.Equal(t, int32(2), hl.CheckpointEveryTurns) // inline wins
+	assert.Equal(t, int32(7), hl.Recovery.MaxAttempts) // inline wins
+	assert.Equal(t, "linear", hl.Recovery.Backoff)     // ref inherited
+	require.NotNil(t, hl.Recovery.Enabled)
+	assert.False(t, *hl.Recovery.Enabled) // ref inherited
+	require.NotNil(t, hl.Streaming.Enabled)
+	assert.False(t, *hl.Streaming.Enabled)        // ref inherited
+	assert.Equal(t, "sse", hl.Streaming.Protocol) // render default fills the ref gap
 }
 
 // A missing ref target defers provisioning (no Pod) until it appears.

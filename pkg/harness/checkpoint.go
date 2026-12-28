@@ -29,8 +29,9 @@ import (
 	"github.com/e2bgateway/agent-operator/pkg/modeladapter"
 )
 
-// defaultRecoveryAttempts matches HarnessSpec.Recovery.MaxAttempts' default.
-const defaultRecoveryAttempts = 5
+// DefaultRecoveryAttempts is the recovery.maxAttempts fallback applied at
+// config render (harnessctrl.withRenderDefaults), after the harness.ref merge.
+const DefaultRecoveryAttempts int32 = 5
 
 // harnessCheckpointPrefix selects conversation checkpoints from the keyed
 // history, separate from the session controller's lifecycle anchors
