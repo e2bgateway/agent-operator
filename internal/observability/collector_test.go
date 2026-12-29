@@ -1,0 +1,99 @@
+// Copyright e2bgateway
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package observability
+
+import (
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
+)
+
+func gaugeValue(t *testing.T, reg *prometheus.Registry, name string, labels map[string]string) float64 {
+	t.Helper()
+	fams, err := reg.Gather()
+	require.NoError(t, err)
+	for _, fam := range fams {
+		if fam.GetName() != name {
+			continue
+		}
+		for _, m := range fam.GetMetric() {
+			match := true
+			for k, v := range labels {
+				found := false
+				for _, lp := range m.GetLabel() {
+					if lp.GetName() == k && lp.GetValue() == v {
+						found = true
+					}
+				}
+				if !found {
+					match = false
+				}
+			}
+			if match {
+				return m.GetGauge().GetValue()
+			}
+		}
+	}
+	return -1 // absent series
+}
+
+func TestStateCollector(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, agentv1alpha1.AddToScheme(s))
+	now := metav1.Now()
+	old := metav1.NewTime(time.Now().Add(-25 * time.Hour))
+	pending := &agentv1alpha1.AgentTask{
+		Name: "p1", Namespace: "ns1",
+		Spec: agentv1alpha1.AgentTaskSpec{AgentRef: corev1.LocalObjectReference{Name: "a1"}},
+	}
+	pending.Status.Phase = agentv1alpha1.TaskPhasePending
+	fresh := &agentv1alpha1.AgentTask{
+		Name: "done-fresh", Namespace: "ns1",
+		Spec: agentv1alpha1.AgentTaskSpec{AgentRef: corev1.LocalObjectReference{Name: "a1"}},
+	}
+	fresh.Status.Phase = agentv1alpha1.TaskPhaseSucceeded
+	fresh.Status.CompletionTime = &now
+	fresh.Status.Usage = &agentv1alpha1.TaskUsage{InputTokens: 10, OutputTokens: 20}
+	stale := &agentv1alpha1.AgentTask{
+		Name: "done-old", Namespace: "ns1",
+		Spec: agentv1alpha1.AgentTaskSpec{AgentRef: corev1.LocalObjectReference{Name: "a1"}},
+	}
+	stale.Status.Phase = agentv1alpha1.TaskPhaseSucceeded
+	stale.Status.CompletionTime = &old
+	stale.Status.Usage = &agentv1alpha1.TaskUsage{InputTokens: 1000, OutputTokens: 1000}
+	sess := &agentv1alpha1.AgentSession{
+		Name: "s1", Namespace: "ns1",
+		Spec: agentv1alpha1.AgentSessionSpec{AgentRef: corev1.LocalObjectReference{Name: "a1"}},
+	}
+	sess.Status.Phase = agentv1alpha1.SessionPhaseRunning
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(pending, fresh, stale, sess).
+		WithStatusSubresource(pending, fresh, stale, sess).Build()
+
+	reg := prometheus.NewPedanticRegistry()
+	require.NoError(t, reg.Register(NewStateCollector(c)))
+
+	require.InDelta(t, float64(1), gaugeValue(t, reg, "agent_tasks_pending", map[string]string{"namespace": "ns1", "agent": "a1"}), 0)
+	require.InDelta(t, float64(1), gaugeValue(t, reg, "agent_sessions", map[string]string{"namespace": "ns1", "agent": "a1", "phase": "Running"}), 0)
+	require.InDelta(t, float64(10), gaugeValue(t, reg, "agent_tokens_24h", map[string]string{"namespace": "ns1", "agent": "a1", "direction": "input"}), 0)
+	require.InDelta(t, float64(20), gaugeValue(t, reg, "agent_tokens_24h", map[string]string{"namespace": "ns1", "agent": "a1", "direction": "output"}), 0)
+}
