@@ -15,6 +15,15 @@
 package task
 
 import (
+	"context"
+	"fmt"
+
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 )
 
@@ -55,4 +64,87 @@ func blockingPeer(t *agentv1alpha1.AgentTask, eligible []*agentv1alpha1.AgentTas
 		}
 	}
 	return best
+}
+
+// priorityGate defers t when an eligible higher-ranked pending peer exists.
+// Inactive unless t or an eligible peer carries a non-zero priority, so
+// default-priority workloads keep the legacy admission behavior.
+func (r *AgentTaskReconciler) priorityGate(ctx context.Context, t *agentv1alpha1.AgentTask) (bool, ctrl.Result, error) {
+	var tasks agentv1alpha1.AgentTaskList
+	if err := r.Client.List(ctx, &tasks, client.InNamespace(t.Namespace)); err != nil {
+		return false, ctrl.Result{}, err
+	}
+	active := taskPriority(t) != 0
+	var eligible []*agentv1alpha1.AgentTask
+	for i := range tasks.Items {
+		p := &tasks.Items[i]
+		if p.Name == t.Name || !p.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if p.Status.Phase == agentv1alpha1.TaskPhaseRunning || terminal(p.Status.Phase) {
+			continue
+		}
+		if !r.peerEligible(ctx, p) {
+			continue
+		}
+		if taskPriority(p) != 0 {
+			active = true
+		}
+		eligible = append(eligible, p)
+	}
+	if !active {
+		return false, ctrl.Result{}, nil
+	}
+	blocker := blockingPeer(t, eligible)
+	if blocker == nil {
+		clearDeferred(t)
+		return false, ctrl.Result{}, nil
+	}
+	meta.SetStatusCondition(&t.Status.Conditions, metav1.Condition{
+		Type:               conditionDeferred,
+		Status:             metav1.ConditionTrue,
+		Reason:             "HigherPriorityPending",
+		Message:            fmt.Sprintf("deferring to higher-priority task %s", blocker.Name),
+		ObservedGeneration: t.Generation,
+		LastTransitionTime: metav1.Now(),
+	})
+	if err := r.Client.Status().Update(ctx, t); err != nil {
+		return false, ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	// metrics: Task 4 wires TaskDeferred here, once per deferral episode
+	// (guard on the first Deferred=True transition, before the Set above).
+	return true, ctrl.Result{RequeueAfter: notReadyRequeue}, nil
+}
+
+// clearDeferred flips a stale Deferred condition to False in memory; the
+// admission status write persists it. Runs after quota admission so a task
+// deferred by a since-finished peer is released even when the gate is inactive.
+func clearDeferred(t *agentv1alpha1.AgentTask) {
+	if c := meta.FindStatusCondition(t.Status.Conditions, conditionDeferred); c != nil && c.Status == metav1.ConditionTrue {
+		meta.SetStatusCondition(&t.Status.Conditions, metav1.Condition{
+			Type:               conditionDeferred,
+			Status:             metav1.ConditionFalse,
+			Reason:             "Admitted",
+			Message:            "no higher-priority pending peer",
+			ObservedGeneration: t.Generation,
+			LastTransitionTime: metav1.Now(),
+		})
+	}
+}
+
+// peerEligible reports whether a pending peer could run if admitted: its
+// agent exists and is Ready, and its session (when referenced) exists.
+func (r *AgentTaskReconciler) peerEligible(ctx context.Context, p *agentv1alpha1.AgentTask) bool {
+	var a agentv1alpha1.ManagedAgent
+	if err := r.Client.Get(ctx, types.NamespacedName{Name: p.Spec.AgentRef.Name, Namespace: p.Namespace}, &a); err != nil ||
+		a.Status.Phase != agentv1alpha1.PhaseReady {
+		return false
+	}
+	if p.Spec.SessionRef != nil {
+		var s agentv1alpha1.AgentSession
+		if err := r.Client.Get(ctx, types.NamespacedName{Name: p.Spec.SessionRef.Name, Namespace: p.Namespace}, &s); err != nil {
+			return false
+		}
+	}
+	return true
 }

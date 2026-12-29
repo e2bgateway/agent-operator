@@ -154,6 +154,12 @@ func (r *AgentTaskReconciler) reconcileSessionMode(ctx context.Context, t *agent
 	}
 	meta.RemoveStatusCondition(&t.Status.Conditions, agentv1alpha1.ConditionSessionNotRunning)
 
+	// Priority ordering: a higher-ranked eligible pending peer defers this
+	// task (only active when a non-zero priority is in play).
+	if deferred, res, err := r.priorityGate(ctx, t); err != nil || deferred {
+		return res, err
+	}
+
 	// Quota admission applies to appended work exactly as to dispatch.
 	if allowed, reason, err := governance.CheckQuota(ctx, r.Client, t.Namespace, 0, 1, 0); err != nil {
 		return ctrl.Result{}, err
@@ -161,6 +167,7 @@ func (r *AgentTaskReconciler) reconcileSessionMode(ctx context.Context, t *agent
 		return r.conditionRequeue(ctx, t, agentv1alpha1.ConditionQuotaExceeded, reason, notReadyRequeue)
 	}
 	meta.RemoveStatusCondition(&t.Status.Conditions, agentv1alpha1.ConditionQuotaExceeded)
+	clearDeferred(t)
 
 	eventID, err := r.Events.AppendIfAbsent(ctx, sessionStreamKey(sess), "task:"+string(t.UID), events.Event{
 		Type:          events.TypeUserMessage,

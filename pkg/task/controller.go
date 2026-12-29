@@ -267,6 +267,12 @@ func (r *AgentTaskReconciler) dispatch(ctx context.Context, t *agentv1alpha1.Age
 	}
 	meta.RemoveStatusCondition(&t.Status.Conditions, agentv1alpha1.ConditionSessionNotRunning)
 
+	// Priority ordering: a higher-ranked eligible pending peer defers this
+	// task (only active when a non-zero priority is in play).
+	if deferred, res, err := r.priorityGate(ctx, t); err != nil || deferred {
+		return res, err
+	}
+
 	// Admission gate: a denied task stays Pending with QuotaExceeded and is
 	// retried on the not-ready cadence until budget frees up.
 	if allowed, reason, err := governance.CheckQuota(ctx, r.Client, t.Namespace, 0, 1, 0); err != nil {
@@ -275,6 +281,7 @@ func (r *AgentTaskReconciler) dispatch(ctx context.Context, t *agentv1alpha1.Age
 		return r.conditionRequeue(ctx, t, agentv1alpha1.ConditionQuotaExceeded, reason, notReadyRequeue)
 	}
 	meta.RemoveStatusCondition(&t.Status.Conditions, agentv1alpha1.ConditionQuotaExceeded)
+	clearDeferred(t)
 
 	// Sandbox gate: resolve the sandbox endpoint before selecting a runtime
 	// pod. A Running event-mode session's Ready sandbox is reused as-is
