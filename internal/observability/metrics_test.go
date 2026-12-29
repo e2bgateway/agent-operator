@@ -96,6 +96,7 @@ func TestMetricsTransitions(t *testing.T) {
 	require.Equal(t, uint64(0), histogramCount(t, reg, "agent_task_queue_wait_seconds"))
 }
 
+// No assertions: any panic on a nil receiver fails the test.
 func TestNilMetricsSafe(t *testing.T) {
 	var m *Metrics
 	m.MustRegister(prometheus.NewPedanticRegistry())

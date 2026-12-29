@@ -231,7 +231,13 @@ func (r *AgentTaskReconciler) awaitSyncReply(ctx context.Context, t *agentv1alph
 			fmt.Sprintf("sync execution timed out after %s awaiting assistant reply", timeout))
 	}
 	if meta.FindStatusCondition(t.Status.Conditions, conditionSyncWaiting) == nil {
+		now := metav1.Now()
 		t.Status.Phase = agentv1alpha1.TaskPhaseRunning
+		// Mirror dispatch: the first Running transition starts the clock so
+		// queue-wait and duration histograms cover sync-mode tasks too.
+		if t.Status.StartTime == nil {
+			t.Status.StartTime = &now
+		}
 		t.Status.ObservedGeneration = t.Generation
 		meta.SetStatusCondition(&t.Status.Conditions, metav1.Condition{
 			Type:               conditionSyncWaiting,
@@ -243,6 +249,7 @@ func (r *AgentTaskReconciler) awaitSyncReply(ctx context.Context, t *agentv1alph
 		if err := r.Client.Status().Update(ctx, t); err != nil {
 			return ctrl.Result{}, client.IgnoreNotFound(err)
 		}
+		r.Metrics.TaskStarted(t.Namespace, t.Spec.AgentRef.Name, t.CreationTimestamp, *t.Status.StartTime)
 		// Activity touch doubles as wake-on-task: an idle-paused session must
 		// resume so the harness can produce the awaited reply.
 		r.touchSession(ctx, sess)

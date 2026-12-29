@@ -37,8 +37,9 @@ func taskPriority(t *agentv1alpha1.AgentTask) int32 {
 	return *t.Spec.Priority
 }
 
-// outranks is a total order: priority desc, creation asc, name asc.
-// A total order guarantees the top-ranked peer is never itself deferred.
+// outranks is a total order within one namespace: priority desc, creation
+// asc, name asc; callers must scope peers per namespace (the gate lists with
+// client.InNamespace). A total order keeps the top-ranked peer from deferring.
 func outranks(a, b *agentv1alpha1.AgentTask) bool {
 	if pa, pb := taskPriority(a), taskPriority(b); pa != pb {
 		return pa > pb
@@ -53,7 +54,13 @@ func outranks(a, b *agentv1alpha1.AgentTask) bool {
 func blockingPeer(t *agentv1alpha1.AgentTask, eligible []*agentv1alpha1.AgentTask) *agentv1alpha1.AgentTask {
 	var best *agentv1alpha1.AgentTask
 	for _, p := range eligible {
-		if p.UID == t.UID {
+		// Hand-built objects may carry no UID; fall back to namespace+name
+		// so empty-UID peers are not all mistaken for self.
+		if t.UID != "" {
+			if p.UID == t.UID {
+				continue
+			}
+		} else if p.Namespace == t.Namespace && p.Name == t.Name {
 			continue
 		}
 		if !outranks(p, t) {
@@ -84,7 +91,11 @@ func (r *AgentTaskReconciler) priorityGate(ctx context.Context, t *agentv1alpha1
 		if p.Status.Phase == agentv1alpha1.TaskPhaseRunning || terminal(p.Status.Phase) {
 			continue
 		}
-		if !r.peerEligible(ctx, p) {
+		ok, err := r.peerEligible(ctx, p)
+		if err != nil {
+			return false, ctrl.Result{}, err
+		}
+		if !ok {
 			continue
 		}
 		if taskPriority(p) != 0 {
@@ -93,6 +104,7 @@ func (r *AgentTaskReconciler) priorityGate(ctx context.Context, t *agentv1alpha1
 		eligible = append(eligible, p)
 	}
 	if !active {
+		clearDeferred(t)
 		return false, ctrl.Result{}, nil
 	}
 	blocker := blockingPeer(t, eligible)
@@ -135,19 +147,22 @@ func clearDeferred(t *agentv1alpha1.AgentTask) {
 	}
 }
 
-// peerEligible reports whether a pending peer could run if admitted: its
-// agent exists and is Ready, and its session (when referenced) exists.
-func (r *AgentTaskReconciler) peerEligible(ctx context.Context, p *agentv1alpha1.AgentTask) bool {
+// peerEligible reports whether a pending peer could run if admitted: agent
+// exists and Ready, session (when referenced) exists. NotFound/not-Ready mean
+// ineligible; transient API errors propagate instead of silently admitting.
+func (r *AgentTaskReconciler) peerEligible(ctx context.Context, p *agentv1alpha1.AgentTask) (bool, error) {
 	var a agentv1alpha1.ManagedAgent
-	if err := r.Client.Get(ctx, types.NamespacedName{Name: p.Spec.AgentRef.Name, Namespace: p.Namespace}, &a); err != nil ||
-		a.Status.Phase != agentv1alpha1.PhaseReady {
-		return false
+	if err := r.Client.Get(ctx, types.NamespacedName{Name: p.Spec.AgentRef.Name, Namespace: p.Namespace}, &a); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	if a.Status.Phase != agentv1alpha1.PhaseReady {
+		return false, nil
 	}
 	if p.Spec.SessionRef != nil {
 		var s agentv1alpha1.AgentSession
 		if err := r.Client.Get(ctx, types.NamespacedName{Name: p.Spec.SessionRef.Name, Namespace: p.Namespace}, &s); err != nil {
-			return false
+			return false, client.IgnoreNotFound(err)
 		}
 	}
-	return true
+	return true, nil
 }

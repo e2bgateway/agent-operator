@@ -22,12 +22,14 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/e2bgateway/agent-operator/internal/observability"
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
+	"github.com/e2bgateway/agent-operator/pkg/events"
 	pkgruntime "github.com/e2bgateway/agent-operator/pkg/runtime"
 )
 
@@ -101,4 +103,76 @@ func TestTaskMetricsOnDispatchAndCompletion(t *testing.T) {
 	require.InDelta(t, float64(1), completed, 1e-9, "one terminal transition, no double-count")
 	require.Equal(t, uint64(1), queueWait)
 	require.Equal(t, uint64(1), duration)
+}
+
+// F10: the sync-mode Running transition (awaitSyncReply) must set StartTime
+// and observe queue-wait exactly once; later wait requeues must not re-observe.
+func TestSyncWaitSetsStartTimeAndQueueWait(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, agentv1alpha1.AddToScheme(s))
+	const ns = "sw-ns"
+	task := &agentv1alpha1.AgentTask{
+		Name: "sw-task", Namespace: ns, UID: "sw-uid",
+		CreationTimestamp: metav1.NewTime(time.Now().Add(-5 * time.Second)),
+		Spec: agentv1alpha1.AgentTaskSpec{
+			AgentRef: corev1.LocalObjectReference{Name: "sw-agent"},
+			Input:    runtime.RawExtension{Raw: []byte(`{"message":"hi"}`)},
+		},
+	}
+	sess := &agentv1alpha1.AgentSession{
+		Name: "sw-sess", Namespace: ns,
+		Spec: agentv1alpha1.AgentSessionSpec{
+			AgentRef:  corev1.LocalObjectReference{Name: "sw-agent"},
+			Execution: &agentv1alpha1.SessionExecution{Mode: "sync"},
+		},
+	}
+	sess.Status.Phase = agentv1alpha1.SessionPhaseRunning
+	sess.Status.SessionID = "sw-stream"
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(task, sess).
+		WithStatusSubresource(task, sess).Build()
+
+	store := events.NewMemoryStore()
+	key := sessionStreamKey(sess)
+	id, err := store.AppendIfAbsent(context.Background(), key, "task:sw-uid", events.Event{
+		Type:          events.TypeUserMessage,
+		Producer:      "agent-operator",
+		CorrelationID: "sw-task",
+		Payload:       []byte(`{"message":"hi"}`),
+	})
+	require.NoError(t, err)
+	trigger, err := store.Get(context.Background(), key, id)
+	require.NoError(t, err)
+
+	reg := prometheus.NewPedanticRegistry()
+	m := observability.NewMetrics()
+	m.MustRegister(reg)
+	r := &AgentTaskReconciler{Client: c, Scheme: s, Events: store, Metrics: m}
+
+	res, err := r.awaitSyncReply(context.Background(), task, sess, trigger, map[string]any{})
+	require.NoError(t, err)
+	require.Equal(t, r.syncPoll(), res.RequeueAfter)
+	require.Equal(t, agentv1alpha1.TaskPhaseRunning, task.Status.Phase)
+	require.NotNil(t, task.Status.StartTime, "sync-mode Running transition must set StartTime")
+	require.Equal(t, uint64(1), histogramSamples(t, reg, "agent_task_queue_wait_seconds"))
+
+	// A wait requeue (SyncWaiting already set) must not re-observe queue-wait.
+	_, err = r.awaitSyncReply(context.Background(), task, sess, trigger, map[string]any{})
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), histogramSamples(t, reg, "agent_task_queue_wait_seconds"))
+}
+
+func histogramSamples(t *testing.T, reg *prometheus.Registry, name string) uint64 {
+	t.Helper()
+	fams, err := reg.Gather()
+	require.NoError(t, err)
+	var n uint64
+	for _, fam := range fams {
+		if fam.GetName() != name {
+			continue
+		}
+		for _, mm := range fam.GetMetric() {
+			n += mm.GetHistogram().GetSampleCount()
+		}
+	}
+	return n
 }

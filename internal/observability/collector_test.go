@@ -67,6 +67,12 @@ func TestStateCollector(t *testing.T) {
 		Spec: agentv1alpha1.AgentTaskSpec{AgentRef: corev1.LocalObjectReference{Name: "a1"}},
 	}
 	pending.Status.Phase = agentv1alpha1.TaskPhasePending
+	// F7: a Running task on the same namespace/agent must not count as pending.
+	running := &agentv1alpha1.AgentTask{
+		Name: "r1", Namespace: "ns1",
+		Spec: agentv1alpha1.AgentTaskSpec{AgentRef: corev1.LocalObjectReference{Name: "a1"}},
+	}
+	running.Status.Phase = agentv1alpha1.TaskPhaseRunning
 	fresh := &agentv1alpha1.AgentTask{
 		Name: "done-fresh", Namespace: "ns1",
 		Spec: agentv1alpha1.AgentTaskSpec{AgentRef: corev1.LocalObjectReference{Name: "a1"}},
@@ -86,8 +92,8 @@ func TestStateCollector(t *testing.T) {
 		Spec: agentv1alpha1.AgentSessionSpec{AgentRef: corev1.LocalObjectReference{Name: "a1"}},
 	}
 	sess.Status.Phase = agentv1alpha1.SessionPhaseRunning
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(pending, fresh, stale, sess).
-		WithStatusSubresource(pending, fresh, stale, sess).Build()
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(pending, running, fresh, stale, sess).
+		WithStatusSubresource(pending, running, fresh, stale, sess).Build()
 
 	reg := prometheus.NewPedanticRegistry()
 	require.NoError(t, reg.Register(NewStateCollector(c)))
@@ -96,4 +102,15 @@ func TestStateCollector(t *testing.T) {
 	require.InDelta(t, float64(1), gaugeValue(t, reg, "agent_sessions", map[string]string{"namespace": "ns1", "agent": "a1", "phase": "Running"}), 0)
 	require.InDelta(t, float64(10), gaugeValue(t, reg, "agent_tokens_24h", map[string]string{"namespace": "ns1", "agent": "a1", "direction": "input"}), 0)
 	require.InDelta(t, float64(20), gaugeValue(t, reg, "agent_tokens_24h", map[string]string{"namespace": "ns1", "agent": "a1", "direction": "output"}), 0)
+}
+
+// F8: when List fails (here: the scheme lacks the CRD kinds), Collect degrades
+// to absent series — no panic, and the registry still gathers cleanly.
+func TestStateCollectorListErrorDegrades(t *testing.T) {
+	c := fake.NewClientBuilder().WithScheme(runtime.NewScheme()).Build()
+	reg := prometheus.NewPedanticRegistry()
+	require.NoError(t, reg.Register(NewStateCollector(c)))
+	fams, err := reg.Gather()
+	require.NoError(t, err)
+	require.Empty(t, fams)
 }

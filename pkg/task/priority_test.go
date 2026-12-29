@@ -77,4 +77,38 @@ func TestBlockingPeer(t *testing.T) {
 	require.Equal(t, higher, blockingPeer(self, []*agentv1alpha1.AgentTask{high, higher}))
 	// Same priority: an older peer blocks.
 	require.Equal(t, sameOlder, blockingPeer(self, []*agentv1alpha1.AgentTask{sameOlder}))
+	// Same priority, same instant: the name tiebreak decides through blockingPeer.
+	nameTieWinner := prioTask("aaa-tie", i32(5), base)
+	nameTieLoser := prioTask("zzz-tie", i32(5), base)
+	require.Equal(t, nameTieWinner, blockingPeer(self, []*agentv1alpha1.AgentTask{nameTieWinner}))
+	require.Nil(t, blockingPeer(self, []*agentv1alpha1.AgentTask{nameTieLoser}))
+	// Same priority: a newer peer never blocks.
+	sameNewer := prioTask("zzz-newer", i32(5), base.Add(time.Second))
+	require.Nil(t, blockingPeer(self, []*agentv1alpha1.AgentTask{sameNewer}))
+}
+
+func TestBlockingPeerEmptyUIDs(t *testing.T) {
+	base := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	self := prioTask("self", i32(5), base)
+	self.UID = ""
+	self.Namespace = "ns"
+	sameName := prioTask("self", i32(20), base)
+	sameName.UID = ""
+	sameName.Namespace = "ns"
+	other := prioTask("other", i32(20), base)
+	other.UID = ""
+	other.Namespace = "ns"
+	foreignNS := prioTask("self", i32(20), base)
+	foreignNS.UID = ""
+	foreignNS.Namespace = "other-ns"
+
+	// Hand-built objects carry no UID: self-skip falls back to namespace+name,
+	// and distinct empty-UID peers must still be considered.
+	require.Nil(t, blockingPeer(self, []*agentv1alpha1.AgentTask{sameName}))
+	require.Equal(t, other, blockingPeer(self, []*agentv1alpha1.AgentTask{sameName, other}))
+	require.Equal(t, foreignNS, blockingPeer(self, []*agentv1alpha1.AgentTask{foreignNS}))
+	// A UID-bearing task never skips an empty-UID peer, even on a name match.
+	withUID := prioTask("self", i32(5), base)
+	withUID.Namespace = "ns"
+	require.Equal(t, sameName, blockingPeer(withUID, []*agentv1alpha1.AgentTask{sameName}))
 }
