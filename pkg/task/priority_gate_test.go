@@ -186,6 +186,30 @@ func TestTaskDeferredOncePerEpisode(t *testing.T) {
 		"a requeue while already Deferred must not count a second episode")
 }
 
+// The deferred decision is recorded on the live reconcile span so a trace
+// shows why a task was held back.
+func TestPriorityGateDeferredSpanAttribute(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, agentv1alpha1.AddToScheme(s))
+	const ns = "gate-span-ns"
+	agent := gateAgent("span-agent", ns, agentv1alpha1.PhaseReady)
+	high := gateTask("span-high", ns, "span-agent", i32(10), false)
+	low := gateTask("span-low", ns, "span-agent", nil, false)
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(agent, high, low).
+		WithStatusSubresource(agent, high, low).Build()
+	r := &AgentTaskReconciler{Client: c, Scheme: s, Metrics: observability.NewMetrics()}
+	sr := installSpanRecorder(t)
+
+	ctx, span := observability.Tracer().Start(context.Background(), "task.dispatch")
+	deferred, res, err := r.priorityGate(ctx, low)
+	span.End()
+	require.NoError(t, err)
+	require.True(t, deferred)
+	require.Equal(t, notReadyRequeue, res.RequeueAfter)
+	attrs := spanAttrs(sr.Ended())
+	require.Equal(t, "deferred", attrs["task.dispatch"]["task.decision"], "deferred decision on the live span")
+}
+
 func deferredCounter(t *testing.T, reg *prometheus.Registry, ns, agent string) float64 {
 	t.Helper()
 	fams, err := reg.Gather()

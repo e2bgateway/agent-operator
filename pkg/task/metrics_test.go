@@ -74,11 +74,7 @@ func TestTaskMetricsOnDispatchAndCompletion(t *testing.T) {
 		Metrics:    m,
 	}
 	req := reconcile.Request{Name: "m-task", Namespace: ns}
-	sr := tracetest.NewSpanRecorder()
-	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr))
-	prev := otel.GetTracerProvider()
-	otel.SetTracerProvider(tp)
-	t.Cleanup(func() { otel.SetTracerProvider(prev) })
+	sr := installSpanRecorder(t)
 
 	_, err := r.Reconcile(context.Background(), req)
 	require.NoError(t, err)
@@ -93,13 +89,18 @@ func TestTaskMetricsOnDispatchAndCompletion(t *testing.T) {
 	_, err = r.Reconcile(context.Background(), req)
 	require.NoError(t, err)
 
+	ended := sr.Ended()
 	names := map[string]bool{}
-	for _, sp := range sr.Ended() {
+	for _, sp := range ended {
 		names[sp.Name()] = true
 	}
 	require.True(t, names["task.admission"], "admission span emitted")
 	require.True(t, names["task.dispatch"], "dispatch span emitted")
 	require.True(t, names["task.poll"], "poll span emitted")
+	attrs := spanAttrs(ended)
+	require.Equal(t, "0", attrs["task.admission"]["task.priority"], "admission carries the task priority")
+	require.Equal(t, "submitted", attrs["task.dispatch"]["task.outcome"], "dispatch outcome after the Running write")
+	require.Equal(t, "succeeded", attrs["task.poll"]["task.outcome"], "poll outcome after the Succeeded write")
 
 	fams, err := reg.Gather()
 	require.NoError(t, err)
@@ -192,4 +193,55 @@ func histogramSamples(t *testing.T, reg *prometheus.Registry, name string) uint6
 		}
 	}
 	return n
+}
+
+// installSpanRecorder swaps in a recording global tracer provider and
+// restores the previous one on cleanup.
+func installSpanRecorder(t *testing.T) *tracetest.SpanRecorder {
+	t.Helper()
+	sr := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr))
+	prev := otel.GetTracerProvider()
+	otel.SetTracerProvider(tp)
+	t.Cleanup(func() { otel.SetTracerProvider(prev) })
+	return sr
+}
+
+// spanAttrs maps each ended span's name to its attributes (value.String()).
+func spanAttrs(spans []sdktrace.ReadOnlySpan) map[string]map[string]string {
+	out := map[string]map[string]string{}
+	for _, sp := range spans {
+		m := map[string]string{}
+		for _, kv := range sp.Attributes() {
+			m[string(kv.Key)] = kv.Value.String()
+		}
+		out[sp.Name()] = m
+	}
+	return out
+}
+
+// session.reconcile is emitted with identity attributes on the legacy
+// fake-client path (agent absent → AgentNotReady requeue, span still live).
+func TestSessionReconcileSpan(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, agentv1alpha1.AddToScheme(s))
+	const ns = "sess-span-ns"
+	sess := &agentv1alpha1.AgentSession{
+		Name: "sess-span", Namespace: ns,
+		Spec: agentv1alpha1.AgentSessionSpec{AgentRef: corev1.LocalObjectReference{Name: "sess-agent"}},
+	}
+	sess.Status.SessionID = "sess-stream"
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(sess).WithStatusSubresource(sess).Build()
+	sr := installSpanRecorder(t)
+
+	r := &AgentSessionReconciler{Client: c, Scheme: s}
+	_, err := r.Reconcile(context.Background(), reconcile.Request{Name: "sess-span", Namespace: ns})
+	require.NoError(t, err)
+
+	attrs := spanAttrs(sr.Ended())
+	require.Contains(t, attrs, "session.reconcile", "session span emitted")
+	require.Equal(t, ns, attrs["session.reconcile"]["k8s.namespace.name"])
+	require.Equal(t, "sess-agent", attrs["session.reconcile"]["agent.name"])
+	require.Equal(t, "sess-span", attrs["session.reconcile"]["session.name"])
+	require.Equal(t, "sess-stream", attrs["session.reconcile"]["session.id"])
 }
