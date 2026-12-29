@@ -32,6 +32,7 @@ import (
 
 	"github.com/e2bgateway/agent-operator/internal/goruntime"
 	"github.com/e2bgateway/agent-operator/internal/metrics"
+	"github.com/e2bgateway/agent-operator/internal/observability"
 	agentctrl "github.com/e2bgateway/agent-operator/pkg/agent"
 	agentruntimectrl "github.com/e2bgateway/agent-operator/pkg/agentruntime"
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
@@ -84,6 +85,8 @@ func main() {
 	// Augment (not replace) the controller-runtime registry: it already
 	// carries Go/process/workqueue/client-go metrics from init time.
 	metrics.RegisterBuildInfo(ctrlmetrics.Registry, "agent_operator")
+	obsMetrics := observability.NewMetrics()
+	obsMetrics.MustRegister(ctrlmetrics.Registry)
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:                 scheme,
@@ -94,6 +97,10 @@ func main() {
 	})
 	if err != nil {
 		ctrl.Log.Error(err, "unable to start manager")
+		os.Exit(1)
+	}
+	if err := ctrlmetrics.Registry.Register(observability.NewStateCollector(mgr.GetClient())); err != nil {
+		ctrl.Log.Error(err, "unable to register observability state collector")
 		os.Exit(1)
 	}
 
@@ -139,6 +146,7 @@ func main() {
 	if err := (&agentctrl.ManagedAgentReconciler{
 		Client: mgr.GetClient(), Scheme: mgr.GetScheme(), RESTMapper: mgr.GetRESTMapper(),
 		HarnessImage: *harnessImage, EventAPIEnabled: eventStore != nil,
+		Metrics: obsMetrics,
 	}).SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to create controller", "controller", "ManagedAgent")
 		os.Exit(1)
@@ -176,7 +184,8 @@ func main() {
 			Adapters:      pkgruntime.NewAdapterSet(runtimeClient),
 			RuntimeURLFor: taskctrl.DefaultRuntimeURL,
 		},
-		Events: eventStore,
+		Events:  eventStore,
+		Metrics: obsMetrics,
 	}).SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to create controller", "controller", "AgentTask")
 		os.Exit(1)

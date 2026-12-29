@@ -676,6 +676,7 @@ func (r *AgentTaskReconciler) succeedSessionTask(ctx context.Context, t *agentv1
 	if err := r.Client.Status().Update(ctx, t); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	r.Metrics.TaskCompleted(t.Namespace, t.Spec.AgentRef.Name, agentv1alpha1.TaskPhaseSucceeded, t.Status.StartTime, t.Status.CompletionTime)
 	r.doCallback(ctx, t)
 	// Activity touch doubles as wake-on-task for an idle-paused session.
 	r.touchSession(ctx, sess)

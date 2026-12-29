@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"github.com/e2bgateway/agent-operator/internal/observability"
 	"github.com/e2bgateway/agent-operator/pkg/agent"
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 	"github.com/e2bgateway/agent-operator/pkg/environment"
@@ -81,6 +82,8 @@ type AgentTaskReconciler struct {
 	// the operator-managed event-api data plane; tests: memory store). nil
 	// skips all event paths, preserving legacy behavior.
 	Events events.EventStore
+	// Metrics records business transitions; nil disables (legacy behavior).
+	Metrics *observability.Metrics
 
 	// Test overrides for the sync-reply wait window and poll cadence.
 	syncWaitTimeout  time.Duration
@@ -484,6 +487,7 @@ func (r *AgentTaskReconciler) dispatch(ctx context.Context, t *agentv1alpha1.Age
 	if err := r.Client.Status().Update(ctx, t); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	r.Metrics.TaskStarted(t.Namespace, t.Spec.AgentRef.Name, t.CreationTimestamp, *t.Status.StartTime)
 	if sess != nil {
 		// External mode has no pod to bind; activity/context still advance.
 		if pod != nil {
@@ -599,6 +603,7 @@ func (r *AgentTaskReconciler) poll(ctx context.Context, t *agentv1alpha1.AgentTa
 		if err := r.Client.Status().Update(ctx, t); err != nil {
 			return ctrl.Result{}, client.IgnoreNotFound(err)
 		}
+		r.Metrics.TaskCompleted(t.Namespace, t.Spec.AgentRef.Name, agentv1alpha1.TaskPhaseSucceeded, t.Status.StartTime, t.Status.CompletionTime)
 		r.doCallback(ctx, t)
 		// Best-effort terminal append: the task already succeeded, so a
 		// store failure must not fail it (EventStoreReady degradation is the
@@ -827,6 +832,7 @@ func (r *AgentTaskReconciler) finishTask(ctx context.Context, t *agentv1alpha1.A
 	if err := r.Client.Status().Update(ctx, t); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	r.Metrics.TaskCompleted(t.Namespace, t.Spec.AgentRef.Name, finalPhase, t.Status.StartTime, t.Status.CompletionTime)
 	r.doCallback(ctx, t)
 	r.touchSession(ctx, sess)
 	return ctrl.Result{}, nil

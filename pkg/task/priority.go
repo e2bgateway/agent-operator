@@ -100,6 +100,7 @@ func (r *AgentTaskReconciler) priorityGate(ctx context.Context, t *agentv1alpha1
 		clearDeferred(t)
 		return false, ctrl.Result{}, nil
 	}
+	wasDeferred := meta.IsStatusConditionTrue(t.Status.Conditions, conditionDeferred)
 	meta.SetStatusCondition(&t.Status.Conditions, metav1.Condition{
 		Type:               conditionDeferred,
 		Status:             metav1.ConditionTrue,
@@ -111,8 +112,10 @@ func (r *AgentTaskReconciler) priorityGate(ctx context.Context, t *agentv1alpha1
 	if err := r.Client.Status().Update(ctx, t); err != nil {
 		return false, ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	// metrics: Task 4 wires TaskDeferred here, once per deferral episode
-	// (guard on the first Deferred=True transition, before the Set above).
+	// Count once per deferral episode, not per requeue.
+	if !wasDeferred {
+		r.Metrics.TaskDeferred(t.Namespace, t.Spec.AgentRef.Name)
+	}
 	return true, ctrl.Result{RequeueAfter: notReadyRequeue}, nil
 }
 
