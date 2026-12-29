@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -138,6 +140,14 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return r.reconcileRunning(ctx, &t)
 	}
 
+	ctx, span := observability.Tracer().Start(ctx, "task.admission", trace.WithAttributes(
+		attribute.String("k8s.namespace.name", t.Namespace),
+		attribute.String("agent.name", t.Spec.AgentRef.Name),
+		attribute.String("task.name", t.Name),
+		attribute.Int64("task.priority", int64(taskPriority(&t))),
+	))
+	defer span.End()
+
 	var a agentv1alpha1.ManagedAgent
 	err := r.Client.Get(ctx, types.NamespacedName{Name: t.Spec.AgentRef.Name, Namespace: t.Namespace}, &a)
 	if apierrors.IsNotFound(err) || (err == nil && a.Status.Phase != agentv1alpha1.PhaseReady) {
@@ -246,6 +256,9 @@ func (r *AgentTaskReconciler) conditionRequeue(ctx context.Context, t *agentv1al
 }
 
 func (r *AgentTaskReconciler) dispatch(ctx context.Context, t *agentv1alpha1.AgentTask, a *agentv1alpha1.ManagedAgent, sess *agentv1alpha1.AgentSession) (ctrl.Result, error) {
+	ctx, span := observability.Tracer().Start(ctx, "task.dispatch")
+	defer span.End()
+
 	// Runtime gate: session.runtimeRef > agent.runtimeRef > legacy. An
 	// unresolvable or not-Ready runtime requeues with RuntimeNotReady —
 	// never a silent legacy fallback.
@@ -488,6 +501,7 @@ func (r *AgentTaskReconciler) dispatch(ctx context.Context, t *agentv1alpha1.Age
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	r.Metrics.TaskStarted(t.Namespace, t.Spec.AgentRef.Name, t.CreationTimestamp, *t.Status.StartTime)
+	span.SetAttributes(attribute.String("task.outcome", "submitted"))
 	if sess != nil {
 		// External mode has no pod to bind; activity/context still advance.
 		if pod != nil {
@@ -508,6 +522,9 @@ func (r *AgentTaskReconciler) dispatch(ctx context.Context, t *agentv1alpha1.Age
 }
 
 func (r *AgentTaskReconciler) poll(ctx context.Context, t *agentv1alpha1.AgentTask, sess *agentv1alpha1.AgentSession) (ctrl.Result, error) {
+	ctx, span := observability.Tracer().Start(ctx, "task.poll")
+	defer span.End()
+
 	// Lenient agent/runtime resolution: a missing or not-Ready runtime
 	// yields nil and the dispatch-time annotation record carries the target.
 	var a agentv1alpha1.ManagedAgent
@@ -604,6 +621,7 @@ func (r *AgentTaskReconciler) poll(ctx context.Context, t *agentv1alpha1.AgentTa
 			return ctrl.Result{}, client.IgnoreNotFound(err)
 		}
 		r.Metrics.TaskCompleted(t.Namespace, t.Spec.AgentRef.Name, agentv1alpha1.TaskPhaseSucceeded, t.Status.StartTime, t.Status.CompletionTime)
+		span.SetAttributes(attribute.String("task.outcome", "succeeded"))
 		r.doCallback(ctx, t)
 		// Best-effort terminal append: the task already succeeded, so a
 		// store failure must not fail it (EventStoreReady degradation is the

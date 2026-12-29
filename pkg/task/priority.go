@@ -18,6 +18,8 @@ import (
 	"context"
 	"fmt"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -128,6 +130,7 @@ func (r *AgentTaskReconciler) priorityGate(ctx context.Context, t *agentv1alpha1
 	if !wasDeferred {
 		r.Metrics.TaskDeferred(t.Namespace, t.Spec.AgentRef.Name)
 	}
+	trace.SpanFromContext(ctx).SetAttributes(attribute.String("task.decision", "deferred"))
 	return true, ctrl.Result{RequeueAfter: notReadyRequeue}, nil
 }
 

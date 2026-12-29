@@ -19,6 +19,8 @@ import (
 	"context"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -29,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"github.com/e2bgateway/agent-operator/internal/observability"
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 	"github.com/e2bgateway/agent-operator/pkg/events"
 )
@@ -59,6 +62,13 @@ func (r *AgentSessionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if err := r.Client.Get(ctx, req.NamespacedName, &s); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	ctx, span := observability.Tracer().Start(ctx, "session.reconcile", trace.WithAttributes(
+		attribute.String("k8s.namespace.name", s.Namespace),
+		attribute.String("agent.name", s.Spec.AgentRef.Name),
+		attribute.String("session.name", s.Name),
+		attribute.String("session.id", s.Status.SessionID),
+	))
+	defer span.End()
 	if !s.DeletionTimestamp.IsZero() {
 		// Always finalize: a session may have switched event-mode → legacy
 		// before deletion while still carrying the cleanup finalizer.

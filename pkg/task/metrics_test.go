@@ -21,6 +21,9 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -71,6 +74,12 @@ func TestTaskMetricsOnDispatchAndCompletion(t *testing.T) {
 		Metrics:    m,
 	}
 	req := reconcile.Request{Name: "m-task", Namespace: ns}
+	sr := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr))
+	prev := otel.GetTracerProvider()
+	otel.SetTracerProvider(tp)
+	t.Cleanup(func() { otel.SetTracerProvider(prev) })
+
 	_, err := r.Reconcile(context.Background(), req)
 	require.NoError(t, err)
 
@@ -83,6 +92,14 @@ func TestTaskMetricsOnDispatchAndCompletion(t *testing.T) {
 	// Terminal re-reconcile must not double-count.
 	_, err = r.Reconcile(context.Background(), req)
 	require.NoError(t, err)
+
+	names := map[string]bool{}
+	for _, sp := range sr.Ended() {
+		names[sp.Name()] = true
+	}
+	require.True(t, names["task.admission"], "admission span emitted")
+	require.True(t, names["task.dispatch"], "dispatch span emitted")
+	require.True(t, names["task.poll"], "poll span emitted")
 
 	fams, err := reg.Gather()
 	require.NoError(t, err)

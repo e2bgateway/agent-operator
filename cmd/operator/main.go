@@ -15,6 +15,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
@@ -77,6 +78,9 @@ func main() {
 	eventAPIDisabled := flag.Bool("event-api-disabled", false, "disable the operator-managed event-api data plane (legacy behavior: controllers run without an event store)")
 	eventAPIPeerLabel := flag.String("event-api-peer-label", "app.kubernetes.io/name=agent-operator", "operator pod label (key=value) allowed ingress to event-api by the rendered NetworkPolicy; must match the operator pod labels (helm wires it from the same helper, honoring nameOverride)")
 	harnessImage := flag.String("harness-image", harnessctrl.DefaultImage, "default platform-harness image for agents whose spec.harness.image is empty")
+	otelEndpoint := flag.String("otel-endpoint", "", "OTLP gRPC endpoint for trace export (empty disables tracing)")
+	otelInsecure := flag.Bool("otel-insecure", false, "disable TLS for the OTLP gRPC trace exporter")
+	otelSampleRatio := flag.Float64("otel-sample-ratio", 1.0, "trace sampling ratio (parent-based)")
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -87,6 +91,19 @@ func main() {
 	metrics.RegisterBuildInfo(ctrlmetrics.Registry, "agent_operator")
 	obsMetrics := observability.NewMetrics()
 	obsMetrics.MustRegister(ctrlmetrics.Registry)
+
+	shutdownTracing, err := observability.SetupTracing(context.Background(), observability.TracingOptions{
+		Endpoint: *otelEndpoint, Insecure: *otelInsecure, SampleRatio: *otelSampleRatio,
+	})
+	if err != nil {
+		ctrl.Log.Error(err, "unable to set up OTel tracing")
+		os.Exit(1)
+	}
+	defer func() {
+		flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = shutdownTracing(flushCtx)
+	}()
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:                 scheme,
