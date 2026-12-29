@@ -131,9 +131,9 @@ func (r *AgentTaskReconciler) priorityGate(ctx context.Context, t *agentv1alpha1
 	return true, ctrl.Result{RequeueAfter: notReadyRequeue}, nil
 }
 
-// clearDeferred flips a stale Deferred condition to False in memory; the
-// admission status write persists it. Runs after quota admission so a task
-// deferred by a since-finished peer is released even when the gate is inactive.
+// clearDeferred flips a stale Deferred condition to False in memory (no-op
+// unless True); the next status write persists it. Called on the gate's
+// inactive/no-blocker paths and after quota admission.
 func clearDeferred(t *agentv1alpha1.AgentTask) {
 	if c := meta.FindStatusCondition(t.Status.Conditions, conditionDeferred); c != nil && c.Status == metav1.ConditionTrue {
 		meta.SetStatusCondition(&t.Status.Conditions, metav1.Condition{
