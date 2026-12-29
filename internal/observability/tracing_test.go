@@ -17,6 +17,7 @@ package observability
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
@@ -26,10 +27,43 @@ import (
 )
 
 func TestSetupTracingDisabled(t *testing.T) {
+	prev := otel.GetTracerProvider()
 	shutdown, err := SetupTracing(context.Background(), TracingOptions{})
 	require.NoError(t, err)
 	require.NotNil(t, shutdown)
+	require.Same(t, prev, otel.GetTracerProvider(), "disabled setup must leave the global provider in place")
 	require.NoError(t, shutdown(context.Background()))
+}
+
+// The endpoint is never dialed: otlptracegrpc.New builds a lazy grpc.ClientConn
+// and no span is ended, so shutdown flushes an empty batch without any export.
+func TestSetupTracingEnabled(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		insecure bool
+	}{
+		{name: "tls", insecure: false},
+		{name: "insecure", insecure: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prev := otel.GetTracerProvider()
+			t.Cleanup(func() { otel.SetTracerProvider(prev) })
+
+			shutdown, err := SetupTracing(context.Background(), TracingOptions{
+				Endpoint:    "127.0.0.1:1",
+				Insecure:    tc.insecure,
+				SampleRatio: 1,
+			})
+			require.NoError(t, err)
+			require.NotNil(t, shutdown)
+			_, ok := otel.GetTracerProvider().(*sdktrace.TracerProvider)
+			require.True(t, ok, "enabled setup must install the SDK tracer provider globally")
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			require.NoError(t, shutdown(ctx))
+		})
+	}
 }
 
 func TestTracerEmitsSpans(t *testing.T) {
