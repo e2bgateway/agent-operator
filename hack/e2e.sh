@@ -62,7 +62,7 @@ fi
 KC=$(mktemp)
 kind get kubeconfig --name "$CLUSTER" > "$KC"
 # 40m: the legacy suite plus phase-2 event-mode and phase-3 harness scenarios
-# plus the lifecycle/governance/task-mode coverage suites. 35 tests total.
+# plus the lifecycle/governance/task-mode coverage suites. 36 tests total.
 E2E_KUBECONFIG="$KC" go test ./test/e2e/... -count=1 -timeout 40m -v
 rm -f "$KC"
 echo "E2E OK"
