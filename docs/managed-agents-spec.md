@@ -113,9 +113,8 @@ Implemented: legacy dispatch (opaque input, retry, timeout, callback,
 finalizer cancel, usage), runtimeRef adapter dispatch (pod + external
 modes, §3; status.runtimeTaskID), sessionRef continuity, environmentRef
 sandbox override, execution modes legacy/append-to-session/create-session +
-interrupt (§7 below).
-
-Reserved: priority (no scheduling yet).
+interrupt (§7 below), priority-ordered admission under contention (opt-in
+non-zero priority, Deferred condition; architecture §13).
 
 ### AgentRuntime
 

@@ -247,7 +247,8 @@ callback, and session execution modes.
   RawExtension), `sessionRef`, `timeoutSeconds` (default 300), `retry`
   (`maxRetries`/`backoffSeconds`), `callback` (`url`/`secretRef`),
   `environmentRef`, `execution` (`mode`: legacy/append-to-session/
-  create-session; `interrupt`). Reserved: `priority`. CEL:
+  create-session; `interrupt`), `priority` (orders pending tasks under
+  contention when non-zero; architecture §13). CEL:
   append-to-session requires `sessionRef`; create-session must not set it;
   interrupt requires `sessionRef` and a non-legacy mode.
 - References out: `agentRef` → ManagedAgent; `sessionRef` → AgentSession;
