@@ -622,5 +622,5 @@ Detailed scope, reserved-field inventory and declared limitations:
 - **Phase 4** — capability tokens + Event API authentication, credential
   projection enforcement, MCP tunnel, tool audit/approval state machine,
   domain egress enforcement, sandboxes quota.
-- **Phase 5** — scheduling (priority), business metrics/OTel, cost
-  aggregation.
+- **Phase 5** — scheduling (priority) and business metrics/OTel shipped
+  (2026-12-29, architecture §13); cost aggregation remains.

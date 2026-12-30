@@ -95,12 +95,21 @@ Still open within the harness surface (reserved fields or future work):
 
 ### Phase 5 — platform operations
 
-- **Scheduling**: `AgentTask.spec.priority` is recorded but tasks are not
-  ordered by it; no queue/scheduler beyond the current admission gates.
-- **Metrics / OpenTelemetry**: only controller-runtime metrics + build info
-  exist; no per-agent/per-session business metrics, tracing, or OTel export.
 - **Cost aggregation**: `usage.estimatedCost`, `estimatedCostPerDay` and
   token/cost rollups beyond the current token aggregation are future work.
+
+Shipped (2026-12-29): priority-ordered admission under contention
+(`spec.priority`, opt-in: ordering engages only when a non-zero priority is
+in play; `Deferred` condition) and business metrics + opt-in OTLP tracing
+(`internal/observability`, `--otel-endpoint`); see architecture §13.
+Remaining gaps:
+
+- Harness/event-mode sessions produce no token usage (modeladapter parses
+  it, the harness drops it) — token metrics cover the legacy path only.
+- Trace context is not propagated across operator/harness/tool-server/
+  event-api; spans are operator-local.
+- tool-server and event-api expose no metrics endpoints.
+- Strict priority has no aging/anti-starvation.
 
 ## 2. Reserved-but-inert API fields (verified against source)
 
@@ -123,7 +132,7 @@ additive.
 | `AgentSession.spec.callback` | implemented with limits: terminal-only POST (Cancelled/Completed/Expired; Failed is recoverable, excluded), events filter, bearer secretRef, 30s retry while CallbackFailed=True — at-least-once, receivers dedupe by sessionId+eventType (§3) |
 | `AgentSession.status.lastCheckpointID` | set by the session controller on Paused/terminal transitions (lifecycle checkpoint, deterministic `ckpt_<UID>_<phase>`, latest-wins legacy slot); harness conversation checkpoints (`harness_<UID>_<turn>`) live in a separate keyed history, recovery reads the latest `harness_` write by prefix |
 | `AgentSession` phase `Pausing` | counted by quota aggregation but the state machine pauses directly (no intermediate publish) |
-| `AgentTask.spec.priority` | recorded, not used for ordering (Phase 5) |
+| `AgentTask.spec.priority` | orders pending tasks under contention when a non-zero priority is set (shipped 2026-12-29) |
 | `AgentTask.spec.execution.interrupt` | appends `session.interrupted` + sets desiredState=Paused; the harness observes either signal mid-turn, cancels the in-flight model call and checkpoints (in-flight tool POSTs finish first); interrupting a Paused session is a no-op success; legacy sessions are refused; `execution.interruptible=false` sessions fail the interrupt task terminally |
 | `AgentTool.spec.version` | recorded/snapshotted only |
 | `AgentTool.spec.capability` (scopes/network/credentials) | recorded, not enforced (Phase 4) |
