@@ -43,7 +43,7 @@ func NewMetrics() *Metrics {
 		}, []string{"namespace", "agent"}),
 		queueWait: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "agent_task_queue_wait_seconds",
-			Help:    "AgentTask creation to dispatch start.",
+			Help:    "AgentTask creation to dispatch start, per dispatch attempt (retries re-observe).",
 			Buckets: []float64{0.1, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600},
 		}, []string{"namespace", "agent"}),
 		duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{

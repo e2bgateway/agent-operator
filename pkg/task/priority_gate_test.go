@@ -210,6 +210,112 @@ func TestPriorityGateDeferredSpanAttribute(t *testing.T) {
 	require.Equal(t, "deferred", attrs["task.dispatch"]["task.decision"], "deferred decision on the live span")
 }
 
+// gateSession builds an event-mode session with the given phase/desiredState.
+func gateSession(name, ns, agent, phase, desired string) *agentv1alpha1.AgentSession {
+	s := &agentv1alpha1.AgentSession{
+		Name: name, Namespace: ns,
+		Spec: agentv1alpha1.AgentSessionSpec{
+			AgentRef:     corev1.LocalObjectReference{Name: agent},
+			Execution:    &agentv1alpha1.SessionExecution{},
+			DesiredState: desired,
+		},
+	}
+	s.Status.Phase = phase
+	return s
+}
+
+// A high-priority peer that can never dispatch again (terminal session, or an
+// explicit pause that blocks dispatch until a user resumes) must not hold
+// lower-priority tasks back indefinitely.
+func TestPriorityGateNeverDispatchablePeerDoesNotBlock(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, agentv1alpha1.AddToScheme(s))
+	for _, tc := range []struct {
+		name    string
+		phase   string
+		desired string
+	}{
+		{"completed session", agentv1alpha1.SessionPhaseCompleted, ""},
+		{"expired session", agentv1alpha1.SessionPhaseExpired, ""},
+		{"cancelled session", agentv1alpha1.SessionPhaseCancelled, ""},
+		{"failed session", agentv1alpha1.SessionPhaseFailed, ""},
+		{"explicitly paused session", agentv1alpha1.SessionPhasePaused, agentv1alpha1.DesiredStatePaused},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const ns = "gate-stuck-ns"
+			agent := gateAgent("stuck-agent", ns, agentv1alpha1.PhaseReady)
+			sess := gateSession("stuck-sess", ns, "stuck-agent", tc.phase, tc.desired)
+			high := gateTask("stuck-high", ns, "stuck-agent", i32(10), false)
+			high.Spec.SessionRef = &corev1.LocalObjectReference{Name: "stuck-sess"}
+			low := gateTask("stuck-low", ns, "stuck-agent", nil, false)
+			c := fake.NewClientBuilder().WithScheme(s).WithObjects(agent, sess, high, low).
+				WithStatusSubresource(agent, sess, high, low).Build()
+			r := &AgentTaskReconciler{Client: c, Scheme: s}
+			deferred, _, err := r.priorityGate(context.Background(), low)
+			require.NoError(t, err)
+			require.False(t, deferred, "a never-dispatchable peer must not defer lower-priority tasks")
+			require.Nil(t, meta.FindStatusCondition(low.Status.Conditions, conditionDeferred))
+		})
+	}
+}
+
+// Sessions that can still become Running (pre-Running provisioning, idle
+// pause with wake-on-task) keep their peers eligible — the exclusion above
+// must not over-reach.
+func TestPriorityGateWakeableSessionPeerStillBlocks(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, agentv1alpha1.AddToScheme(s))
+	for _, tc := range []struct {
+		name    string
+		phase   string
+		desired string
+	}{
+		{"pre-running session", agentv1alpha1.SessionPhasePending, ""},
+		{"idle-paused session", agentv1alpha1.SessionPhasePaused, agentv1alpha1.DesiredStateRunning},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const ns = "gate-wake-ns"
+			agent := gateAgent("wake-agent", ns, agentv1alpha1.PhaseReady)
+			sess := gateSession("wake-sess", ns, "wake-agent", tc.phase, tc.desired)
+			high := gateTask("wake-high", ns, "wake-agent", i32(10), false)
+			high.Spec.SessionRef = &corev1.LocalObjectReference{Name: "wake-sess"}
+			low := gateTask("wake-low", ns, "wake-agent", nil, false)
+			c := fake.NewClientBuilder().WithScheme(s).WithObjects(agent, sess, high, low).
+				WithStatusSubresource(agent, sess, high, low).Build()
+			r := &AgentTaskReconciler{Client: c, Scheme: s}
+			deferred, _, err := r.priorityGate(context.Background(), low)
+			require.NoError(t, err)
+			require.True(t, deferred, "a wakeable peer must still defer lower-priority tasks")
+		})
+	}
+}
+
+// Legacy sessions are never dispatch-gated by desiredState, so a legacy peer
+// with desiredState=Paused can still run and must keep blocking.
+func TestPriorityGateLegacyPausedSessionPeerStillBlocks(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, agentv1alpha1.AddToScheme(s))
+	const ns = "gate-legacy-pause-ns"
+	agent := gateAgent("lp-agent", ns, agentv1alpha1.PhaseReady)
+	sess := &agentv1alpha1.AgentSession{
+		Name: "lp-sess", Namespace: ns,
+		Spec: agentv1alpha1.AgentSessionSpec{
+			AgentRef:     corev1.LocalObjectReference{Name: "lp-agent"},
+			DesiredState: agentv1alpha1.DesiredStatePaused,
+		},
+	}
+	sess.Status.Phase = agentv1alpha1.SessionPhaseActive
+	high := gateTask("lp-high", ns, "lp-agent", i32(10), false)
+	high.Spec.SessionRef = &corev1.LocalObjectReference{Name: "lp-sess"}
+	low := gateTask("lp-low", ns, "lp-agent", nil, false)
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(agent, sess, high, low).
+		WithStatusSubresource(agent, sess, high, low).Build()
+	r := &AgentTaskReconciler{Client: c, Scheme: s}
+	deferred, _, err := r.priorityGate(context.Background(), low)
+	require.NoError(t, err)
+	require.True(t, deferred, "a legacy paused-session peer can still dispatch and must block")
+}
+
 func deferredCounter(t *testing.T, reg *prometheus.Registry, ns, agent string) float64 {
 	t.Helper()
 	fams, err := reg.Gather()

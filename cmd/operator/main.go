@@ -80,7 +80,7 @@ func main() {
 	harnessImage := flag.String("harness-image", harnessctrl.DefaultImage, "default platform-harness image for agents whose spec.harness.image is empty")
 	otelEndpoint := flag.String("otel-endpoint", "", "OTLP gRPC endpoint for trace export (empty disables tracing)")
 	otelInsecure := flag.Bool("otel-insecure", false, "disable TLS for the OTLP gRPC trace exporter")
-	otelSampleRatio := flag.Float64("otel-sample-ratio", 1.0, "trace sampling ratio (parent-based)")
+	otelSampleRatio := flag.Float64("otel-sample-ratio", 1.0, "trace sampling ratio in [0,1] (parent-based)")
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -116,7 +116,18 @@ func main() {
 		ctrl.Log.Error(err, "unable to start manager")
 		exitWithFlush(shutdownTracing, 1)
 	}
-	if err := ctrlmetrics.Registry.Register(observability.NewStateCollector(mgr.GetClient())); err != nil {
+	// The metrics server serves before cache sync; a cold-cache List would
+	// burn the whole scrape budget. Gate collection on the elected channel
+	// (closed at startup without leader election, on leadership with it).
+	elected := mgr.Elected()
+	if err := ctrlmetrics.Registry.Register(observability.NewStateCollector(mgr.GetClient(), func() bool {
+		select {
+		case <-elected:
+			return true
+		default:
+			return false
+		}
+	})); err != nil {
 		ctrl.Log.Error(err, "unable to register observability state collector")
 		exitWithFlush(shutdownTracing, 1)
 	}

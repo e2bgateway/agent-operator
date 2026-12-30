@@ -131,19 +131,29 @@ func TestPriorityOrdersAdmissionUnderQuota(t *testing.T) {
 	eventually(t, 20*time.Second, func() bool {
 		return meta.IsStatusConditionTrue(fx.get(t, "prio-high").Status.Conditions, agentv1alpha1.ConditionQuotaExceeded)
 	})
-
-	fx.succeed(t, "prio-holder")
-	eventually(t, 30*time.Second, func() bool { return fx.phase(t, "prio-high") == agentv1alpha1.TaskPhaseRunning })
-	// low must NOT run while high holds the slot.
+	// Stable window: high is still a pending eligible peer, so low's Deferred
+	// condition (reason + blocker name) persists across its 10s requeues.
 	low := fx.get(t, "prio-low")
-	require.NotEqual(t, agentv1alpha1.TaskPhaseRunning, low.Status.Phase)
-	require.True(t, meta.IsStatusConditionTrue(low.Status.Conditions, conditionDeferred))
 	for _, c := range low.Status.Conditions {
 		if c.Type == conditionDeferred {
+			require.Equal(t, metav1.ConditionTrue, c.Status)
 			require.Equal(t, "HigherPriorityPending", c.Reason)
 			require.Contains(t, c.Message, "prio-high")
 		}
 	}
+
+	fx.succeed(t, "prio-holder")
+	eventually(t, 30*time.Second, func() bool { return fx.phase(t, "prio-high") == agentv1alpha1.TaskPhaseRunning })
+	// low must NOT run while high holds the slot. Once high is Running the
+	// gate goes inactive for low, so its next requeue may already have flipped
+	// Deferred to False and published QuotaExceeded instead — either state is
+	// correct here (asserting Deferred=True at this point races that requeue).
+	low = fx.get(t, "prio-low")
+	require.NotEqual(t, agentv1alpha1.TaskPhaseRunning, low.Status.Phase)
+	require.True(t,
+		meta.IsStatusConditionTrue(low.Status.Conditions, conditionDeferred) ||
+			meta.IsStatusConditionTrue(low.Status.Conditions, agentv1alpha1.ConditionQuotaExceeded),
+		"low must be held back by deferral or quota while high holds the slot")
 
 	fx.succeed(t, "prio-high")
 	eventually(t, 30*time.Second, func() bool { return fx.phase(t, "prio-low") == agentv1alpha1.TaskPhaseRunning })
@@ -207,4 +217,40 @@ func TestUnreadyHighPriorityPeerDoesNotBlock(t *testing.T) {
 		return meta.IsStatusConditionTrue(fx.get(t, "prio-ghost").Status.Conditions, agentv1alpha1.ConditionAgentNotReady)
 	})
 	fx.succeed(t, "prio-ready")
+}
+
+// A high-priority peer stuck on a terminal session can never dispatch; it
+// must not hold a lower-priority task on the Ready agent back forever.
+func TestTerminalSessionPeerDoesNotBlock(t *testing.T) {
+	skipWithoutEnvtest(t)
+	fx := newPrioFixture(t, "prio-term-ns", false)
+
+	sess := &agentv1alpha1.AgentSession{
+		Name: "prio-term-sess", Namespace: fx.ns,
+		Spec: agentv1alpha1.AgentSessionSpec{
+			AgentRef:  corev1.LocalObjectReference{Name: "prio-agent"},
+			Execution: &agentv1alpha1.SessionExecution{},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, sess))
+	// The session controller's first provisioning pass can overwrite a status
+	// poke; re-poke until Completed sticks (terminal passes never rewrite it).
+	eventually(t, 20*time.Second, func() bool {
+		pokeStatus(t, sess, func(s *agentv1alpha1.AgentSession) { s.Status.Phase = agentv1alpha1.SessionPhaseCompleted })
+		return getSessionInNS(t, "prio-term-sess", fx.ns).Status.Phase == agentv1alpha1.SessionPhaseCompleted
+	})
+
+	stuck := fx.task("prio-stuck", i32(100))
+	stuck.Spec.SessionRef = &corev1.LocalObjectReference{Name: "prio-term-sess"}
+	require.NoError(t, k8sClient.Create(ctx, stuck))
+	require.NoError(t, k8sClient.Create(ctx, fx.task("prio-free", i32(0))))
+
+	eventually(t, 20*time.Second, func() bool { return fx.phase(t, "prio-free") == agentv1alpha1.TaskPhaseRunning })
+	require.Nil(t, meta.FindStatusCondition(fx.get(t, "prio-free").Status.Conditions, conditionDeferred))
+	// The stuck peer itself keeps requeuing SessionNotRunning — it is the
+	// never-dispatchable blocker the exclusion must neutralize.
+	eventually(t, 20*time.Second, func() bool {
+		return meta.IsStatusConditionTrue(fx.get(t, "prio-stuck").Status.Conditions, agentv1alpha1.ConditionSessionNotRunning)
+	})
+	fx.succeed(t, "prio-free")
 }

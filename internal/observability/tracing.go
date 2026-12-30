@@ -16,6 +16,8 @@ package observability
 
 import (
 	"context"
+	"fmt"
+	"math"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -38,6 +40,9 @@ type TracingOptions struct {
 func SetupTracing(ctx context.Context, opts TracingOptions) (func(context.Context) error, error) {
 	if opts.Endpoint == "" {
 		return func(context.Context) error { return nil }, nil
+	}
+	if math.IsNaN(opts.SampleRatio) || opts.SampleRatio < 0 || opts.SampleRatio > 1 {
+		return nil, fmt.Errorf("--otel-sample-ratio must be in [0,1], got %v", opts.SampleRatio)
 	}
 	grpcOpts := []otlptracegrpc.Option{otlptracegrpc.WithEndpoint(opts.Endpoint)}
 	if opts.Insecure {

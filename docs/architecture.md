@@ -1652,24 +1652,30 @@ Hybrid collection model: transition counters/histograms are recorded only
 after the corresponding status write succeeds (the Reconcile terminal
 early-return prevents re-counting); `agent_task_deferred_total` counts
 deferral episodes (Deferred False/absent → True), not requeues. Queue wait
-is observed at dispatch and at the first Running transition of sync-mode
-tasks; duration needs a StartTime, so async event-mode tasks (straight to
-Succeeded) contribute completions only. The gauges come from a scrape-time
-collector listing CRDs from the informer cache (10s budget; a List error
-degrades to absent series, never a blocked scrape): pending counts
-non-Running/non-terminal tasks, and `agent_tokens_24h` mirrors the
-governance rolling-24h token computation. Counters reset on operator
-restart; gauges are drift-free and restart-safe. Deleting a ManagedAgent
-drops its transition series (`ForgetAgent` on the agent controller's
-not-found branch); gauge series vanish with the objects.
+is observed at dispatch (per attempt — a retry re-observes from creation)
+and at the first Running transition of sync-mode tasks; duration needs a
+StartTime, so async event-mode tasks (straight to Succeeded) contribute
+completions only. The gauges come from a scrape-time collector listing
+CRDs from the informer cache (10s budget; a List error degrades to absent
+series, never a blocked scrape; collection is gated on leader election,
+so standby replicas emit no gauge series instead of stalling on a cold
+cache): pending counts non-Running/non-terminal tasks, and
+`agent_tokens_24h` mirrors the governance rolling-24h token computation.
+Counters reset on operator restart; gauges are drift-free and
+restart-safe. Deleting a ManagedAgent drops its transition series
+(`ForgetAgent` on the agent controller's not-found branch); a task still
+in flight at deletion may record its terminal transition afterwards,
+recreating that agent's series until operator restart. Gauge series
+vanish with the objects.
 
 ### Tracing
 
 Opt-in via `--otel-endpoint` (OTLP gRPC; empty keeps the global no-op
 tracer, zero overhead, legacy behavior). `--otel-insecure` disables
-exporter TLS; `--otel-sample-ratio` (default 1.0) feeds a parent-based
-ratio sampler. Spans are batched under `service.name=agent-operator` and
-flushed on every operator exit path (bounded 5s). Span names:
+exporter TLS; `--otel-sample-ratio` (default 1.0, validated to [0,1] at
+startup) feeds a parent-based ratio sampler. Spans are batched under
+`service.name=agent-operator` and flushed on every operator exit path
+(bounded 5s). Span names:
 `task.admission` (namespace/agent/task/priority attributes),
 `task.dispatch`, `task.poll`, `session.reconcile` (namespace/agent/session
 name/ID); outcomes are recorded as `task.outcome=submitted|succeeded` and
@@ -1685,7 +1691,9 @@ byte-identical legacy admission. It runs after the runtime/session gates
 and before quota admission, in both legacy dispatch and session-mode
 append (interrupt tasks return earlier and are never deferred). Eligible
 peers are same-namespace, not deleting, pending-ish (not Running or
-terminal), with a Ready agent and a resolving sessionRef when set;
+terminal), with a Ready agent and a sessionRef that resolves to a session
+which can still dispatch (terminal/failed sessions and event-mode explicit
+pauses never block — a stuck peer must not hold the namespace hostage);
 transient API errors propagate instead of silently admitting. Ranking is
 a total order: priority desc, then creationTimestamp asc, then name asc.
 A blocked task gets `Deferred=True` (reason `HigherPriorityPending`, the

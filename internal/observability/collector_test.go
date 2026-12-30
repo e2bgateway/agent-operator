@@ -15,6 +15,7 @@
 package observability
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -23,7 +24,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 )
@@ -96,7 +99,7 @@ func TestStateCollector(t *testing.T) {
 		WithStatusSubresource(pending, running, fresh, stale, sess).Build()
 
 	reg := prometheus.NewPedanticRegistry()
-	require.NoError(t, reg.Register(NewStateCollector(c)))
+	require.NoError(t, reg.Register(NewStateCollector(c, nil)))
 
 	require.InDelta(t, float64(1), gaugeValue(t, reg, "agent_tasks_pending", map[string]string{"namespace": "ns1", "agent": "a1"}), 0)
 	require.InDelta(t, float64(1), gaugeValue(t, reg, "agent_sessions", map[string]string{"namespace": "ns1", "agent": "a1", "phase": "Running"}), 0)
@@ -109,8 +112,42 @@ func TestStateCollector(t *testing.T) {
 func TestStateCollectorListErrorDegrades(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(runtime.NewScheme()).Build()
 	reg := prometheus.NewPedanticRegistry()
-	require.NoError(t, reg.Register(NewStateCollector(c)))
+	require.NoError(t, reg.Register(NewStateCollector(c, nil)))
 	fams, err := reg.Gather()
 	require.NoError(t, err)
 	require.Empty(t, fams)
+}
+
+// A cold-cache List blocks until the scrape budget expires, failing the
+// whole scrape. The readiness gate must short-circuit Collect to absent
+// series; the client here blocks every List, so a missing gate burns 10s.
+func TestStateCollectorNotReadySkipsCollection(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, agentv1alpha1.AddToScheme(s))
+	task := &agentv1alpha1.AgentTask{
+		Name: "p1", Namespace: "ns1",
+		Spec: agentv1alpha1.AgentTaskSpec{AgentRef: corev1.LocalObjectReference{Name: "a1"}},
+	}
+	task.Status.Phase = agentv1alpha1.TaskPhasePending
+	blocking := fake.NewClientBuilder().WithScheme(s).WithObjects(task).WithStatusSubresource(task).
+		WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		}).Build()
+
+	reg := prometheus.NewPedanticRegistry()
+	require.NoError(t, reg.Register(NewStateCollector(blocking, func() bool { return false })))
+	start := time.Now()
+	fams, err := reg.Gather()
+	require.NoError(t, err)
+	require.Empty(t, fams, "not-ready collector must emit no series")
+	require.Less(t, time.Since(start), 2*time.Second, "not-ready Collect must return promptly, not wait out the List budget")
+
+	// Once ready, a live-cache collector emits normally.
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(task).WithStatusSubresource(task).Build()
+	reg2 := prometheus.NewPedanticRegistry()
+	require.NoError(t, reg2.Register(NewStateCollector(c, func() bool { return true })))
+	require.InDelta(t, float64(1), gaugeValue(t, reg2, "agent_tasks_pending", map[string]string{"namespace": "ns1", "agent": "a1"}), 0)
 }

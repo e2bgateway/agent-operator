@@ -28,14 +28,19 @@ import (
 // drift-free, restart-safe, and series vanish when objects do.
 type StateCollector struct {
 	client   client.Client
+	ready    func() bool
 	pending  *prometheus.Desc
 	sessions *prometheus.Desc
 	tokens   *prometheus.Desc
 }
 
-func NewStateCollector(c client.Client) *StateCollector {
+// NewStateCollector builds the scrape-time gauge collector. ready gates
+// collection on the manager cache being live (leader election); nil means
+// always ready.
+func NewStateCollector(c client.Client, ready func() bool) *StateCollector {
 	return &StateCollector{
 		client:   c,
+		ready:    ready,
 		pending:  prometheus.NewDesc("agent_tasks_pending", "Pending AgentTasks by agent.", []string{"namespace", "agent"}, nil),
 		sessions: prometheus.NewDesc("agent_sessions", "AgentSessions by agent and phase.", []string{"namespace", "agent", "phase"}, nil),
 		tokens:   prometheus.NewDesc("agent_tokens_24h", "Rolling 24h task tokens by agent and direction.", []string{"namespace", "agent", "direction"}, nil),
@@ -49,6 +54,9 @@ func (c *StateCollector) Describe(ch chan<- *prometheus.Desc) {
 }
 
 func (c *StateCollector) Collect(ch chan<- prometheus.Metric) {
+	if c.ready != nil && !c.ready() {
+		return // cache not live (standby replica): absent series, no scrape stall
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 

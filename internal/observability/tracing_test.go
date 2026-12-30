@@ -16,6 +16,7 @@ package observability
 
 import (
 	"context"
+	"math"
 	"testing"
 	"time"
 
@@ -63,6 +64,35 @@ func TestSetupTracingEnabled(t *testing.T) {
 			defer cancel()
 			require.NoError(t, shutdown(ctx))
 		})
+	}
+}
+
+// Out-of-range ratios must fail fast at startup instead of silently clamping
+// (TraceIDRatioBased treats >=1 as always-sample and <=0 as never-sample).
+func TestSetupTracingRejectsInvalidSampleRatio(t *testing.T) {
+	for _, ratio := range []float64{-0.1, 1.5, math.NaN()} {
+		prev := otel.GetTracerProvider()
+		shutdown, err := SetupTracing(context.Background(), TracingOptions{
+			Endpoint: "127.0.0.1:1", Insecure: true, SampleRatio: ratio,
+		})
+		require.Error(t, err, "ratio %v must be rejected", ratio)
+		require.Nil(t, shutdown)
+		require.Same(t, prev, otel.GetTracerProvider(), "rejected setup must leave the global provider in place")
+	}
+}
+
+// The [0,1] boundaries are valid: 0 never samples, 1 always samples.
+func TestSetupTracingSampleRatioBoundaries(t *testing.T) {
+	for _, ratio := range []float64{0, 1} {
+		prev := otel.GetTracerProvider()
+		t.Cleanup(func() { otel.SetTracerProvider(prev) })
+		shutdown, err := SetupTracing(context.Background(), TracingOptions{
+			Endpoint: "127.0.0.1:1", Insecure: true, SampleRatio: ratio,
+		})
+		require.NoError(t, err, "ratio %v must be accepted", ratio)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		require.NoError(t, shutdown(ctx))
+		cancel()
 	}
 }
 

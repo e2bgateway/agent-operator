@@ -150,9 +150,9 @@ func clearDeferred(t *agentv1alpha1.AgentTask) {
 	}
 }
 
-// peerEligible reports whether a pending peer could run if admitted: agent
-// exists and Ready, session (when referenced) exists. NotFound/not-Ready mean
-// ineligible; transient API errors propagate instead of silently admitting.
+// peerEligible reports whether a pending peer could still run if admitted:
+// Ready agent, and a referenced session that is neither terminal nor explicitly
+// paused. NotFound/not-Ready mean ineligible; transient API errors propagate.
 func (r *AgentTaskReconciler) peerEligible(ctx context.Context, p *agentv1alpha1.AgentTask) (bool, error) {
 	var a agentv1alpha1.ManagedAgent
 	if err := r.Client.Get(ctx, types.NamespacedName{Name: p.Spec.AgentRef.Name, Namespace: p.Namespace}, &a); err != nil {
@@ -165,6 +165,20 @@ func (r *AgentTaskReconciler) peerEligible(ctx context.Context, p *agentv1alpha1
 		var s agentv1alpha1.AgentSession
 		if err := r.Client.Get(ctx, types.NamespacedName{Name: p.Spec.SessionRef.Name, Namespace: p.Namespace}, &s); err != nil {
 			return false, client.IgnoreNotFound(err)
+		}
+		// A peer that cannot dispatch until something external changes must
+		// not hold the namespace hostage: terminal phases never resume, Failed
+		// needs its failure cause resolved, and an explicit pause waits on a user.
+		switch s.Status.Phase {
+		case agentv1alpha1.SessionPhaseCancelled, agentv1alpha1.SessionPhaseCompleted,
+			agentv1alpha1.SessionPhaseExpired, agentv1alpha1.SessionPhaseFailed:
+			return false, nil
+		}
+		// desiredState only gates event-mode sessions (sessionBlocksDispatch);
+		// a legacy session with desiredState=Paused can still run, so its peer
+		// stays eligible.
+		if s.IsEventMode() && s.Spec.DesiredState == agentv1alpha1.DesiredStatePaused {
+			return false, nil
 		}
 	}
 	return true, nil
