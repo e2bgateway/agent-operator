@@ -15,6 +15,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
@@ -32,6 +33,7 @@ import (
 
 	"github.com/e2bgateway/agent-operator/internal/goruntime"
 	"github.com/e2bgateway/agent-operator/internal/metrics"
+	"github.com/e2bgateway/agent-operator/internal/observability"
 	agentctrl "github.com/e2bgateway/agent-operator/pkg/agent"
 	agentruntimectrl "github.com/e2bgateway/agent-operator/pkg/agentruntime"
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
@@ -76,6 +78,9 @@ func main() {
 	eventAPIDisabled := flag.Bool("event-api-disabled", false, "disable the operator-managed event-api data plane (legacy behavior: controllers run without an event store)")
 	eventAPIPeerLabel := flag.String("event-api-peer-label", "app.kubernetes.io/name=agent-operator", "operator pod label (key=value) allowed ingress to event-api by the rendered NetworkPolicy; must match the operator pod labels (helm wires it from the same helper, honoring nameOverride)")
 	harnessImage := flag.String("harness-image", harnessctrl.DefaultImage, "default platform-harness image for agents whose spec.harness.image is empty")
+	otelEndpoint := flag.String("otel-endpoint", "", "OTLP gRPC endpoint for trace export (empty disables tracing)")
+	otelInsecure := flag.Bool("otel-insecure", false, "disable TLS for the OTLP gRPC trace exporter")
+	otelSampleRatio := flag.Float64("otel-sample-ratio", 1.0, "trace sampling ratio in [0,1] (parent-based)")
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -84,6 +89,21 @@ func main() {
 	// Augment (not replace) the controller-runtime registry: it already
 	// carries Go/process/workqueue/client-go metrics from init time.
 	metrics.RegisterBuildInfo(ctrlmetrics.Registry, "agent_operator")
+	obsMetrics := observability.NewMetrics()
+	obsMetrics.MustRegister(ctrlmetrics.Registry)
+
+	shutdownTracing, err := observability.SetupTracing(context.Background(), observability.TracingOptions{
+		Endpoint: *otelEndpoint, Insecure: *otelInsecure, SampleRatio: *otelSampleRatio,
+	})
+	if err != nil {
+		ctrl.Log.Error(err, "unable to set up OTel tracing")
+		os.Exit(1)
+	}
+	defer func() {
+		flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = shutdownTracing(flushCtx)
+	}()
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:                 scheme,
@@ -94,7 +114,22 @@ func main() {
 	})
 	if err != nil {
 		ctrl.Log.Error(err, "unable to start manager")
-		os.Exit(1)
+		exitWithFlush(shutdownTracing, 1)
+	}
+	// The metrics server serves before cache sync; a cold-cache List would
+	// burn the whole scrape budget. Gate collection on the elected channel
+	// (closed at startup without leader election, on leadership with it).
+	elected := mgr.Elected()
+	if err := ctrlmetrics.Registry.Register(observability.NewStateCollector(mgr.GetClient(), func() bool {
+		select {
+		case <-elected:
+			return true
+		default:
+			return false
+		}
+	})); err != nil {
+		ctrl.Log.Error(err, "unable to register observability state collector")
+		exitWithFlush(shutdownTracing, 1)
 	}
 
 	// Event API data plane: render the singleton (leader-elected) and build
@@ -104,16 +139,16 @@ func main() {
 	if !*eventAPIDisabled {
 		if *eventStoreBackend != "memory" && *eventStoreBackend != "postgres" {
 			ctrl.Log.Error(fmt.Errorf("unknown event store backend %q (want memory or postgres)", *eventStoreBackend), "invalid --event-store-backend")
-			os.Exit(1)
+			exitWithFlush(shutdownTracing, 1)
 		}
 		if *eventStoreBackend == "postgres" && *eventStoreDSNSecret == "" {
 			ctrl.Log.Error(fmt.Errorf("postgres backend requires --event-store-dsn-secret"), "invalid event store configuration")
-			os.Exit(1)
+			exitWithFlush(shutdownTracing, 1)
 		}
 		peerLabelKey, peerLabelValue, ok := strings.Cut(*eventAPIPeerLabel, "=")
 		if !ok || peerLabelKey == "" || peerLabelValue == "" {
 			ctrl.Log.Error(fmt.Errorf("--event-api-peer-label must be key=value with non-empty key and value, got %q", *eventAPIPeerLabel), "invalid event store configuration")
-			os.Exit(1)
+			exitWithFlush(shutdownTracing, 1)
 		}
 		if err := mgr.Add(&eventapi.Renderer{
 			Client: mgr.GetClient(),
@@ -131,7 +166,7 @@ func main() {
 			},
 		}); err != nil {
 			ctrl.Log.Error(err, "unable to register event-api renderer")
-			os.Exit(1)
+			exitWithFlush(shutdownTracing, 1)
 		}
 		eventStore = events.NewHTTPStore(fmt.Sprintf("http://%s.%s.svc:%d", eventapi.Name, *eventAPINamespace, *eventAPIPort))
 	}
@@ -139,17 +174,18 @@ func main() {
 	if err := (&agentctrl.ManagedAgentReconciler{
 		Client: mgr.GetClient(), Scheme: mgr.GetScheme(), RESTMapper: mgr.GetRESTMapper(),
 		HarnessImage: *harnessImage, EventAPIEnabled: eventStore != nil,
+		Metrics: obsMetrics,
 	}).SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to create controller", "controller", "ManagedAgent")
-		os.Exit(1)
+		exitWithFlush(shutdownTracing, 1)
 	}
 	if err := (&toolctrl.AgentToolReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme()}).SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to create controller", "controller", "AgentTool")
-		os.Exit(1)
+		exitWithFlush(shutdownTracing, 1)
 	}
 	if err := (&taskctrl.AgentSessionReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme(), RESTMapper: mgr.GetRESTMapper(), Events: eventStore}).SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to create controller", "controller", "AgentSession")
-		os.Exit(1)
+		exitWithFlush(shutdownTracing, 1)
 	}
 	// Per-session harness pods need the event store; with the event API
 	// disabled the legacy runtime contract stays untouched.
@@ -160,7 +196,7 @@ func main() {
 			EventAPIURL:  fmt.Sprintf("http://%s.%s.svc:%d", eventapi.Name, *eventAPINamespace, *eventAPIPort),
 		}).SetupWithManager(mgr); err != nil {
 			ctrl.Log.Error(err, "unable to create controller", "controller", "Harness")
-			os.Exit(1)
+			exitWithFlush(shutdownTracing, 1)
 		}
 	}
 	// One client shared by the legacy path and the registry's legacy adapter
@@ -176,38 +212,48 @@ func main() {
 			Adapters:      pkgruntime.NewAdapterSet(runtimeClient),
 			RuntimeURLFor: taskctrl.DefaultRuntimeURL,
 		},
-		Events: eventStore,
+		Events:  eventStore,
+		Metrics: obsMetrics,
 	}).SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to create controller", "controller", "AgentTask")
-		os.Exit(1)
+		exitWithFlush(shutdownTracing, 1)
 	}
 	if err := (&govctrl.AgentPolicyReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme()}).SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to create controller", "controller", "AgentPolicy")
-		os.Exit(1)
+		exitWithFlush(shutdownTracing, 1)
 	}
 	if err := (&govctrl.AgentQuotaReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme()}).SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to create controller", "controller", "AgentQuota")
-		os.Exit(1)
+		exitWithFlush(shutdownTracing, 1)
 	}
 	if err := (&envctrl.AgentEnvironmentReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme(), RESTMapper: mgr.GetRESTMapper()}).SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to create controller", "controller", "AgentEnvironment")
-		os.Exit(1)
+		exitWithFlush(shutdownTracing, 1)
 	}
 	if err := (&agentruntimectrl.AgentRuntimeReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme()}).SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to create controller", "controller", "AgentRuntime")
-		os.Exit(1)
+		exitWithFlush(shutdownTracing, 1)
 	}
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		ctrl.Log.Error(err, "unable to set up health check")
-		os.Exit(1)
+		exitWithFlush(shutdownTracing, 1)
 	}
 	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
 		ctrl.Log.Error(err, "unable to set up ready check")
-		os.Exit(1)
+		exitWithFlush(shutdownTracing, 1)
 	}
 	ctrl.Log.Info("starting manager")
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		ctrl.Log.Error(err, "problem running manager")
-		os.Exit(1)
+		exitWithFlush(shutdownTracing, 1)
 	}
+}
+
+// exitWithFlush flushes pending spans (5s bound) before os.Exit, which
+// otherwise skips the deferred flush on error paths.
+func exitWithFlush(shutdown func(context.Context) error, code int) {
+	flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = shutdown(flushCtx)
+	os.Exit(code)
 }

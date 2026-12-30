@@ -105,6 +105,11 @@ func sessionPreRunning(phase string) bool {
 func (r *AgentTaskReconciler) reconcileSessionMode(ctx context.Context, t *agentv1alpha1.AgentTask, a *agentv1alpha1.ManagedAgent, sess *agentv1alpha1.AgentSession) (ctrl.Result, error) {
 	exec := t.Spec.Execution
 	if exec.Mode == taskModeCreateSession {
+		// Admission before provisioning: a deferred create-session task must
+		// not create <task>-sess (and downstream harness work) while held back.
+		if deferred, res, err := r.priorityGate(ctx, t); err != nil || deferred {
+			return res, err
+		}
 		// CEL forbids sessionRef for create-session, so the session is always
 		// the task-provisioned <task>-sess (the old ambiguous "create-session
 		// with sessionRef appends to the referenced session" branch is gone).
@@ -154,6 +159,15 @@ func (r *AgentTaskReconciler) reconcileSessionMode(ctx context.Context, t *agent
 	}
 	meta.RemoveStatusCondition(&t.Status.Conditions, agentv1alpha1.ConditionSessionNotRunning)
 
+	// Priority ordering: a higher-ranked eligible pending peer defers this
+	// task. create-session already gated before provisioning; re-gating here
+	// could newly defer it after the session exists, so skip it for that mode.
+	if exec.Mode != taskModeCreateSession {
+		if deferred, res, err := r.priorityGate(ctx, t); err != nil || deferred {
+			return res, err
+		}
+	}
+
 	// Quota admission applies to appended work exactly as to dispatch.
 	if allowed, reason, err := governance.CheckQuota(ctx, r.Client, t.Namespace, 0, 1, 0); err != nil {
 		return ctrl.Result{}, err
@@ -161,6 +175,7 @@ func (r *AgentTaskReconciler) reconcileSessionMode(ctx context.Context, t *agent
 		return r.conditionRequeue(ctx, t, agentv1alpha1.ConditionQuotaExceeded, reason, notReadyRequeue)
 	}
 	meta.RemoveStatusCondition(&t.Status.Conditions, agentv1alpha1.ConditionQuotaExceeded)
+	clearDeferred(t)
 
 	eventID, err := r.Events.AppendIfAbsent(ctx, sessionStreamKey(sess), "task:"+string(t.UID), events.Event{
 		Type:          events.TypeUserMessage,
@@ -224,7 +239,13 @@ func (r *AgentTaskReconciler) awaitSyncReply(ctx context.Context, t *agentv1alph
 			fmt.Sprintf("sync execution timed out after %s awaiting assistant reply", timeout))
 	}
 	if meta.FindStatusCondition(t.Status.Conditions, conditionSyncWaiting) == nil {
+		now := metav1.Now()
 		t.Status.Phase = agentv1alpha1.TaskPhaseRunning
+		// Mirror dispatch: the first Running transition starts the clock so
+		// queue-wait and duration histograms cover sync-mode tasks too.
+		if t.Status.StartTime == nil {
+			t.Status.StartTime = &now
+		}
 		t.Status.ObservedGeneration = t.Generation
 		meta.SetStatusCondition(&t.Status.Conditions, metav1.Condition{
 			Type:               conditionSyncWaiting,
@@ -236,6 +257,7 @@ func (r *AgentTaskReconciler) awaitSyncReply(ctx context.Context, t *agentv1alph
 		if err := r.Client.Status().Update(ctx, t); err != nil {
 			return ctrl.Result{}, client.IgnoreNotFound(err)
 		}
+		r.Metrics.TaskStarted(t.Namespace, t.Spec.AgentRef.Name, t.CreationTimestamp, *t.Status.StartTime)
 		// Activity touch doubles as wake-on-task: an idle-paused session must
 		// resume so the harness can produce the awaited reply.
 		r.touchSession(ctx, sess)
@@ -669,6 +691,7 @@ func (r *AgentTaskReconciler) succeedSessionTask(ctx context.Context, t *agentv1
 	if err := r.Client.Status().Update(ctx, t); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	r.Metrics.TaskCompleted(t.Namespace, t.Spec.AgentRef.Name, agentv1alpha1.TaskPhaseSucceeded, t.Status.StartTime, t.Status.CompletionTime)
 	r.doCallback(ctx, t)
 	// Activity touch doubles as wake-on-task for an idle-paused session.
 	r.touchSession(ctx, sess)

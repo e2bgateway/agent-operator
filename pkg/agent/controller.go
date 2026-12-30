@@ -32,6 +32,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"github.com/e2bgateway/agent-operator/internal/observability"
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
 	"github.com/e2bgateway/agent-operator/pkg/governance"
 )
@@ -48,6 +49,8 @@ type ManagedAgentReconciler struct {
 	// EventAPIEnabled reports whether the event store is configured;
 	// harness readiness requires it.
 	EventAPIEnabled bool
+	// Metrics drops agent series on deletion; nil disables.
+	Metrics *observability.Metrics
 }
 
 // +kubebuilder:rbac:groups=agent.managed.io,resources=managedagents,verbs=get;list;watch;create;update;patch;delete
@@ -65,6 +68,9 @@ type ManagedAgentReconciler struct {
 func (r *ManagedAgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var a agentv1alpha1.ManagedAgent
 	if err := r.Client.Get(ctx, req.NamespacedName, &a); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.Metrics.ForgetAgent(req.Namespace, req.Name)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if !a.DeletionTimestamp.IsZero() {

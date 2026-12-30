@@ -296,8 +296,9 @@ Legacy dispatch path (`controller.go`, `dispatch.go`):
   deleted/Degraded agent cannot stop polling, timeout enforcement or pod-loss
   recovery): agent must exist and be Ready (AgentNotReady); `sessionRef` must
   resolve (SessionNotFound); an event-mode session must pass the session gate
-  (below); quota admission `CheckQuota(addTasks=1)` (QuotaExceeded — denied
-  tasks never dispatch).
+  (below); priority ordering (`Deferred` condition, opt-in — §13) between
+  the session gate and quota; quota admission `CheckQuota(addTasks=1)`
+  (QuotaExceeded — denied tasks never dispatch).
 - **Runtime gate** (first in `dispatch`): `session.runtimeRef` >
   `agent.runtimeRef` > legacy default. An unresolvable or not-Ready
   AgentRuntime requeues with RuntimeNotReady — never a silent legacy
@@ -674,9 +675,13 @@ SearXNG via optional Secret/ConfigMap env refs; unconfigured → 503.
 - **GOMEMLIMIT**: `--auto-gomemlimit-ratio` (default 0.0 disabled),
   automemlimit cgroup→system fallback (internal/goruntime, prom-op port).
 - **Metrics**: controller-runtime registry (Go MetricsAll, process,
-  workqueue, client-go) augmented with build-info only
-  (`internal/metrics.RegisterBuildInfo`) — re-registering Go/process
-  collectors panics on duplicate descriptors.
+  workqueue, client-go) augmented with build-info
+  (`internal/metrics.RegisterBuildInfo`) plus agent-labeled business
+  metrics and a scrape-time state collector (`internal/observability`,
+  §13) — re-registering Go/process collectors panics on duplicate
+  descriptors.
+- **Tracing**: opt-in OTLP gRPC export via `--otel-endpoint` (§13);
+  unset keeps the global no-op tracer and every code path unchanged.
 - **Probes**: healthz/readyz on :8081; metrics :8080.
 - **Event data plane wiring** (`cmd/operator/main.go`): unless
   `--event-api-disabled`, the manager registers the leader-elected
@@ -1622,3 +1627,78 @@ checkpoint recovery, streaming and context compaction
 See [managed-agents-spec.md](managed-agents-spec.md) for the capability model
 and [unimplemented-features.md](unimplemented-features.md) for the phased
 roadmap and declared limitations.
+
+## 13. Observability (Phase 5)
+
+`internal/observability` carries agent-labeled business metrics and opt-in
+tracing. Labels never go below agent granularity (no per-session series);
+session detail lives in trace attributes and CRD status.
+
+### Business metrics
+
+Seven metric families on the operator's :8080 metrics endpoint:
+
+| Metric | Type | Labels |
+| --- | --- | --- |
+| `agent_task_completed_total` | counter | namespace, agent, phase |
+| `agent_task_deferred_total` | counter | namespace, agent |
+| `agent_task_queue_wait_seconds` | histogram | namespace, agent |
+| `agent_task_duration_seconds` | histogram | namespace, agent, phase |
+| `agent_tasks_pending` | gauge | namespace, agent |
+| `agent_sessions` | gauge | namespace, agent, phase |
+| `agent_tokens_24h` | gauge | namespace, agent, direction (input/output) |
+
+Hybrid collection model: transition counters/histograms are recorded only
+after the corresponding status write succeeds (the Reconcile terminal
+early-return prevents re-counting); `agent_task_deferred_total` counts
+deferral episodes (Deferred False/absent → True), not requeues. Queue wait
+is observed at dispatch (per attempt — a retry re-observes from creation)
+and at the first Running transition of sync-mode tasks; duration needs a
+StartTime, so async event-mode tasks (straight to Succeeded) contribute
+completions only. The gauges come from a scrape-time collector listing
+CRDs from the informer cache (10s budget; a List error degrades to absent
+series, never a blocked scrape; collection is gated on leader election,
+so standby replicas emit no gauge series instead of stalling on a cold
+cache): pending counts non-Running/non-terminal tasks, and
+`agent_tokens_24h` mirrors the governance rolling-24h token computation.
+Counters reset on operator restart; gauges are drift-free and
+restart-safe. Deleting a ManagedAgent drops its transition series
+(`ForgetAgent` on the agent controller's not-found branch); a task still
+in flight at deletion may record its terminal transition afterwards,
+recreating that agent's series until operator restart. Gauge series
+vanish with the objects.
+
+### Tracing
+
+Opt-in via `--otel-endpoint` (OTLP gRPC; empty keeps the global no-op
+tracer, zero overhead, legacy behavior). `--otel-insecure` disables
+exporter TLS; `--otel-sample-ratio` (default 1.0, validated to [0,1] at
+startup) feeds a parent-based ratio sampler. Spans are batched under
+`service.name=agent-operator` and flushed on every operator exit path
+(bounded 5s). Span names:
+`task.admission` (namespace/agent/task/priority attributes),
+`task.dispatch`, `task.poll`, `session.reconcile` (namespace/agent/session
+name/ID); outcomes are recorded as `task.outcome=submitted|succeeded` and
+`task.decision=deferred`. Trace context is not propagated across
+operator/harness/tool-server/event-api — spans are operator-local.
+
+### Priority admission ordering
+
+`spec.priority` orders pending tasks under contention, opt-in: the gate
+(`pkg/task/priority.go`) engages only when the admitting task or an
+eligible peer carries a non-zero priority; all-zero workloads keep the
+byte-identical legacy admission. It runs after the runtime/session gates
+and before quota admission, in both legacy dispatch and session-mode
+append (interrupt tasks return earlier and are never deferred). Eligible
+peers are same-namespace, not deleting, pending-ish (not Running or
+terminal), with a Ready agent and a sessionRef that resolves to a session
+which can still dispatch (terminal/failed sessions and event-mode explicit
+pauses never block — a stuck peer must not hold the namespace hostage);
+transient API errors propagate instead of silently admitting. Ranking is
+a total order: priority desc, then creationTimestamp asc, then name asc.
+A blocked task gets `Deferred=True` (reason `HigherPriorityPending`, the
+message names the blocker) and requeues on the 10s not-ready cadence;
+when the gate goes inactive, no blocker remains, or quota admits the
+task, the condition flips to `Deferred=False` (reason `Admitted`) with
+the next status write. There is no aging/anti-starvation: a steady stream
+of higher-priority tasks can starve lower ones indefinitely.

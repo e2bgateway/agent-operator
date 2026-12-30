@@ -113,9 +113,8 @@ Implemented: legacy dispatch (opaque input, retry, timeout, callback,
 finalizer cancel, usage), runtimeRef adapter dispatch (pod + external
 modes, §3; status.runtimeTaskID), sessionRef continuity, environmentRef
 sandbox override, execution modes legacy/append-to-session/create-session +
-interrupt (§7 below).
-
-Reserved: priority (no scheduling yet).
+interrupt (§7 below), priority-ordered admission under contention (opt-in
+non-zero priority, Deferred condition; architecture §13).
 
 ### AgentRuntime
 
@@ -622,5 +621,5 @@ Detailed scope, reserved-field inventory and declared limitations:
 - **Phase 4** — capability tokens + Event API authentication, credential
   projection enforcement, MCP tunnel, tool audit/approval state machine,
   domain egress enforcement, sandboxes quota.
-- **Phase 5** — scheduling (priority), business metrics/OTel, cost
-  aggregation.
+- **Phase 5** — scheduling (priority) and business metrics/OTel shipped
+  (2026-12-29, architecture §13); cost aggregation remains.
