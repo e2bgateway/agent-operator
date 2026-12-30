@@ -20,6 +20,8 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -27,6 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
+	pkgruntime "github.com/e2bgateway/agent-operator/pkg/runtime"
 )
 
 // conditionDeferred marks a Pending task held back by a higher-ranked peer.
@@ -151,8 +154,8 @@ func clearDeferred(t *agentv1alpha1.AgentTask) {
 }
 
 // peerEligible reports whether a pending peer could still run if admitted:
-// Ready agent, and a referenced session that is neither terminal nor explicitly
-// paused. NotFound/not-Ready mean ineligible; transient API errors propagate.
+// Ready agent, a dispatchable session, and Ready environments on its dispatch
+// path. NotFound/not-Ready mean ineligible; transient API errors propagate.
 func (r *AgentTaskReconciler) peerEligible(ctx context.Context, p *agentv1alpha1.AgentTask) (bool, error) {
 	var a agentv1alpha1.ManagedAgent
 	if err := r.Client.Get(ctx, types.NamespacedName{Name: p.Spec.AgentRef.Name, Namespace: p.Namespace}, &a); err != nil {
@@ -161,6 +164,7 @@ func (r *AgentTaskReconciler) peerEligible(ctx context.Context, p *agentv1alpha1
 	if a.Status.Phase != agentv1alpha1.PhaseReady {
 		return false, nil
 	}
+	var sess *agentv1alpha1.AgentSession
 	if p.Spec.SessionRef != nil {
 		var s agentv1alpha1.AgentSession
 		if err := r.Client.Get(ctx, types.NamespacedName{Name: p.Spec.SessionRef.Name, Namespace: p.Namespace}, &s); err != nil {
@@ -178,6 +182,55 @@ func (r *AgentTaskReconciler) peerEligible(ctx context.Context, p *agentv1alpha1
 		// a legacy session with desiredState=Paused can still run, so its peer
 		// stays eligible.
 		if s.IsEventMode() && s.Spec.DesiredState == agentv1alpha1.DesiredStatePaused {
+			return false, nil
+		}
+		sess = &s
+	}
+	// Interrupt dispatch needs no environment, so an unresolved envRef must
+	// not strip an interrupt peer's eligibility.
+	if p.Spec.Execution != nil && p.Spec.Execution.Interrupt != nil && *p.Spec.Execution.Interrupt {
+		return true, nil
+	}
+	// External runtime skips the sandbox/env gate only on the legacy dispatch
+	// path; session-mode peers still provision a session that requires a Ready
+	// env, so the skip must not apply to them.
+	if !r.sessionModeEnabled(p) {
+		if ref := pkgruntime.EffectiveRuntimeRef(sess, &a); ref != nil {
+			var rt agentv1alpha1.AgentRuntime
+			err := r.Client.Get(ctx, types.NamespacedName{Name: ref.Name, Namespace: p.Namespace}, &rt)
+			if err != nil && !apierrors.IsNotFound(err) {
+				return false, err
+			}
+			if err == nil && rt.Spec.Endpoint != nil {
+				return true, nil
+			}
+		}
+	}
+	// Otherwise every environment the peer's dispatch path requires must exist
+	// and be Ready; a peer stuck on a missing/degraded env must not starve the
+	// queue. The gate re-runs on each notReadyRequeue, so recovery re-blocks.
+	refs := []*corev1.LocalObjectReference{p.Spec.EnvironmentRef}
+	if p.Spec.Execution != nil && p.Spec.Execution.Mode == taskModeCreateSession && p.Spec.EnvironmentRef == nil {
+		refs = append(refs, a.Spec.EnvironmentRef)
+	}
+	if sess != nil && sess.IsEventMode() {
+		refs = append(refs, sess.Spec.EnvironmentRef)
+		if sess.Spec.EnvironmentRef == nil {
+			// Session provisioning falls back to the agent's default env.
+			refs = append(refs, a.Spec.EnvironmentRef)
+		}
+	}
+	seen := make(map[string]bool, len(refs))
+	for _, ref := range refs {
+		if ref == nil || seen[ref.Name] {
+			continue
+		}
+		seen[ref.Name] = true
+		var env agentv1alpha1.AgentEnvironment
+		if err := r.Client.Get(ctx, types.NamespacedName{Name: ref.Name, Namespace: p.Namespace}, &env); err != nil {
+			return false, client.IgnoreNotFound(err)
+		}
+		if env.Status.Phase != agentv1alpha1.PhaseReady {
 			return false, nil
 		}
 	}

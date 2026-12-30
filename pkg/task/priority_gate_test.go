@@ -33,6 +33,7 @@ import (
 
 	"github.com/e2bgateway/agent-operator/internal/observability"
 	agentv1alpha1 "github.com/e2bgateway/agent-operator/pkg/apis/agent/v1alpha1"
+	"github.com/e2bgateway/agent-operator/pkg/events"
 )
 
 // gateTask builds a pending task with an optional stale Deferred condition.
@@ -314,6 +315,247 @@ func TestPriorityGateLegacyPausedSessionPeerStillBlocks(t *testing.T) {
 	deferred, _, err := r.priorityGate(context.Background(), low)
 	require.NoError(t, err)
 	require.True(t, deferred, "a legacy paused-session peer can still dispatch and must block")
+}
+
+// gateEnv builds an AgentEnvironment in the given phase.
+func gateEnv(name, ns, phase string) *agentv1alpha1.AgentEnvironment {
+	e := &agentv1alpha1.AgentEnvironment{Name: name, Namespace: ns}
+	e.Status.Phase = phase
+	return e
+}
+
+// F1: a peer whose dispatch path requires a missing or not-Ready environment
+// can never dispatch, so it must not starve lower-priority tasks.
+func TestPriorityGateUnreadyEnvPeerDoesNotBlock(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, agentv1alpha1.AddToScheme(s))
+	for _, tc := range []struct {
+		name string
+		env  *agentv1alpha1.AgentEnvironment
+	}{
+		{"missing environment", nil},
+		{"not-ready environment", gateEnv("ue-env", "gate-env-ns", agentv1alpha1.PhasePending)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const ns = "gate-env-ns"
+			agent := gateAgent("env-agent", ns, agentv1alpha1.PhaseReady)
+			high := gateTask("env-high", ns, "env-agent", i32(10), false)
+			high.Spec.EnvironmentRef = &corev1.LocalObjectReference{Name: "ue-env"}
+			low := gateTask("env-low", ns, "env-agent", nil, false)
+			objs := []client.Object{agent, high, low}
+			if tc.env != nil {
+				objs = append(objs, tc.env)
+			}
+			c := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).
+				WithStatusSubresource(objs...).Build()
+			r := &AgentTaskReconciler{Client: c, Scheme: s}
+			deferred, _, err := r.priorityGate(context.Background(), low)
+			require.NoError(t, err)
+			require.False(t, deferred, "a peer stuck on an unresolved environment must not block")
+			require.Nil(t, meta.FindStatusCondition(low.Status.Conditions, conditionDeferred))
+		})
+	}
+}
+
+// F1 recovery: the gate re-runs on every notReadyRequeue, so a peer whose
+// environment turns Ready becomes blocking again without a new mechanism.
+func TestPriorityGateEnvRecoveryBlocksAgain(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, agentv1alpha1.AddToScheme(s))
+	const ns = "gate-envrec-ns"
+	agent := gateAgent("envrec-agent", ns, agentv1alpha1.PhaseReady)
+	env := gateEnv("envrec-env", ns, agentv1alpha1.PhasePending)
+	high := gateTask("envrec-high", ns, "envrec-agent", i32(10), false)
+	high.Spec.EnvironmentRef = &corev1.LocalObjectReference{Name: "envrec-env"}
+	low := gateTask("envrec-low", ns, "envrec-agent", nil, false)
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(agent, env, high, low).
+		WithStatusSubresource(agent, env, high, low).Build()
+	r := &AgentTaskReconciler{Client: c, Scheme: s}
+	deferred, _, err := r.priorityGate(context.Background(), low)
+	require.NoError(t, err)
+	require.False(t, deferred)
+
+	env.Status.Phase = agentv1alpha1.PhaseReady
+	require.NoError(t, c.Status().Update(context.Background(), env))
+	deferred, _, err = r.priorityGate(context.Background(), low)
+	require.NoError(t, err)
+	require.True(t, deferred, "a peer whose environment recovered must block again")
+}
+
+// F1: a create-session peer with no task envRef falls back to the agent's
+// default environment (ensureTaskSession); a not-Ready fallback blocks nothing.
+func TestPriorityGateCreateSessionAgentEnvPeerDoesNotBlock(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, agentv1alpha1.AddToScheme(s))
+	const ns = "gate-csenv-ns"
+	agent := gateAgent("csenv-agent", ns, agentv1alpha1.PhaseReady)
+	agent.Spec.EnvironmentRef = &corev1.LocalObjectReference{Name: "csenv-env"}
+	env := gateEnv("csenv-env", ns, agentv1alpha1.PhasePending)
+	high := gateTask("csenv-high", ns, "csenv-agent", i32(10), false)
+	high.Spec.Execution = &agentv1alpha1.TaskExecution{Mode: taskModeCreateSession}
+	low := gateTask("csenv-low", ns, "csenv-agent", nil, false)
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(agent, env, high, low).
+		WithStatusSubresource(agent, env, high, low).Build()
+	r := &AgentTaskReconciler{Client: c, Scheme: s}
+	deferred, _, err := r.priorityGate(context.Background(), low)
+	require.NoError(t, err)
+	require.False(t, deferred, "a create-session peer stuck on the agent default env must not block")
+}
+
+// F1: an append peer whose event-mode session references a not-Ready
+// environment cannot reach Running, so it must not block.
+func TestPriorityGateEventSessionEnvPeerDoesNotBlock(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, agentv1alpha1.AddToScheme(s))
+	const ns = "gate-sessenv-ns"
+	agent := gateAgent("sessenv-agent", ns, agentv1alpha1.PhaseReady)
+	sess := gateSession("sessenv-sess", ns, "sessenv-agent", agentv1alpha1.SessionPhasePending, agentv1alpha1.DesiredStateRunning)
+	sess.Spec.EnvironmentRef = &corev1.LocalObjectReference{Name: "sessenv-env"}
+	env := gateEnv("sessenv-env", ns, agentv1alpha1.PhasePending)
+	high := gateTask("sessenv-high", ns, "sessenv-agent", i32(10), false)
+	high.Spec.SessionRef = &corev1.LocalObjectReference{Name: "sessenv-sess"}
+	low := gateTask("sessenv-low", ns, "sessenv-agent", nil, false)
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(agent, sess, env, high, low).
+		WithStatusSubresource(agent, sess, env, high, low).Build()
+	r := &AgentTaskReconciler{Client: c, Scheme: s}
+	deferred, _, err := r.priorityGate(context.Background(), low)
+	require.NoError(t, err)
+	require.False(t, deferred, "a peer whose session env is not Ready must not block")
+}
+
+// Round 3: an event-mode session with nil envRef provisions from the agent's
+// default environment (session_lifecycle fallback), so an unresolved agent
+// env must keep the peer ineligible too.
+func TestPriorityGateEventSessionAgentEnvPeerDoesNotBlock(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, agentv1alpha1.AddToScheme(s))
+	for _, tc := range []struct {
+		name string
+		env  *agentv1alpha1.AgentEnvironment
+	}{
+		{"missing agent environment", nil},
+		{"not-ready agent environment", gateEnv("sa-env", "gate-sessagent-ns", agentv1alpha1.PhasePending)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const ns = "gate-sessagent-ns"
+			agent := gateAgent("sa-agent", ns, agentv1alpha1.PhaseReady)
+			agent.Spec.EnvironmentRef = &corev1.LocalObjectReference{Name: "sa-env"}
+			sess := gateSession("sa-sess", ns, "sa-agent", agentv1alpha1.SessionPhasePending, agentv1alpha1.DesiredStateRunning)
+			high := gateTask("sa-high", ns, "sa-agent", i32(10), false)
+			high.Spec.SessionRef = &corev1.LocalObjectReference{Name: "sa-sess"}
+			low := gateTask("sa-low", ns, "sa-agent", nil, false)
+			objs := []client.Object{agent, sess, high, low}
+			if tc.env != nil {
+				objs = append(objs, tc.env)
+			}
+			c := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).
+				WithStatusSubresource(objs...).Build()
+			r := &AgentTaskReconciler{Client: c, Scheme: s}
+			deferred, _, err := r.priorityGate(context.Background(), low)
+			require.NoError(t, err)
+			require.False(t, deferred, "a peer whose session falls back to an unresolved agent env must not block")
+		})
+	}
+}
+
+// Round 3 recovery: once the agent default env turns Ready the session can
+// provision, so the peer blocks again on the next gate pass.
+func TestPriorityGateEventSessionAgentEnvRecoveryBlocksAgain(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, agentv1alpha1.AddToScheme(s))
+	const ns = "gate-sessagentrec-ns"
+	agent := gateAgent("sar-agent", ns, agentv1alpha1.PhaseReady)
+	agent.Spec.EnvironmentRef = &corev1.LocalObjectReference{Name: "sar-env"}
+	env := gateEnv("sar-env", ns, agentv1alpha1.PhasePending)
+	sess := gateSession("sar-sess", ns, "sar-agent", agentv1alpha1.SessionPhasePending, agentv1alpha1.DesiredStateRunning)
+	high := gateTask("sar-high", ns, "sar-agent", i32(10), false)
+	high.Spec.SessionRef = &corev1.LocalObjectReference{Name: "sar-sess"}
+	low := gateTask("sar-low", ns, "sar-agent", nil, false)
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(agent, env, sess, high, low).
+		WithStatusSubresource(agent, env, sess, high, low).Build()
+	r := &AgentTaskReconciler{Client: c, Scheme: s}
+	deferred, _, err := r.priorityGate(context.Background(), low)
+	require.NoError(t, err)
+	require.False(t, deferred)
+
+	env.Status.Phase = agentv1alpha1.PhaseReady
+	require.NoError(t, c.Status().Update(context.Background(), env))
+	deferred, _, err = r.priorityGate(context.Background(), low)
+	require.NoError(t, err)
+	require.True(t, deferred, "a peer whose agent default env recovered must block again")
+}
+
+// F1: an external-runtime peer (spec.endpoint) skips the sandbox/env gate in
+// dispatch, so an unresolved task envRef must NOT strip its eligibility.
+func TestPriorityGateExternalRuntimePeerStillBlocks(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, agentv1alpha1.AddToScheme(s))
+	const ns = "gate-ext-ns"
+	agent := gateAgent("ext-agent", ns, agentv1alpha1.PhaseReady)
+	agent.Spec.RuntimeRef = &corev1.LocalObjectReference{Name: "ext-rt"}
+	endpoint := "http://external:8080"
+	rt := &agentv1alpha1.AgentRuntime{
+		Name: "ext-rt", Namespace: ns,
+		Spec: agentv1alpha1.AgentRuntimeSpec{Endpoint: &endpoint},
+	}
+	high := gateTask("ext-high", ns, "ext-agent", i32(10), false)
+	high.Spec.EnvironmentRef = &corev1.LocalObjectReference{Name: "ext-missing-env"}
+	low := gateTask("ext-low", ns, "ext-agent", nil, false)
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(agent, rt, high, low).
+		WithStatusSubresource(agent, rt, high, low).Build()
+	r := &AgentTaskReconciler{Client: c, Scheme: s}
+	deferred, _, err := r.priorityGate(context.Background(), low)
+	require.NoError(t, err)
+	require.True(t, deferred, "an external-runtime peer needs no environment and must still block")
+}
+
+// F1 fix round: the external-runtime env-skip applies only to legacy-dispatch
+// peers. A session-mode peer (create-session) on an agent with an external
+// runtimeRef still provisions a session that hard-requires a Ready env, so an
+// unresolved env must keep it ineligible — the skip must not reopen the hole.
+func TestPriorityGateSessionModeExternalRuntimeEnvPeerDoesNotBlock(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, agentv1alpha1.AddToScheme(s))
+	const ns = "gate-smext-ns"
+	agent := gateAgent("smext-agent", ns, agentv1alpha1.PhaseReady)
+	agent.Spec.RuntimeRef = &corev1.LocalObjectReference{Name: "smext-rt"}
+	endpoint := "http://external:8080"
+	rt := &agentv1alpha1.AgentRuntime{
+		Name: "smext-rt", Namespace: ns,
+		Spec: agentv1alpha1.AgentRuntimeSpec{Endpoint: &endpoint},
+	}
+	high := gateTask("smext-high", ns, "smext-agent", i32(10), false)
+	high.Spec.Execution = &agentv1alpha1.TaskExecution{Mode: taskModeCreateSession}
+	high.Spec.EnvironmentRef = &corev1.LocalObjectReference{Name: "smext-missing-env"}
+	low := gateTask("smext-low", ns, "smext-agent", nil, false)
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(agent, rt, high, low).
+		WithStatusSubresource(agent, rt, high, low).Build()
+	r := &AgentTaskReconciler{Client: c, Scheme: s, Events: events.NewMemoryStore()}
+	deferred, _, err := r.priorityGate(context.Background(), low)
+	require.NoError(t, err)
+	require.False(t, deferred, "a session-mode peer still needs a Ready env despite an external agent runtime")
+}
+
+// F1: an interrupt peer needs no environment (interruptSession appends an
+// event), so an unresolved task envRef must NOT strip its eligibility.
+func TestPriorityGateInterruptPeerStillEligible(t *testing.T) {
+	s := runtime.NewScheme()
+	require.NoError(t, agentv1alpha1.AddToScheme(s))
+	const ns = "gate-int-ns"
+	agent := gateAgent("int-agent", ns, agentv1alpha1.PhaseReady)
+	sess := gateSession("int-sess", ns, "int-agent", agentv1alpha1.SessionPhaseRunning, agentv1alpha1.DesiredStateRunning)
+	interrupt := true
+	high := gateTask("int-high", ns, "int-agent", i32(10), false)
+	high.Spec.SessionRef = &corev1.LocalObjectReference{Name: "int-sess"}
+	high.Spec.Execution = &agentv1alpha1.TaskExecution{Interrupt: &interrupt}
+	high.Spec.EnvironmentRef = &corev1.LocalObjectReference{Name: "int-missing-env"}
+	low := gateTask("int-low", ns, "int-agent", nil, false)
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(agent, sess, high, low).
+		WithStatusSubresource(agent, sess, high, low).Build()
+	r := &AgentTaskReconciler{Client: c, Scheme: s}
+	deferred, _, err := r.priorityGate(context.Background(), low)
+	require.NoError(t, err)
+	require.True(t, deferred, "an interrupt peer needs no environment and must stay eligible")
 }
 
 func deferredCounter(t *testing.T, reg *prometheus.Registry, ns, agent string) float64 {

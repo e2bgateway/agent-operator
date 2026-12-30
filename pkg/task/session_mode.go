@@ -105,6 +105,11 @@ func sessionPreRunning(phase string) bool {
 func (r *AgentTaskReconciler) reconcileSessionMode(ctx context.Context, t *agentv1alpha1.AgentTask, a *agentv1alpha1.ManagedAgent, sess *agentv1alpha1.AgentSession) (ctrl.Result, error) {
 	exec := t.Spec.Execution
 	if exec.Mode == taskModeCreateSession {
+		// Admission before provisioning: a deferred create-session task must
+		// not create <task>-sess (and downstream harness work) while held back.
+		if deferred, res, err := r.priorityGate(ctx, t); err != nil || deferred {
+			return res, err
+		}
 		// CEL forbids sessionRef for create-session, so the session is always
 		// the task-provisioned <task>-sess (the old ambiguous "create-session
 		// with sessionRef appends to the referenced session" branch is gone).
@@ -155,9 +160,12 @@ func (r *AgentTaskReconciler) reconcileSessionMode(ctx context.Context, t *agent
 	meta.RemoveStatusCondition(&t.Status.Conditions, agentv1alpha1.ConditionSessionNotRunning)
 
 	// Priority ordering: a higher-ranked eligible pending peer defers this
-	// task (only active when a non-zero priority is in play).
-	if deferred, res, err := r.priorityGate(ctx, t); err != nil || deferred {
-		return res, err
+	// task. create-session already gated before provisioning; re-gating here
+	// could newly defer it after the session exists, so skip it for that mode.
+	if exec.Mode != taskModeCreateSession {
+		if deferred, res, err := r.priorityGate(ctx, t); err != nil || deferred {
+			return res, err
+		}
 	}
 
 	// Quota admission applies to appended work exactly as to dispatch.
