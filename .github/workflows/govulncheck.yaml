@@ -66,6 +66,16 @@ jobs:
           go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
           govulncheck -C "${{ matrix.module.dir }}" -scan=module -format=sarif > "govulncheck-${{ matrix.module.name }}.sarif"
 
+      - name: Deduplicate SARIF stacks
+        # govulncheck can emit identical stack objects (golang/go#81953),
+        # violating the SARIF uniqueItems constraint and failing the upload.
+        if: ${{ !cancelled() }}
+        run: |
+          f="govulncheck-${{ matrix.module.name }}.sarif"
+          [ -f "$f" ] || exit 0
+          jq '(.runs[].results[] | select(has("stacks")) | .stacks) |= unique' "$f" > "$f.tmp"
+          mv "$f.tmp" "$f"
+
       - name: Upload SARIF File
         # Upload even when govulncheck fails: findings exit non-zero but the
         # SARIF file is still written, and the Security tab needs the results.
